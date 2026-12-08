@@ -1,7 +1,7 @@
 # OpenPython
 
 Fast, MIT-licensed Python 3.8–3.14 language intelligence, step debugging,
-testing, and profiling for VS Code—with zero third-party runtime dependencies,
+testing, and profiling for VS Code, with zero third-party runtime dependencies,
 no account, no telemetry, and no paid tier.
 
 ## Features
@@ -51,7 +51,7 @@ no account, no telemetry, and no paid tier.
 
 ## Performance
 
-Verified on **50 major open-source Python repositories** (**123,444 files, 1.25 GB, ~2.71M symbols**, zero crashes — full table in [docs/corpus-runs.md](docs/corpus-runs.md)):
+Verified on **50 major open-source Python repositories** (**123,444 files, 1.25 GB, ~2.71M symbols**, zero crashes; full table in [docs/corpus-runs.md](docs/corpus-runs.md)):
 
 | Repository          |  Files |      Size | Hover p99 | Completion p99 | Parse p99 | Check p99 |
 | ------------------- | -----: | --------: | --------: | -------------: | --------: | --------: |
