@@ -1,0 +1,156 @@
+/**
+ * Pure Python test discovery (pytest and unittest), Go to Test counterpart
+ * mapping, and Cobertura XML coverage report parsing.
+ */
+import type { FunctionDef, Span } from './ast';
+import type { Index } from './index';
+import type { Doc } from './service';
+import type { FileInfo, Sym } from './symbols';
+
+export interface DiscoveredTest {
+  id: string;
+  label: string;
+  nodeId: string;
+  start: number;
+  end: number;
+  children?: DiscoveredTest[];
+}
+
+export function isTestFilePath(path: string): boolean {
+  const base = path.replace(/\\/g, '/').split('/').pop() ?? '';
+  return /^(?:test_.+|.+_test)\.py$/i.test(base);
+}
+
+/** Returns classes in `info` that are pytest `Test*` classes or `unittest.TestCase` subclasses. */
+export function testClasses(index: Index, info: FileInfo): Sym[] {
+  const out: Sym[] = [];
+  for (const sym of info.symbols) {
+    if (sym.kind !== 'class') {
+      continue;
+    }
+    const isTestCase = index.hierarchy(sym.fqn).some((c) => c.name === 'TestCase');
+    if (isTestCase || (isTestFilePath(info.uri) && sym.name.startsWith('Test'))) {
+      out.push(sym);
+    }
+  }
+  return out;
+}
+
+/** Discovers pytest top-level `def test_*` functions and test class methods in `doc`. */
+export function discoverTests(doc: Doc, relativePath: string, index: Index): DiscoveredTest[] {
+  const normPath = relativePath.replace(/\\/g, '/');
+  const tests: DiscoveredTest[] = [];
+  const isTestFile = isTestFilePath(normPath);
+
+  const testMethodsOf = (cls: Sym): DiscoveredTest[] => {
+    const out: DiscoveredTest[] = [];
+    for (const m of cls.members ?? []) {
+      if (m.kind === 'method' && m.name.startsWith('test')) {
+        out.push({
+          id: `${normPath}::${cls.name}::${m.name}`,
+          label: m.name,
+          nodeId: `${normPath}::${cls.name}::${m.name}`,
+          start: m.start,
+          end: m.end,
+        });
+      }
+    }
+    return out;
+  };
+
+  for (const sym of doc.info.symbols) {
+    if (sym.kind === 'function' && isTestFile && sym.name.startsWith('test')) {
+      tests.push({
+        id: `${normPath}::${sym.name}`,
+        label: sym.name,
+        nodeId: `${normPath}::${sym.name}`,
+        start: sym.start,
+        end: sym.end,
+      });
+    } else if (sym.kind === 'class') {
+      const isTestCase = index.hierarchy(sym.fqn).some((c) => c.name === 'TestCase');
+      if (isTestCase || (isTestFile && sym.name.startsWith('Test'))) {
+        const methods = testMethodsOf(sym);
+        if (methods.length > 0) {
+          tests.push({
+            id: `${normPath}::${sym.name}`,
+            label: sym.name,
+            nodeId: `${normPath}::${sym.name}`,
+            start: sym.start,
+            end: sym.end,
+            children: methods,
+          });
+        }
+      }
+    }
+  }
+
+  return tests;
+}
+
+/** Counterpart test/source file name for Go to Test (e.g. `models.py` <-> `test_models.py`). */
+export function counterpartBaseName(fileName: string): { isTest: boolean; candidates: string[] } {
+  const stem = fileName.replace(/\.py$/i, '');
+  if (stem.startsWith('test_')) {
+    return { isTest: true, candidates: [`${stem.slice(5)}.py`] };
+  }
+  if (stem.endsWith('_test')) {
+    return { isTest: true, candidates: [`${stem.slice(0, -5)}.py`] };
+  }
+  return { isTest: false, candidates: [`test_${stem}.py`, `${stem}_test.py`] };
+}
+
+/** Generates starter test file contents for a module. */
+export function starterTestSource(moduleName: string): string {
+  return [
+    `"""Tests for ${moduleName}."""`,
+    '',
+    '',
+    `def test_${moduleName.split('.').pop() ?? 'example'}() -> None:`,
+    '    assert True',
+    '',
+  ].join('\n');
+}
+
+export interface PytestResult {
+  nodeId: string;
+  outcome: 'passed' | 'failed' | 'skipped' | 'errored';
+  message?: string;
+}
+
+/** Parses `pytest -v --tb=short` lines into per-test outcomes. */
+export function parsePytestOutput(stdout: string): PytestResult[] {
+  const out: PytestResult[] = [];
+  const re = /^([^\s:]+\.py::[^\s]+)\s+(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b/;
+  for (const raw of stdout.split(/\r?\n/)) {
+    const m = re.exec(raw.trim());
+    if (!m) continue;
+    const status = m[2];
+    const outcome: PytestResult['outcome'] = status === 'PASSED' || status === 'XPASS' ? 'passed'
+      : status === 'FAILED' ? 'failed'
+        : status === 'SKIPPED' || status === 'XFAIL' ? 'skipped' : 'errored';
+    out.push({ nodeId: m[1].replace(/\\/g, '/'), outcome });
+  }
+  return out;
+}
+
+/** Parses Cobertura XML coverage output (`coverage.xml` from `pytest --cov --cov-report=xml`). */
+export function parseCoberturaXml(xml: string): Map<string, Map<number, number>> {
+  const files = new Map<string, Map<number, number>>();
+  const classRe = /<class\b[^>]*filename="([^"]+)"[^>]*>([\s\S]*?)<\/class>/g;
+  const lineRe = /<line\b[^>]*number="(\d+)"[^>]*hits="(\d+)"/g;
+  let cm: RegExpExecArray | null;
+  while ((cm = classRe.exec(xml)) !== null) {
+    const filename = cm[1];
+    const lines = files.get(filename) ?? new Map<number, number>();
+    let lm: RegExpExecArray | null;
+    lineRe.lastIndex = 0;
+    while ((lm = lineRe.exec(cm[2])) !== null) {
+      lines.set(Number(lm[1]), Number(lm[2]));
+    }
+    files.set(filename, lines);
+  }
+  return files;
+}
+
+export type TestFuncSpan = Span & Pick<FunctionDef, 'name'>;

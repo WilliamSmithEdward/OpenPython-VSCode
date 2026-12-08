@@ -1,0 +1,704 @@
+{
+  "name": "openpython",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "1.0.0",
+  "publisher": "WilliamSmithE",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WilliamSmithEdward/OpenPython-VSCode"
+  },
+  "bugs": {
+    "url": "https://github.com/WilliamSmithEdward/OpenPython-VSCode/issues"
+  },
+  "homepage": "https://github.com/WilliamSmithEdward/OpenPython-VSCode#readme",
+  "private": true,
+  "icon": "assets/openpython.png",
+  "galleryBanner": {
+    "color": "#234B70",
+    "theme": "dark"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters",
+    "Debuggers",
+    "Testing"
+  ],
+  "keywords": [
+    "python",
+    "intellisense",
+    "type-checking",
+    "refactor",
+    "pytest",
+    "unittest",
+    "debugger",
+    "profiler",
+    "venv"
+  ],
+  "main": "./out/extension.js",
+  "l10n": "./l10n",
+  "activationEvents": [
+    "onLanguage:python",
+    "workspaceContains:pyproject.toml",
+    "workspaceContains:setup.py",
+    "workspaceContains:requirements.txt",
+    "onDebugResolve:openpython"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Language features work in an untrusted workspace. Running, debugging, profiling and testing Python and running linters or package tools are turned off there.",
+      "restrictedConfigurations": [
+        "openpython.python.executable",
+        "openpython.pytest.command",
+        "openpython.ruff.command",
+        "openpython.mypy.command",
+        "openpython.flake8.command",
+        "openpython.black.command"
+      ]
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "openpython",
+          "title": "%viewsContainers.activitybar.openpython.title%",
+          "icon": "assets/openpython-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "openpython": [
+        {
+          "id": "openpython.launchpad",
+          "name": "%views.openpython.launchpad.name%",
+          "icon": "assets/openpython-activity.svg"
+        },
+        {
+          "id": "openpython.profile",
+          "name": "%views.openpython.profile.name%",
+          "icon": "assets/openpython-activity.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "openpython.profile",
+        "contents": "%viewsWelcome.profile.contents%"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "openpython.start",
+        "title": "%walkthroughs.start.title%",
+        "description": "%walkthroughs.start.description%",
+        "steps": [
+          {
+            "id": "interpreter",
+            "title": "%walkthroughs.start.steps.interpreter.title%",
+            "description": "%walkthroughs.start.steps.interpreter.description%",
+            "media": { "markdown": "assets/walkthrough/interpreter.md" },
+            "completionEvents": ["onContext:openpython.pythonFound", "onCommand:openpython.selectInterpreter"]
+          },
+          {
+            "id": "debug",
+            "title": "%walkthroughs.start.steps.debug.title%",
+            "description": "%walkthroughs.start.steps.debug.description%",
+            "media": { "markdown": "assets/walkthrough/debug.md" },
+            "completionEvents": ["onCommand:openpython.debugFile"]
+          },
+          {
+            "id": "test",
+            "title": "%walkthroughs.start.steps.test.title%",
+            "description": "%walkthroughs.start.steps.test.description%",
+            "media": { "markdown": "assets/walkthrough/test.md" },
+            "completionEvents": ["onView:workbench.view.testing"]
+          }
+        ]
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "openpython",
+        "required": ["task"],
+        "properties": {
+          "task": { "type": "string", "description": "%taskDefinitions.openpython.task.description%" }
+        }
+      }
+    ],
+    "breakpoints": [
+      { "language": "python" }
+    ],
+    "debuggers": [
+      {
+        "type": "openpython",
+        "label": "%debuggers.openpython.label%",
+        "languages": ["python"],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": { "type": "string", "description": "%debuggers.openpython.launch.program.description%" },
+              "module": { "type": "string", "description": "%debuggers.openpython.launch.module.description%" },
+              "args": { "type": "array", "items": { "type": "string" }, "default": [], "description": "%debuggers.openpython.launch.args.description%" },
+              "cwd": { "type": "string", "description": "%debuggers.openpython.launch.cwd.description%" },
+              "python": { "type": "string", "description": "%debuggers.openpython.launch.python.description%" },
+              "stopOnEntry": { "type": "boolean", "default": false, "description": "%debuggers.openpython.launch.stopOnEntry.description%" },
+              "skipFiles": { "type": "array", "items": { "type": "string" }, "default": [], "description": "%debuggers.openpython.launch.skipFiles.description%" },
+              "pathMappings": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "%debuggers.openpython.launch.pathMappings.description%" }
+            }
+          },
+          "attach": {
+            "properties": {
+              "host": { "type": "string", "default": "127.0.0.1", "description": "%debuggers.openpython.attach.host.description%" },
+              "port": { "type": "number", "default": 5678, "description": "%debuggers.openpython.attach.port.description%" },
+              "pathMappings": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "%debuggers.openpython.launch.pathMappings.description%" }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "openpython",
+            "request": "launch",
+            "name": "Debug Current Python File",
+            "program": "${file}"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "openpython.runFile",
+        "title": "%commands.runFile.title%",
+        "category": "OpenPython",
+        "icon": "$(play)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openpython.startRepl",
+        "title": "%commands.startRepl.title%",
+        "category": "OpenPython",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openpython.debugFile",
+        "title": "%commands.debugFile.title%",
+        "category": "OpenPython",
+        "icon": "$(debug-alt)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openpython.profileFile",
+        "title": "%commands.profileFile.title%",
+        "category": "OpenPython",
+        "icon": "$(dashboard)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openpython.openProfile",
+        "title": "%commands.openProfile.title%",
+        "category": "OpenPython",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "openpython.profile.sortBySelf",
+        "title": "%commands.profile.sortBySelf.title%",
+        "category": "OpenPython",
+        "icon": "$(symbol-function)"
+      },
+      {
+        "command": "openpython.profile.sortByInclusive",
+        "title": "%commands.profile.sortByInclusive.title%",
+        "category": "OpenPython",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "openpython.profile.close",
+        "title": "%commands.profile.close.title%",
+        "category": "OpenPython",
+        "icon": "$(close)"
+      },
+      {
+        "command": "openpython.selectInterpreter",
+        "title": "%commands.selectInterpreter.title%",
+        "category": "OpenPython"
+      },
+      {
+        "command": "openpython.createVenv",
+        "title": "%commands.createVenv.title%",
+        "category": "OpenPython",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openpython.goToTest",
+        "title": "%commands.goToTest.title%",
+        "category": "OpenPython"
+      },
+      {
+        "command": "openpython.copyQualifiedName",
+        "title": "%commands.copyQualifiedName.title%",
+        "category": "OpenPython"
+      },
+      {
+        "command": "openpython.showDependencies",
+        "title": "%commands.showDependencies.title%",
+        "category": "OpenPython"
+      },
+      {
+        "command": "openpython.showDependants",
+        "title": "%commands.showDependants.title%",
+        "category": "OpenPython"
+      },
+      {
+        "command": "openpython.analyseWorkspace",
+        "title": "%commands.analyseWorkspace.title%",
+        "category": "OpenPython",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openpython.organizeImports",
+        "title": "%commands.organizeImports.title%",
+        "category": "OpenPython"
+      },
+      {
+        "command": "openpython.formatFiles",
+        "title": "%commands.formatFiles.title%",
+        "category": "OpenPython"
+      },
+      {
+        "command": "openpython.reindex",
+        "title": "%commands.reindex.title%",
+        "category": "OpenPython",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "openpython.openSettings",
+        "title": "%commands.openSettings.title%",
+        "category": "OpenPython",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "openpython.showLog",
+        "title": "%commands.showLog.title%",
+        "category": "OpenPython"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "openpython.runFile",
+          "when": "resourceLangId == python && isWorkspaceTrusted"
+        },
+        {
+          "command": "openpython.debugFile",
+          "when": "resourceLangId == python && isWorkspaceTrusted"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "openpython.copyQualifiedName",
+          "when": "editorLangId == python",
+          "group": "9_cutcopypaste@9"
+        },
+        {
+          "command": "openpython.organizeImports",
+          "when": "editorLangId == python && !editorReadonly",
+          "group": "1_modification@90"
+        },
+        {
+          "command": "openpython.showDependencies",
+          "when": "editorLangId == python",
+          "group": "navigation@90"
+        },
+        {
+          "command": "openpython.showDependants",
+          "when": "editorLangId == python",
+          "group": "navigation@91"
+        },
+        {
+          "command": "openpython.goToTest",
+          "when": "editorLangId == python && resourceScheme == file",
+          "group": "navigation@92"
+        },
+        {
+          "command": "openpython.runFile",
+          "when": "editorLangId == python && isWorkspaceTrusted",
+          "group": "z_openpython@1"
+        },
+        {
+          "command": "openpython.debugFile",
+          "when": "editorLangId == python && isWorkspaceTrusted",
+          "group": "z_openpython@2"
+        },
+        {
+          "command": "openpython.profileFile",
+          "when": "editorLangId == python && isWorkspaceTrusted",
+          "group": "z_openpython@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "openpython.organizeImports",
+          "when": "editorLangId == python"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "openpython.formatFiles",
+          "when": "explorerResourceIsFolder || resourceLangId == python",
+          "group": "z_openpython@9"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "openpython.openSettings",
+          "when": "view == openpython.launchpad",
+          "group": "navigation@1"
+        },
+        {
+          "command": "openpython.reindex",
+          "when": "view == openpython.launchpad",
+          "group": "navigation@2"
+        },
+        {
+          "command": "openpython.profile.sortBySelf",
+          "when": "view == openpython.profile && openpython.profileOpen && openpython.profileOrder == inclusive",
+          "group": "navigation@1"
+        },
+        {
+          "command": "openpython.profile.sortByInclusive",
+          "when": "view == openpython.profile && openpython.profileOpen && openpython.profileOrder == self",
+          "group": "navigation@1"
+        },
+        {
+          "command": "openpython.openProfile",
+          "when": "view == openpython.profile",
+          "group": "navigation@2"
+        },
+        {
+          "command": "openpython.profile.close",
+          "when": "view == openpython.profile && openpython.profileOpen",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "colors": [
+      {
+        "id": "openpython.todoForeground",
+        "description": "%colors.todoForeground.description%",
+        "defaults": {
+          "dark": "#FFB86C",
+          "light": "#B35900",
+          "highContrast": "#FFD700",
+          "highContrastLight": "#7A3D00"
+        }
+      }
+    ],
+    "configuration": [
+      {
+        "title": "%configuration.Python.title%",
+        "properties": {
+          "openpython.python.executable": {
+            "type": "string",
+            "order": 0,
+            "scope": "machine-overridable",
+            "default": "",
+            "description": "%configuration.Python.python.executable.description%"
+          },
+          "openpython.python.version": {
+            "type": "string",
+            "order": 1,
+            "scope": "resource",
+            "default": "",
+            "pattern": "^(\\d+\\.\\d+)?$",
+            "patternErrorMessage": "%configuration.Python.python.version.patternErrorMessage%",
+            "markdownDescription": "%configuration.Python.python.version.markdownDescription%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Index.title%",
+        "properties": {
+          "openpython.index.exclude": {
+            "type": "array",
+            "order": 0,
+            "scope": "resource",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "**/node_modules/**",
+              "**/.git/**",
+              "**/__pycache__/**",
+              "**/.pytest_cache/**",
+              "**/.mypy_cache/**",
+              "**/.ruff_cache/**",
+              "**/build/**",
+              "**/dist/**"
+            ],
+            "description": "%configuration.Index.index.exclude.description%"
+          },
+          "openpython.index.maxFileSize": {
+            "type": "integer",
+            "order": 1,
+            "scope": "resource",
+            "default": 1000000,
+            "minimum": 1000,
+            "description": "%configuration.Index.index.maxFileSize.description%"
+          },
+          "openpython.index.sitePackages": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.Index.index.sitePackages.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Problems.title%",
+        "properties": {
+          "openpython.diagnostics.enable": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "resource",
+            "default": true,
+            "markdownDescription": "%configuration.Problems.diagnostics.enable.markdownDescription%"
+          },
+          "openpython.diagnostics.scope": {
+            "type": "string",
+            "order": 1,
+            "enum": [
+              "open",
+              "workspace"
+            ],
+            "enumDescriptions": [
+              "%configuration.Problems.diagnostics.scope.enumDescriptions.0%",
+              "%configuration.Problems.diagnostics.scope.enumDescriptions.1%"
+            ],
+            "default": "open",
+            "description": "%configuration.Problems.diagnostics.scope.description%"
+          },
+          "openpython.diagnostics.problems": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": true,
+            "markdownDescription": "%configuration.Problems.diagnostics.problems.markdownDescription%"
+          },
+          "openpython.diagnostics.exclude": {
+            "type": "array",
+            "order": 3,
+            "items": {
+              "type": "string"
+            },
+            "scope": "resource",
+            "default": [
+              "**/.venv/**",
+              "**/venv/**",
+              "**/site-packages/**"
+            ],
+            "description": "%configuration.Problems.diagnostics.exclude.description%"
+          },
+          "openpython.diagnostics.severity": {
+            "type": "object",
+            "order": 4,
+            "scope": "resource",
+            "default": {},
+            "description": "%configuration.Problems.diagnostics.severity.description%"
+          },
+          "openpython.ruff.run": {
+            "type": "string",
+            "order": 5,
+            "scope": "resource",
+            "enum": ["onSave", "never"],
+            "default": "onSave",
+            "description": "%configuration.Problems.ruff.run.description%"
+          },
+          "openpython.ruff.command": {
+            "type": "string",
+            "order": 6,
+            "scope": "machine-overridable",
+            "default": "",
+            "description": "%configuration.Problems.ruff.command.description%"
+          },
+          "openpython.mypy.run": {
+            "type": "string",
+            "order": 7,
+            "scope": "resource",
+            "enum": ["onSave", "never"],
+            "default": "onSave",
+            "description": "%configuration.Problems.mypy.run.description%"
+          },
+          "openpython.mypy.command": {
+            "type": "string",
+            "order": 8,
+            "scope": "machine-overridable",
+            "default": "",
+            "description": "%configuration.Problems.mypy.command.description%"
+          },
+          "openpython.flake8.run": {
+            "type": "string",
+            "order": 9,
+            "scope": "resource",
+            "enum": ["onSave", "never"],
+            "default": "onSave",
+            "description": "%configuration.Problems.flake8.run.description%"
+          },
+          "openpython.flake8.command": {
+            "type": "string",
+            "order": 10,
+            "scope": "machine-overridable",
+            "default": "",
+            "description": "%configuration.Problems.flake8.command.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Formatting.title%",
+        "properties": {
+          "openpython.format.engine": {
+            "type": "string",
+            "order": 0,
+            "scope": "resource",
+            "enum": ["openpython", "ruff", "black"],
+            "default": "openpython",
+            "description": "%configuration.Formatting.format.engine.description%"
+          },
+          "openpython.black.command": {
+            "type": "string",
+            "order": 1,
+            "scope": "machine-overridable",
+            "default": "",
+            "description": "%configuration.Formatting.black.command.description%"
+          },
+          "openpython.paste.addImports": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.Formatting.paste.addImports.description%"
+          },
+          "openpython.files.updateImports": {
+            "type": "string",
+            "order": 3,
+            "scope": "resource",
+            "enum": ["prompt", "always", "never"],
+            "default": "prompt",
+            "description": "%configuration.Formatting.files.updateImports.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.CodeLensandInlayHints.title%",
+        "properties": {
+          "openpython.codeLens.references": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.references.description%"
+          },
+          "openpython.codeLens.implementations": {
+            "type": "boolean",
+            "order": 1,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.implementations.description%"
+          },
+          "openpython.codeLens.overrides": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.overrides.description%"
+          },
+          "openpython.inlayHints.parameterNames": {
+            "type": "string",
+            "order": 3,
+            "scope": "resource",
+            "enum": ["none", "literals", "all"],
+            "default": "literals",
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.parameterNames.description%"
+          },
+          "openpython.inlayHints.variableTypes": {
+            "type": "boolean",
+            "order": 4,
+            "scope": "resource",
+            "default": false,
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.variableTypes.description%"
+          },
+          "openpython.inlayHints.returnTypes": {
+            "type": "boolean",
+            "order": 5,
+            "scope": "resource",
+            "default": false,
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.returnTypes.description%"
+          },
+          "openpython.todo.keywords": {
+            "type": "array",
+            "order": 6,
+            "scope": "resource",
+            "items": { "type": "string", "pattern": "^\\w+$" },
+            "uniqueItems": true,
+            "default": ["TODO", "FIXME", "HACK", "XXX", "BUG"],
+            "description": "%configuration.CodeLensandInlayHints.todo.keywords.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Testing.title%",
+        "properties": {
+          "openpython.pytest.command": {
+            "type": "string",
+            "order": 0,
+            "scope": "machine-overridable",
+            "default": "",
+            "description": "%configuration.Testing.pytest.command.description%"
+          }
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run check-types && node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "package": "npm run check-types && node esbuild.js --production",
+    "vsix": "vsce package",
+    "check-types": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "npm run compile && vscode-test",
+    "check": "npm run compile && node scripts/l10n.js --check && npm test",
+    "l10n": "node scripts/l10n.js",
+    "generate:stubs": "docker build -q -t openpython-py scripts/python && docker run --rm -v ./scripts:/scripts:ro -v ./stubs:/stubs openpython-py python3 /scripts/generate-stubs.py /stubs"
+  },
+  "overrides": {
+    "@vscode/test-cli": {
+      "mocha": "12.0.3"
+    },
+    "@azure/identity": {
+      "@azure/msal-node": "7.1.1"
+    },
+    "glob": "14.0.6",
+    "minimatch": "11.0.10"
+  },
+  "devDependencies": {
+    "@types/mocha": "10.0.10",
+    "@types/node": "22.20.7",
+    "@types/vscode": "1.95.0",
+    "@vscode/test-cli": "0.0.15",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "fast-check": "4.11.0",
+    "mocha": "12.0.3",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

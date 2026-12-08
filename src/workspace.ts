@@ -1,0 +1,472 @@
+/**
+ * Keeps the core index synchronized with the workspace, bundled stdlib stubs,
+ * active virtual environment site-packages, and open unsaved editors.
+ */
+import { existsSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import * as vscode from 'vscode';
+import type { Span } from './core/ast';
+import { globToRegExp, matchesAny } from './core/glob';
+import { Index } from './core/index';
+import { openDoc, Service, type Doc } from './core/service';
+import { moduleNameFromPath, type FileInfo } from './core/symbols';
+import { mayMention, wordFilter } from './core/words';
+
+const BATCH = 64;
+const FOLDER_SETTLE_MS = 1000;
+/** Cap site-packages indexing so massive ML/scientific venvs never stall startup. */
+const MAX_SITE_PACKAGE_FILES = 2000;
+const decoder = new TextDecoder();
+
+export type Text = Pick<Doc, 'src'>;
+const lineStarts = new WeakMap<Text, number[]>();
+
+/** Converts a character-offset span to a VS Code Range without requiring a full parse. */
+export function rangeOf(doc: Text, span: Span): vscode.Range {
+  let starts = lineStarts.get(doc);
+  if (!starts) {
+    starts = [0];
+    for (let i = doc.src.indexOf('\n'); i >= 0; i = doc.src.indexOf('\n', i + 1)) {
+      starts.push(i + 1);
+    }
+    lineStarts.set(doc, starts);
+  }
+  const position = (offset: number): vscode.Position => {
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (starts[mid] <= offset) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return new vscode.Position(low, Math.max(0, offset - starts[low]));
+  };
+  return new vscode.Range(position(span.start), position(span.end));
+}
+
+function declarationFingerprint(info: FileInfo): string {
+  const parts: string[] = [];
+  if (info.exports) {
+    parts.push(`all:${info.exports.join(',')}`);
+  }
+  for (const s of info.symbols) {
+    const params = s.params?.map((p) => `${p.star ?? ''}${p.name}:${p.type ?? ''}=${p.default ? '1' : '0'}`).join(',') ?? '';
+    const members = s.members?.map((m) => `${m.kind}:${m.name}:${m.type ?? ''}`).join(';') ?? '';
+    parts.push(`${s.kind}:${s.fqn}:${s.type ?? ''}:${s.deprecated ? '1' : '0'}:${s.isDecorated ? '1' : '0'}:(${params}):[${members}]`);
+  }
+  return parts.join('\n');
+}
+
+export class Workspace implements vscode.Disposable {
+  readonly index = new Index();
+  readonly service = new Service(this.index);
+  ready: Promise<void> = Promise.resolve();
+  indexing = false;
+  indexed = false;
+
+  private readonly open = new Map<string, { version: number; doc: Doc }>();
+  private readonly stale = new Set<vscode.TextDocument>();
+  private readonly stubs = new Set<string>();
+  private readonly words = new Map<string, Uint32Array>();
+  private readonly reads = new Map<string, number>();
+  private readonly excludes = new Map<string, RegExp[]>();
+  private readonly changed = new vscode.EventEmitter<void>();
+  readonly onDidChange = this.changed.event;
+  private readonly declChanged = new vscode.EventEmitter<string>();
+  readonly onDidChangeDeclarations = this.declChanged.event;
+  private readonly disposables: vscode.Disposable[] = [this.changed, this.declChanged];
+
+  constructor(private readonly stubsFolder: vscode.Uri, private readonly log: vscode.LogOutputChannel) {
+    const watcher = vscode.workspace.createFileSystemWatcher('**/*.{py,pyi}');
+    const fromDisk = (uri: vscode.Uri): void => {
+      if (!this.open.has(uri.toString()) && this.isIndexable(uri) && !this.excluded(uri)) {
+        void this.indexFile(uri, this.moduleNameFor(uri), this.maxFileSize(uri)).then(() => this.changed.fire());
+      }
+    };
+
+    const deleted = new Set<string>();
+    const created = new Set<string>();
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const within = (folders: Set<string>, uri: string): boolean => {
+      for (let slash = uri.lastIndexOf('/'); slash > 0; slash = uri.lastIndexOf('/', slash - 1)) {
+        if (folders.has(uri.slice(0, slash))) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const settled = async (): Promise<void> => {
+      const gone = new Set(deleted);
+      deleted.clear();
+      for (const key of [...this.index.files.keys()]) {
+        if (within(gone, key) && !this.open.has(key)) {
+          this.forget(key);
+        }
+      }
+      const uris = new Set(created);
+      created.clear();
+      for (const uri of [...uris].filter((t) => !within(uris, t)).map((t) => vscode.Uri.parse(t))) {
+        const stat = await Promise.resolve(vscode.workspace.fs.stat(uri)).catch(() => undefined);
+        if (stat && stat.type & vscode.FileType.Directory) {
+          const maxSize = this.maxFileSize(uri);
+          const files = (await vscode.workspace.findFiles(new vscode.RelativePattern(uri, '**/*.{py,pyi}'), this.excludeGlob()))
+            .filter((file) => !this.open.has(file.toString()));
+          for (let i = 0; i < files.length; i += BATCH) {
+            await Promise.all(files.slice(i, i + BATCH).map((f) => this.indexFile(f, this.moduleNameFor(f), maxSize)));
+          }
+        }
+      }
+      this.changed.fire();
+    };
+
+    const later = (): void => {
+      clearTimeout(settle);
+      settle = setTimeout(() => void settled().catch((e) => this.log.debug(`Folders not updated: ${String(e)}`)), FOLDER_SETTLE_MS);
+    };
+
+    const anyWatcher = vscode.workspace.createFileSystemWatcher('**', false, true, false);
+    this.disposables.push(
+      anyWatcher,
+      anyWatcher.onDidCreate((uri) => {
+        if (!/\.pyi?$/i.test(uri.path) && !this.excluded(uri)) {
+          created.add(uri.toString());
+          later();
+        }
+      }),
+      anyWatcher.onDidDelete((uri) => {
+        if (!/\.pyi?$/i.test(uri.path)) {
+          deleted.add(uri.toString());
+          later();
+        }
+      }),
+      { dispose: () => clearTimeout(settle) },
+      watcher,
+      watcher.onDidCreate(fromDisk),
+      watcher.onDidChange(fromDisk),
+      watcher.onDidDelete((uri) => {
+        this.forget(uri.toString());
+        this.changed.fire();
+      }),
+      vscode.workspace.onDidChangeTextDocument((event) => {
+        if (event.document.languageId === 'python') {
+          this.stale.add(event.document);
+        }
+      }),
+      vscode.workspace.onDidCloseTextDocument((document) => {
+        this.stale.delete(document);
+        if (this.open.delete(document.uri.toString())) {
+          fromDisk(document.uri);
+        }
+      }),
+      vscode.workspace.onDidDeleteFiles((event) => {
+        for (const uri of event.files) {
+          this.forgetPrefix(uri.toString());
+        }
+        this.changed.fire();
+      }),
+      vscode.workspace.onDidRenameFiles((event) => {
+        for (const { oldUri, newUri } of event.files) {
+          this.forgetPrefix(oldUri.toString());
+          if (/\.pyi?$/i.test(newUri.path)) {
+            fromDisk(newUri);
+          } else if (!this.excluded(newUri)) {
+            created.add(newUri.toString());
+            later();
+          }
+        }
+        this.changed.fire();
+      }),
+    );
+  }
+
+  dispose(): void {
+    vscode.Disposable.from(...this.disposables).dispose();
+  }
+
+  isStub(uri: string): boolean {
+    return this.stubs.has(uri);
+  }
+
+  isIndexable(uri: vscode.Uri): boolean {
+    return uri.scheme === 'file' || uri.scheme === 'untitled'
+      || vscode.workspace.workspaceFolders?.some((f) => f.uri.scheme === uri.scheme) === true;
+  }
+
+  private maxFileSize(scope?: vscode.Uri): number {
+    return vscode.workspace.getConfiguration('openpython.index', scope).get<number>('maxFileSize', 1_000_000);
+  }
+
+  private excludeGlob(): string | null {
+    const exclude = vscode.workspace.getConfiguration('openpython.index').get<string[]>('exclude', []);
+    return exclude.length > 0 ? `{${exclude.join(',')}}` : null;
+  }
+
+  private excluded(uri: vscode.Uri): boolean {
+    const globs = vscode.workspace.getConfiguration('openpython.index', uri).get<string[]>('exclude', []);
+    const key = globs.join('\n');
+    let compiled = this.excludes.get(key);
+    if (!compiled) {
+      this.excludes.set(key, compiled = globs.map(globToRegExp));
+    }
+    return matchesAny(vscode.workspace.asRelativePath(uri, false), compiled);
+  }
+
+  moduleNameFor(uri: vscode.Uri): string {
+    const fileUri = uri.scheme === 'file' ? uri : uri.fsPath ? vscode.Uri.file(uri.fsPath) : uri;
+    const folder = vscode.workspace.getWorkspaceFolder(fileUri);
+    const rel = folder ? relative(folder.uri.fsPath, fileUri.fsPath) : uri.path.split('/').pop() ?? '';
+    return moduleNameFromPath(rel);
+  }
+
+  /** Reparses every edited open document synchronously so no provider sees stale text. */
+  flush(): void {
+    const changed = [...this.stale];
+    this.stale.clear();
+    for (const document of changed) {
+      if (!document.isClosed) {
+        this.doc(document);
+      }
+    }
+  }
+
+  doc(document: vscode.TextDocument): Doc {
+    this.stale.delete(document);
+    this.flush();
+    const key = document.uri.toString();
+    const cached = this.open.get(key);
+    if (cached?.version === document.version) {
+      return cached.doc;
+    }
+    const isStub = document.uri.path.endsWith('.pyi');
+    const doc = openDoc(key, document.getText(), this.moduleNameFor(document.uri), isStub);
+    this.open.set(key, { version: document.version, doc });
+    if (this.isIndexable(document.uri)) {
+      const prev = this.index.files.get(key);
+      const prevSig = prev ? declarationFingerprint(prev) : undefined;
+      this.index.set(doc.info);
+      if (prevSig !== undefined && prevSig !== declarationFingerprint(doc.info)) {
+        this.declChanged.fire(key);
+      }
+    }
+    return doc;
+  }
+
+  private bytes(uri: vscode.Uri): Promise<Uint8Array> | Thenable<Uint8Array> {
+    return uri.scheme === 'file' ? readFile(uri.fsPath) : vscode.workspace.fs.readFile(uri);
+  }
+
+  async textAt(uri: string): Promise<Doc | Text | undefined> {
+    const open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri);
+    if (open) {
+      return this.doc(open);
+    }
+    try {
+      return { src: decoder.decode(await this.bytes(vscode.Uri.parse(uri))) };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async docAt(uri: string): Promise<Doc | undefined> {
+    const text = await this.textAt(uri);
+    if (!text) {
+      return undefined;
+    }
+    if ('module' in text) {
+      return text;
+    }
+    const parsedUri = vscode.Uri.parse(uri);
+    return openDoc(uri, text.src, this.moduleNameFor(parsedUri), uri.endsWith('.pyi'));
+  }
+
+  async eachMentioning(names: string[], token: vscode.CancellationToken | undefined, visit: (doc: Doc) => void): Promise<void> {
+    this.flush();
+    const wanted = names.map((n) => n.toLowerCase());
+    const open = new Map(vscode.workspace.textDocuments.map((d) => [d.uri.toString(), d]));
+    const uris = [...this.index.files.keys()].filter((uri) => {
+      if (this.stubs.has(uri)) {
+        return false;
+      }
+      const filter = this.words.get(uri);
+      return open.has(uri) || !filter || wanted.some((name) => mayMention(filter, name));
+    });
+
+    for (let i = 0; i < uris.length && !token?.isCancellationRequested; i += BATCH) {
+      await Promise.all(uris.slice(i, i + BATCH).map(async (uri) => {
+        const document = open.get(uri);
+        try {
+          const src = document ? document.getText() : decoder.decode(await this.bytes(vscode.Uri.parse(uri)));
+          const lower = src.toLowerCase();
+          if (wanted.some((name) => lower.includes(name))) {
+            const parsedUri = vscode.Uri.parse(uri);
+            visit(document && !document.isClosed ? this.doc(document) : openDoc(uri, src, this.moduleNameFor(parsedUri), uri.endsWith('.pyi')));
+          }
+        } catch (error) {
+          this.log.debug(`Not searched: ${uri}: ${String(error)}`);
+        }
+      }));
+    }
+  }
+
+  private forget(key: string): void {
+    this.reads.set(key, (this.reads.get(key) ?? 0) + 1);
+    this.index.delete(key);
+    this.words.delete(key);
+  }
+
+  private forgetPrefix(prefix: string): void {
+    const slash = prefix.endsWith('/') ? prefix : `${prefix}/`;
+    for (const key of [...this.index.files.keys()]) {
+      if (key === prefix || key.startsWith(slash)) {
+        this.forget(key);
+      }
+    }
+    for (const key of [...this.open.keys()]) {
+      if (key === prefix || key.startsWith(slash)) {
+        this.open.delete(key);
+      }
+    }
+  }
+
+  private async indexFile(uri: vscode.Uri, moduleName: string, maxSize = Infinity): Promise<void> {
+    const key = uri.toString();
+    const read = (this.reads.get(key) ?? 0) + 1;
+    this.reads.set(key, read);
+    try {
+      const bytes = await this.bytes(uri);
+      if (this.reads.get(key) !== read) {
+        return;
+      }
+      if (bytes.length > maxSize) {
+        this.forget(key);
+        return;
+      }
+      const src = decoder.decode(bytes);
+      const isStub = uri.path.endsWith('.pyi');
+      this.index.set(openDoc(key, src, moduleName, isStub).info);
+      this.words.set(key, wordFilter(src));
+    } catch (error) {
+      if (this.reads.get(key) === read) {
+        this.forget(key);
+      }
+      this.log.debug(`Not indexed: ${key}: ${String(error)}`);
+    }
+  }
+
+  /** Finds a `.venv` or `venv` site-packages directory in a workspace folder, if present. */
+  private async findSitePackages(folder: vscode.WorkspaceFolder): Promise<string | undefined> {
+    for (const venvName of ['.venv', 'venv']) {
+      const base = join(folder.uri.fsPath, venvName);
+      if (!existsSync(base)) {
+        continue;
+      }
+      // Windows: <venv>/Lib/site-packages
+      const winSp = join(base, 'Lib', 'site-packages');
+      if (existsSync(winSp)) {
+        return winSp;
+      }
+      // POSIX: <venv>/lib/python3.*/site-packages
+      const libDir = join(base, 'lib');
+      if (existsSync(libDir)) {
+        const entries = await readdir(libDir).catch(() => []);
+        for (const entry of entries) {
+          if (entry.startsWith('python')) {
+            const sp = join(libDir, entry, 'site-packages');
+            if (existsSync(sp)) {
+              return sp;
+            }
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /** Indexes top-level `.pyi` and `.py` modules in `sitePackages` up to `MAX_SITE_PACKAGE_FILES`. */
+  private async indexSitePackages(sitePackages: string, maxSize: number): Promise<void> {
+    const collected: { uri: vscode.Uri; moduleName: string }[] = [];
+    const walkDir = async (dir: string, depth: number): Promise<void> => {
+      if (depth > 3 || collected.length >= MAX_SITE_PACKAGE_FILES) {
+        return;
+      }
+      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (collected.length >= MAX_SITE_PACKAGE_FILES) {
+          break;
+        }
+        if (entry.name.startsWith('.') || entry.name === '__pycache__' || entry.name.endsWith('.dist-info') || entry.name === 'tests' || entry.name === 'test') {
+          continue;
+        }
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walkDir(full, depth + 1);
+        } else if (entry.name.endsWith('.pyi') || entry.name.endsWith('.py')) {
+          const rel = relative(sitePackages, full);
+          collected.push({ uri: vscode.Uri.file(full), moduleName: moduleNameFromPath(rel) });
+        }
+      }
+    };
+    await walkDir(sitePackages, 0);
+    // Prioritize `.pyi` stubs first.
+    collected.sort((a, b) => Number(b.uri.path.endsWith('.pyi')) - Number(a.uri.path.endsWith('.pyi')));
+    for (let i = 0; i < collected.length; i += BATCH) {
+      await Promise.all(collected.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize)));
+    }
+  }
+
+  scan(): Promise<void> {
+    this.ready = this.ready.then(async () => {
+      const started = Date.now();
+      this.indexing = true;
+      this.changed.fire();
+
+      for (const key of [...this.index.files.keys()]) {
+        if (!this.open.has(key)) {
+          this.forget(key);
+        }
+      }
+
+      // 1. Bundled stdlib stubs.
+      const stubEntries = await Promise.resolve(vscode.workspace.fs.readDirectory(this.stubsFolder)).catch(() => []);
+      const stubItems = stubEntries
+        .filter(([name]) => name.endsWith('.pyi'))
+        .map(([name]) => {
+          const uri = vscode.Uri.joinPath(this.stubsFolder, name);
+          this.stubs.add(uri.toString());
+          return { uri, moduleName: moduleNameFromPath(name) };
+        });
+
+      // 2. Workspace Python files.
+      const wsFiles = (await vscode.workspace.findFiles('**/*.{py,pyi}', this.excludeGlob()))
+        .filter((uri) => !this.open.has(uri.toString()))
+        .map((uri) => ({ uri, moduleName: this.moduleNameFor(uri) }));
+
+      const maxSize = this.maxFileSize();
+      const pending = [...stubItems, ...wsFiles];
+      for (let i = 0; i < pending.length; i += BATCH) {
+        await Promise.all(pending.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize)));
+      }
+
+      // 3. Active virtual environment site-packages (when enabled).
+      if (vscode.workspace.getConfiguration('openpython.index').get<boolean>('sitePackages', true)) {
+        for (const folder of vscode.workspace.workspaceFolders ?? []) {
+          const sp = await this.findSitePackages(folder);
+          if (sp) {
+            await this.indexSitePackages(sp, maxSize);
+          }
+        }
+      }
+
+      this.indexing = false;
+      this.indexed = true;
+      this.log.info(`Indexed ${this.index.files.size} files, ${this.index.symbolCount} symbols, in ${Date.now() - started} ms.`);
+      this.changed.fire();
+    });
+    return this.ready;
+  }
+}

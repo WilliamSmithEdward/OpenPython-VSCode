@@ -1,0 +1,81 @@
+/**
+ * Pure Jinja2 / Django HTML template analyzer (zero `vscode` imports):
+ * - Block/macro outline (`{% block content %}`, `{% macro button() %}`)
+ * - Folding ranges (`{% block %}`..`{% endblock %}`, `{% if %}`..`{% endif %}`, `{% for %}`..`{% endfor %}`)
+ * - Template path links (`{% extends "base.html" %}`, `{% include "nav.html" %}`)
+ * - Directive completions after `{% `
+ */
+import type { Span } from './ast';
+
+export interface JinjaSymbol extends Span {
+  kind: 'block' | 'macro';
+  name: string;
+}
+
+export interface JinjaLink extends Span {
+  template: string;
+}
+
+export const JINJA_DIRECTIVES = [
+  { name: 'block', snippet: 'block ${1:content} %}\n\t$0\n{% endblock' },
+  { name: 'extends', snippet: 'extends "${1:base.html}"' },
+  { name: 'include', snippet: 'include "${1:partial.html}"' },
+  { name: 'if', snippet: 'if ${1:condition} %}\n\t$0\n{% endif' },
+  { name: 'elif', snippet: 'elif ${1:condition}' },
+  { name: 'else', snippet: 'else' },
+  { name: 'for', snippet: 'for ${1:item} in ${2:items} %}\n\t$0\n{% endfor' },
+  { name: 'macro', snippet: 'macro ${1:name}(${2:args}) %}\n\t$0\n{% endmacro' },
+  { name: 'set', snippet: 'set ${1:var} = ${2:value}' },
+  { name: 'with', snippet: 'with ${1:var}=${2:value} %}\n\t$0\n{% endwith' },
+  { name: 'csrf_token', snippet: 'csrf_token' },
+  { name: 'url', snippet: "url '${1:name}'" },
+  { name: 'static', snippet: "static '${1:path}'" },
+  { name: 'load', snippet: 'load ${1:static}' },
+] as const;
+
+const OPEN_TAGS = new Set(['block', 'if', 'for', 'macro', 'with', 'call', 'filter', 'autoescape']);
+
+export function analyzeJinja(src: string): { symbols: JinjaSymbol[]; folds: Span[]; links: JinjaLink[] } {
+  const symbols: JinjaSymbol[] = [];
+  const folds: Span[] = [];
+  const links: JinjaLink[] = [];
+  const stack: { tag: string; start: number }[] = [];
+
+  const tagRe = /\{%-?\s*(\w+)([\s\S]*?)-?%\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(src)) !== null) {
+    const tag = m[1];
+    const rest = m[2];
+    const start = m.index;
+    const end = m.index + m[0].length;
+
+    if (OPEN_TAGS.has(tag)) {
+      stack.push({ tag, start });
+      if (tag === 'block' || tag === 'macro') {
+        const nameMatch = /^\s*([A-Za-z_]\w*)/.exec(rest);
+        if (nameMatch) {
+          symbols.push({ kind: tag, name: nameMatch[1], start, end });
+        }
+      }
+    } else if (tag.startsWith('end')) {
+      const target = tag.slice(3);
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].tag === target) {
+          const opened = stack.splice(i, 1)[0];
+          if (src.slice(opened.start, end).includes('\n')) {
+            folds.push({ start: opened.start, end });
+          }
+          break;
+        }
+      }
+    } else if (tag === 'extends' || tag === 'include') {
+      const strMatch = /["']([^"']+)["']/.exec(rest);
+      if (strMatch) {
+        const strStart = m.index + m[0].indexOf(strMatch[0]);
+        links.push({ template: strMatch[1], start: strStart, end: strStart + strMatch[0].length });
+      }
+    }
+  }
+
+  return { symbols, folds, links };
+}

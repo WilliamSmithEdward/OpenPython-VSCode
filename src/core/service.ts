@@ -1,0 +1,1221 @@
+/**
+ * Core language intelligence service (zero `vscode` imports).
+ *
+ * Provides document parsing, type inference & narrowing, name resolution,
+ * Visual Studio Quick Info-style hovers, completion, signature help,
+ * and reference finding.
+ */
+import { pathAt, walk, type Attribute, type Call, type ClassDef, type Expr, type FunctionDef, type Module, type Node, type Span, type Stmt, type SyntaxError } from './ast';
+import type { DocNotes } from './docstrings';
+import type { Index } from './index';
+import { KEYWORDS, type Comment, type Token } from './lexer';
+import { parse } from './parser';
+import { analyze, type FileInfo, type ParamInfo, type Sym, type SymKind } from './symbols';
+
+export interface Doc {
+  uri: string;
+  src: string;
+  module: Module;
+  tokens: Token[];
+  comments: Comment[];
+  errors: SyntaxError[];
+  info: FileInfo;
+  tooDeep?: boolean;
+}
+
+export function openDoc(uri: string, src: string, moduleName = '', isStub = false): Doc {
+  const parsed = parse(src);
+  const info = analyze(uri, moduleName, parsed.module, src, isStub);
+  return {
+    uri,
+    src,
+    module: parsed.module,
+    tokens: parsed.tokens,
+    comments: parsed.comments,
+    errors: parsed.errors,
+    info,
+    tooDeep: parsed.tooDeep,
+  };
+}
+
+export interface LocalBinding {
+  name: string;
+  type?: string;
+  start: number;
+  end: number;
+  isParam?: boolean;
+}
+
+export interface Resolved {
+  syms: Sym[];
+  local?: LocalBinding;
+  moduleName?: string;
+}
+
+export interface HoverInfo {
+  signature: string;
+  summary?: string;
+  notes?: DocNotes;
+  deprecated?: boolean;
+  range: Span;
+}
+
+export interface CompletionItemInfo {
+  label: string;
+  kind: SymKind | 'keyword';
+  detail?: string;
+  sym?: Sym;
+  insertText?: string;
+  deprecated?: boolean;
+  /** Optional auto-import edit applied when the item is accepted. */
+  autoImport?: { module: string; name: string };
+}
+
+export interface SignatureHelpInfo {
+  label: string;
+  params: { label: string; doc?: string }[];
+  activeParam: number;
+  summary?: string;
+}
+
+export const TOKEN_TYPES = [
+  'namespace',
+  'class',
+  'typeParameter',
+  'function',
+  'method',
+  'property',
+  'parameter',
+  'variable',
+  'decorator',
+] as const;
+
+export const TOKEN_MODIFIERS = [
+  'declaration',
+  'readonly',
+  'static',
+  'deprecated',
+  'async',
+  'defaultLibrary',
+] as const;
+
+export interface SemanticTokenInfo {
+  start: number;
+  length: number;
+  type: typeof TOKEN_TYPES[number];
+  modifiers: (typeof TOKEN_MODIFIERS[number])[];
+}
+
+export interface InlayHintInfo {
+  offset: number;
+  label: string;
+  kind: 'parameter' | 'type';
+  paddingLeft?: boolean;
+  paddingRight?: boolean;
+  /** Optional double-click text edit to materialize the hint into source code. */
+  edit?: { start: number; end: number; text: string };
+}
+
+export interface InlayHintOptions {
+  parameterNames: 'none' | 'literals' | 'all';
+  variableTypes: boolean;
+  returnTypes: boolean;
+}
+
+export interface HighlightInfo {
+  start: number;
+  end: number;
+  write: boolean;
+}
+
+export interface CallSiteInfo {
+  caller?: Sym;
+  callee: Sym;
+  span: Span;
+}
+
+export function formatParams(params: readonly ParamInfo[] | undefined, dropFirst = false): string {
+  if (!params || params.length === 0) {
+    return '';
+  }
+  const list = dropFirst ? params.slice(1) : params;
+  const parts: string[] = [];
+  let addedPosOnly = false;
+  let addedKwOnly = false;
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i];
+    if (p.kwOnly && !addedKwOnly && !p.star) {
+      parts.push('*');
+      addedKwOnly = true;
+    }
+    let text = `${p.star ?? ''}${p.name}`;
+    if (p.type) {
+      text += `: ${p.type}`;
+    }
+    if (p.default) {
+      text += ` = ${p.default}`;
+    }
+    parts.push(text);
+    if (p.posOnly && !list[i + 1]?.posOnly && !addedPosOnly) {
+      parts.push('/');
+      addedPosOnly = true;
+    }
+    if (p.star === '*') {
+      addedKwOnly = true;
+    }
+  }
+  return parts.join(', ');
+}
+
+export function formatSignature(sym: Sym): string {
+  switch (sym.kind) {
+    case 'class': {
+      const tp = sym.typeParams?.length ? `[${sym.typeParams.join(', ')}]` : '';
+      const bases = sym.bases?.length ? `(${sym.bases.join(', ')})` : '';
+      return `class ${sym.name}${tp}${bases}`;
+    }
+    case 'function':
+    case 'method': {
+      const prefix = sym.isAsync ? 'async def' : 'def';
+      const tp = sym.typeParams?.length ? `[${sym.typeParams.join(', ')}]` : '';
+      const owner = sym.container ? `${sym.container.split('.').pop()}.` : '';
+      const params = formatParams(sym.params);
+      const ret = sym.type ? ` -> ${sym.type}` : '';
+      return `${prefix} ${owner}${sym.name}${tp}(${params})${ret}`;
+    }
+    case 'property': {
+      const owner = sym.container ? `${sym.container.split('.').pop()}.` : '';
+      return `(property) ${owner}${sym.name}${sym.type ? `: ${sym.type}` : ''}`;
+    }
+    case 'typeAlias': {
+      const tp = sym.typeParams?.length ? `[${sym.typeParams.join(', ')}]` : '';
+      return `type ${sym.name}${tp} = ${sym.value ?? '...'}`;
+    }
+    case 'constant':
+    case 'variable': {
+      const tag = sym.kind === 'constant' ? '(constant)' : '(variable)';
+      return `${tag} ${sym.name}${sym.type ? `: ${sym.type}` : ''}${sym.value ? ` = ${sym.value}` : ''}`;
+    }
+    case 'module':
+      return `(module) ${sym.fqn}`;
+  }
+}
+
+/** Official Python 3 documentation URL for a stdlib stub symbol. */
+export function docsPage(sym: Sym): string | undefined {
+  const mod = sym.fqn.split('.')[0];
+  if (!mod) return undefined;
+  if (mod === 'builtins') {
+    const anchor = sym.kind === 'function' ? sym.name : sym.container ? sym.fqn.replace(/^builtins\./, '') : sym.name;
+    return `https://docs.python.org/3/library/functions.html#${anchor}`;
+  }
+  return `https://docs.python.org/3/library/${mod}.html#${sym.fqn}`;
+}
+
+export class Service {
+  constructor(private readonly index: Index) {}
+
+  hasDeprecatedName(name: string): boolean {
+    return this.index.hasDeprecatedName(name);
+  }
+
+  /** Enclosing function and class nodes along an AST path. */
+  private enclosing(path: readonly Node[]): { fn?: FunctionDef; cls?: ClassDef } {
+    let fn: FunctionDef | undefined;
+    let cls: ClassDef | undefined;
+    for (let i = path.length - 1; i >= 0; i--) {
+      const n = path[i];
+      if (!fn && n.kind === 'FunctionDef') {
+        fn = n;
+      } else if (!cls && n.kind === 'ClassDef') {
+        cls = n;
+        break;
+      }
+    }
+    return { fn, cls };
+  }
+
+  /** Computes and caches full-function locals once per `FunctionDef` for file-wide walks. */
+  private cachedLocals(
+    doc: Doc,
+    path: readonly Node[],
+    cache: Map<FunctionDef, Map<string, LocalBinding>>,
+  ): { fn?: FunctionDef; cls?: ClassDef; locals?: Map<string, LocalBinding> } {
+    const { fn, cls } = this.enclosing(path);
+    if (!fn) {
+      return { cls };
+    }
+    let locals = cache.get(fn);
+    if (!locals) {
+      locals = this.localsIn(doc, fn, cls, fn.end);
+      cache.set(fn, locals);
+    }
+    return { fn, cls, locals };
+  }
+
+  /** Collects local variable bindings visible in `fn` up to `offset`. */
+  private localsIn(doc: Doc, fn: FunctionDef, cls: ClassDef | undefined, offset: number): Map<string, LocalBinding> {
+    const locals = new Map<string, LocalBinding>();
+    for (let i = 0; i < fn.params.length; i++) {
+      const p = fn.params[i];
+      if (!p.name.name) {
+        continue;
+      }
+      let type = p.annotation ? doc.src.slice(p.annotation.start, p.annotation.end).trim() : undefined;
+      if (!type && i === 0 && cls && (p.name.name === 'self' || p.name.name === 'cls')) {
+        type = cls.name.name;
+      }
+      locals.set(p.name.name, { name: p.name.name, type, start: p.name.start, end: p.name.end, isParam: true });
+    }
+
+    const collectTarget = (target: Expr, type: string | undefined): void => {
+      if (target.kind === 'Name') {
+        if (!locals.has(target.name) || type) {
+          locals.set(target.name, { name: target.name, type, start: target.start, end: target.end });
+        }
+      } else if (target.kind === 'Tuple' || target.kind === 'List') {
+        for (const item of target.items) {
+          collectTarget(item, undefined);
+        }
+      }
+    };
+
+    const visitStmts = (stmts: readonly Stmt[]): void => {
+      for (const stmt of stmts) {
+        if (stmt.start > offset) {
+          break;
+        }
+        if (stmt.kind === 'AnnAssign') {
+          const ann = doc.src.slice(stmt.annotation.start, stmt.annotation.end).trim();
+          collectTarget(stmt.target, ann);
+        } else if (stmt.kind === 'Assign') {
+          const inferred = this.inferExprType(doc, stmt.value, [doc.module, ...(cls ? [cls] : []), fn], locals);
+          for (const t of stmt.targets) {
+            collectTarget(t, inferred);
+          }
+        } else if (stmt.kind === 'For') {
+          collectTarget(stmt.target, undefined);
+          visitStmts(stmt.body);
+          visitStmts(stmt.orelse);
+        } else if (stmt.kind === 'With') {
+          for (const item of stmt.items) {
+            if (item.optionalVars) {
+              collectTarget(item.optionalVars, undefined);
+            }
+          }
+          visitStmts(stmt.body);
+        } else if (stmt.kind === 'If') {
+          // Simple isinstance(x, T) narrowing inside the `if` body when offset is inside it.
+          if (offset >= stmt.start && offset <= stmt.end) {
+            const narrowed = this.extractIsInstanceNarrowing(doc, stmt.test);
+            if (narrowed && stmt.body.length > 0 && offset >= stmt.body[0].start && offset <= stmt.body[stmt.body.length - 1].end) {
+              const prev = locals.get(narrowed.name);
+              locals.set(narrowed.name, {
+                name: narrowed.name,
+                type: narrowed.type,
+                start: prev?.start ?? stmt.test.start,
+                end: prev?.end ?? stmt.test.end,
+              });
+            }
+          }
+          visitStmts(stmt.body);
+          visitStmts(stmt.orelse);
+        } else if (stmt.kind === 'While') {
+          visitStmts(stmt.body);
+          visitStmts(stmt.orelse);
+        } else if (stmt.kind === 'Try') {
+          visitStmts(stmt.body);
+          for (const h of stmt.handlers) {
+            if (h.name) {
+              const t = h.type ? doc.src.slice(h.type.start, h.type.end).trim() : undefined;
+              locals.set(h.name.name, { name: h.name.name, type: t, start: h.name.start, end: h.name.end });
+            }
+            visitStmts(h.body);
+          }
+          visitStmts(stmt.orelse);
+          visitStmts(stmt.finalbody);
+        } else if (stmt.kind === 'FunctionDef' || stmt.kind === 'ClassDef') {
+          if (stmt.name.name) {
+            locals.set(stmt.name.name, { name: stmt.name.name, start: stmt.name.start, end: stmt.name.end });
+          }
+        }
+      }
+    };
+
+    visitStmts(fn.body);
+    return locals;
+  }
+
+  private extractIsInstanceNarrowing(doc: Doc, test: Expr): { name: string; type: string } | undefined {
+    if (test.kind === 'Call' && test.callee.kind === 'Name' && test.callee.name === 'isinstance' && test.args.length === 2) {
+      const target = test.args[0].value;
+      const typeArg = test.args[1].value;
+      if (target.kind === 'Name' && (typeArg.kind === 'Name' || typeArg.kind === 'Attribute')) {
+        return { name: target.name, type: doc.src.slice(typeArg.start, typeArg.end).trim() };
+      }
+    }
+    return undefined;
+  }
+
+  /** Infers the type string (e.g. `str`, `User`, `list[int]`) of an expression. */
+  inferExprType(doc: Doc, expr: Expr, path: readonly Node[], locals?: Map<string, LocalBinding>): string | undefined {
+    switch (expr.kind) {
+      case 'Literal':
+        return expr.type === 'none' ? 'None' : expr.type === 'ellipsis' ? 'Ellipsis' : expr.type;
+      case 'List':
+        return 'list';
+      case 'Tuple':
+        return 'tuple';
+      case 'Dict':
+        return 'dict';
+      case 'Set':
+        return 'set';
+      case 'Name': {
+        const local = locals?.get(expr.name);
+        if (local?.type) {
+          return local.type;
+        }
+        const resolved = this.resolveName(doc, expr.name, path, locals);
+        const sym = resolved?.syms[0];
+        if (!sym) {
+          return undefined;
+        }
+        if (sym.kind === 'class') {
+          return sym.fqn;
+        }
+        return sym.type;
+      }
+      case 'Call': {
+        const calleeResolved = this.resolveExpr(doc, expr.callee, path, locals);
+        const sym = calleeResolved?.syms[0];
+        if (!sym) {
+          return undefined;
+        }
+        if (sym.kind === 'class') {
+          return sym.fqn;
+        }
+        return sym.type;
+      }
+      case 'Attribute': {
+        const resolved = this.resolveAttribute(doc, expr, path, locals);
+        const sym = resolved?.syms[0];
+        if (!sym) {
+          return undefined;
+        }
+        return sym.kind === 'class' ? sym.fqn : sym.type;
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  /** Resolves a simple name in scope (locals -> module symbols -> imports -> builtins). */
+  private resolveName(doc: Doc, name: string, path: readonly Node[], locals?: Map<string, LocalBinding>): Resolved | undefined {
+    const local = locals?.get(name);
+    if (local) {
+      return { syms: [], local };
+    }
+
+    // Check enclosing class / module declarations.
+    const { cls } = this.enclosing(path);
+    if (cls && cls.name.name === name) {
+      const sym = doc.info.byStart.get(cls.name.start);
+      if (sym) {
+        return { syms: [sym] };
+      }
+    }
+    const modSym = doc.info.symbols.find((s) => s.name === name);
+    if (modSym) {
+      return { syms: [modSym] };
+    }
+
+    // Check imports.
+    const imp = doc.info.imports.find((i) => i.local === name);
+    if (imp) {
+      const targetMod = this.index.resolveImportModule(doc.info, imp.module, imp.level);
+      if (imp.importedName) {
+        const sym = this.index.moduleMember(targetMod, imp.importedName);
+        if (sym) {
+          return { syms: [sym] };
+        }
+      } else {
+        return { syms: [], moduleName: targetMod };
+      }
+    }
+
+    // Check star imports.
+    for (const starImp of doc.info.imports) {
+      if (starImp.star) {
+        const targetMod = this.index.resolveImportModule(doc.info, starImp.module, starImp.level);
+        const sym = this.index.moduleMember(targetMod, name);
+        if (sym) {
+          return { syms: [sym] };
+        }
+      }
+    }
+
+    // Check builtins.
+    const builtin = this.index.lookup(`builtins.${name}`);
+    if (builtin.length > 0) {
+      return { syms: [...builtin] };
+    }
+
+    return undefined;
+  }
+
+  private resolveAttribute(doc: Doc, attr: Attribute, path: readonly Node[], locals?: Map<string, LocalBinding>): Resolved | undefined {
+    if (!attr.name.name) {
+      return undefined;
+    }
+    // Check if the receiver is an imported module.
+    const objResolved = this.resolveExpr(doc, attr.object, path, locals);
+    if (objResolved?.moduleName) {
+      const member = this.index.moduleMember(objResolved.moduleName, attr.name.name);
+      if (member) {
+        return { syms: [member] };
+      }
+      const subMod = `${objResolved.moduleName}.${attr.name.name}`;
+      if (this.index.moduleFiles(subMod).length > 0) {
+        return { syms: [], moduleName: subMod };
+      }
+      return undefined;
+    }
+
+    // Otherwise infer receiver's class type and look up member through MRO.
+    const rawType = this.inferExprType(doc, attr.object, path, locals);
+    if (!rawType) {
+      return undefined;
+    }
+    const baseType = rawType.replace(/\[.*\]$/, '').split('|')[0].trim();
+    const classFqn = this.index.resolveClassName(doc.info, baseType);
+    // Check the current document's own class declarations first when the document is not indexed (e.g. `git:` diff snapshots).
+    if (!this.index.files.has(doc.uri)) {
+      const localClass = doc.info.symbols.find((s) => s.kind === 'class' && (s.name === baseType || (classFqn && s.fqn === classFqn)));
+      const localMember = localClass?.members?.find((m) => m.name === attr.name.name);
+      if (localMember) {
+        return { syms: [localMember] };
+      }
+    }
+    if (!classFqn) {
+      return undefined;
+    }
+    const member = this.index.members(classFqn).find((m) => m.name === attr.name.name);
+    return member ? { syms: [member] } : undefined;
+  }
+
+  private resolveExpr(doc: Doc, expr: Expr, path: readonly Node[], locals?: Map<string, LocalBinding>): Resolved | undefined {
+    if (expr.kind === 'Name') {
+      return this.resolveName(doc, expr.name, path, locals);
+    }
+    if (expr.kind === 'Attribute') {
+      return this.resolveAttribute(doc, expr, path, locals);
+    }
+    return undefined;
+  }
+
+  /** Resolves whatever symbol or local variable is at `offset`. */
+  resolve(doc: Doc, offset: number): Resolved | undefined {
+    const path = pathAt(doc.module, offset);
+    const leaf = path[path.length - 1];
+    if (!leaf) {
+      return undefined;
+    }
+
+    // On a declaration's own name.
+    const declared = doc.info.byStart.get(leaf.start);
+    if (declared) {
+      return { syms: [declared] };
+    }
+
+    const { fn, cls } = this.enclosing(path);
+    const locals = fn ? this.localsIn(doc, fn, cls, offset) : undefined;
+
+      if (leaf.kind === 'Name') {
+      const local = locals?.get(leaf.name);
+      if (local?.isParam && fn?.name.name.startsWith('test')) {
+        const fix = this.index.fixture(leaf.name);
+        if (fix && !local.type) {
+          return { syms: [fix] };
+        }
+      }
+      return this.resolveName(doc, leaf.name, path, locals);
+    }
+    if (leaf.kind === 'Ident') {
+      const parent = path[path.length - 2];
+      // Resolve pytest fixture parameter in `def test_*(fixture_name):`
+      if (parent?.kind === 'Param' && parent.name === leaf && fn?.name.name.startsWith('test')) {
+        const fix = this.index.fixture(leaf.name);
+        if (fix) {
+          return { syms: [fix] };
+        }
+      }
+      if (parent?.kind === 'Attribute' && parent.name === leaf) {
+        return this.resolveAttribute(doc, parent, path, locals);
+      }
+      if (parent?.kind === 'Alias') {
+        const impStmt = path[path.length - 3];
+        if (impStmt?.kind === 'ImportFrom') {
+          const modPath = impStmt.module.map((id) => id.name).join('.');
+          const targetMod = this.index.resolveImportModule(doc.info, modPath, impStmt.level);
+          const sym = this.index.moduleMember(targetMod, parent.name[0]?.name ?? leaf.name);
+          if (sym) {
+            return { syms: [sym] };
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  hover(doc: Doc, offset: number): HoverInfo | undefined {
+    const path = pathAt(doc.module, offset);
+    const leaf = path[path.length - 1];
+    if (!leaf) {
+      return undefined;
+    }
+    // Literal value preview.
+    if (leaf.kind === 'Literal') {
+      const typeLabel = leaf.type === 'none' ? 'None' : leaf.type === 'ellipsis' ? 'Ellipsis' : leaf.type;
+      return {
+        signature: `(literal) ${typeLabel} = ${leaf.raw.length > 80 ? `${leaf.raw.slice(0, 77)}...` : leaf.raw}`,
+        range: { start: leaf.start, end: leaf.end },
+      };
+    }
+    if (leaf.kind !== 'Name' && leaf.kind !== 'Ident') {
+      return undefined;
+    }
+    const resolved = this.resolve(doc, offset);
+    if (!resolved) {
+      return undefined;
+    }
+    const sym = resolved.syms[0];
+    if (sym) {
+      // Fall back to overridden parent method's docstring if this method has none.
+      const inherited = !sym.summary && !sym.notes && sym.kind === 'method' ? this.overriddenMethod(sym) : undefined;
+      return {
+        signature: formatSignature(sym),
+        summary: sym.summary ?? inherited?.summary,
+        notes: sym.notes ?? inherited?.notes,
+        deprecated: sym.deprecated,
+        range: { start: leaf.start, end: leaf.end },
+      };
+    }
+    if (resolved.local) {
+      const tag = resolved.local.isParam ? '(parameter)' : '(variable)';
+      return {
+        signature: `${tag} ${resolved.local.name}${resolved.local.type ? `: ${resolved.local.type}` : ''}`,
+        range: { start: leaf.start, end: leaf.end },
+      };
+    }
+    if (resolved.moduleName) {
+      const modFile = this.index.moduleFiles(resolved.moduleName)[0];
+      return {
+        signature: `(module) ${resolved.moduleName}`,
+        summary: modFile?.summary,
+        range: { start: leaf.start, end: leaf.end },
+      };
+    }
+    return undefined;
+  }
+
+  complete(doc: Doc, offset: number): CompletionItemInfo[] {
+    const path = pathAt(doc.module, offset);
+    const { fn, cls } = this.enclosing(path);
+    const locals = fn ? this.localsIn(doc, fn, cls, offset) : undefined;
+
+    // 0. Override method completion right after `def ` inside a class body.
+    if (cls) {
+      const lineBefore = doc.src.slice(doc.src.lastIndexOf('\n', offset - 1) + 1, offset);
+      if (/^[ \t]+def\s+\w*$/.test(lineBefore)) {
+        const clsSym = doc.info.byStart.get(cls.name.start);
+        if (clsSym) {
+          const ownMethods = new Set((clsSym.members ?? []).map((m) => m.name));
+          const overrides: CompletionItemInfo[] = [];
+          const seenOv = new Set<string>();
+          for (const base of this.index.hierarchy(clsSym.fqn).slice(1)) {
+            for (const m of base.members ?? []) {
+              if (m.kind === 'method' && !ownMethods.has(m.name) && !seenOv.has(m.name)) {
+                seenOv.add(m.name);
+                const params = formatParams(m.params);
+                const ret = m.type ? ` -> ${m.type}` : '';
+                const callArgs = (m.params ?? []).slice(1).filter((p) => !p.star).map((p) => p.name).join(', ');
+                overrides.push({
+                  label: m.name,
+                  kind: 'method',
+                  detail: `override ${base.name}.${m.name}`,
+                  sym: m,
+                  insertText: `${m.name}(${params})${ret}:\n    return super().${m.name}(${callArgs})`,
+                });
+              }
+            }
+          }
+          if (overrides.length > 0) {
+            return overrides;
+          }
+        }
+      }
+    }
+
+    // 1. Attribute completion right after `obj.` or `obj.pre`
+    const attrNode = [...path].reverse().find((n): n is Attribute => n.kind === 'Attribute' && offset >= n.dotEnd);
+    if (attrNode) {
+      const objResolved = this.resolveExpr(doc, attrNode.object, path, locals);
+      if (objResolved?.moduleName) {
+        const items: CompletionItemInfo[] = [];
+        const seen = new Set<string>();
+        for (const file of this.index.moduleFiles(objResolved.moduleName)) {
+          for (const sym of file.symbols) {
+            if (!seen.has(sym.name)) {
+              seen.add(sym.name);
+              items.push({ label: sym.name, kind: sym.kind, detail: formatSignature(sym), sym, deprecated: sym.deprecated });
+            }
+          }
+        }
+        return items;
+      }
+      const rawType = this.inferExprType(doc, attrNode.object, path, locals);
+      if (rawType) {
+        const baseType = rawType.replace(/\[.*\]$/, '').split('|')[0].trim();
+        const classFqn = this.index.resolveClassName(doc.info, baseType);
+        if (classFqn) {
+          return this.index.members(classFqn).map((m) => ({
+            label: m.name,
+            kind: m.kind,
+            detail: formatSignature(m),
+            sym: m,
+            deprecated: m.deprecated,
+          }));
+        }
+      }
+      return [];
+    }
+
+    // 2. General scope completion: keyword arguments inside a call, locals, module symbols, imports, builtins, keywords.
+    const items: CompletionItemInfo[] = [];
+    const seen = new Set<string>();
+    const add = (item: CompletionItemInfo): void => {
+      if (!seen.has(item.label)) {
+        seen.add(item.label);
+        items.push(item);
+      }
+    };
+
+    // Keyword argument completion (`param=`) when inside a call's argument list.
+    const callNode = [...path].reverse().find((n): n is Call => n.kind === 'Call' && offset >= n.argsStart);
+    if (callNode) {
+      const calleeSym = this.resolveExpr(doc, callNode.callee, path, locals)?.syms[0];
+      const targetSym = calleeSym?.kind === 'class'
+        ? this.index.members(calleeSym.fqn).find((m) => m.name === '__init__')
+        : calleeSym;
+      if (targetSym?.params) {
+        const used = new Set(callNode.args.map((a) => a.name?.name).filter(Boolean));
+        const skipFirst = calleeSym?.kind === 'class' || (targetSym.kind === 'method' && !targetSym.isStatic);
+        const params = skipFirst ? targetSym.params.slice(1) : targetSym.params;
+        for (const p of params) {
+          if (p.name && !p.star && !p.posOnly && !used.has(p.name)) {
+            add({ label: `${p.name}=`, kind: 'variable', detail: p.type ? `${p.name}: ${p.type}` : p.name });
+          }
+        }
+      }
+    }
+
+    if (locals) {
+      for (const local of locals.values()) {
+        add({ label: local.name, kind: 'variable', detail: local.type });
+      }
+    }
+    for (const sym of doc.info.symbols) {
+      add({ label: sym.name, kind: sym.kind, detail: formatSignature(sym), sym, deprecated: sym.deprecated });
+    }
+    for (const imp of doc.info.imports) {
+      if (!imp.star) {
+        add({ label: imp.local, kind: 'module', detail: imp.importedName ? `${imp.module}.${imp.importedName}` : imp.module });
+      }
+    }
+    for (const file of this.index.moduleFiles('builtins')) {
+      for (const sym of file.symbols) {
+        add({ label: sym.name, kind: sym.kind, detail: formatSignature(sym), sym, deprecated: sym.deprecated });
+      }
+    }
+    for (const kw of KEYWORDS) {
+      add({ label: kw, kind: 'keyword' });
+    }
+
+    // Auto-import completions from workspace modules when user has typed at least 2 prefix chars.
+    const prefixMatch = /([A-Za-z_]\w*)$/.exec(doc.src.slice(Math.max(0, offset - 40), offset));
+    const prefix = prefixMatch?.[1] ?? '';
+    if (prefix.length >= 2) {
+      for (const sym of this.index.searchSymbols(prefix, 30, true)) {
+        if (sym.fqn.includes('.') && !sym.fqn.startsWith('builtins.') && !seen.has(sym.name)) {
+          const mod = sym.fqn.slice(0, sym.fqn.lastIndexOf('.'));
+          if (mod && mod !== doc.info.moduleName) {
+            add({
+              label: sym.name,
+              kind: sym.kind,
+              detail: `Auto-import from ${mod}`,
+              sym,
+              deprecated: sym.deprecated,
+              autoImport: { module: mod, name: sym.name },
+            });
+          }
+        }
+      }
+    }
+
+    return items;
+  }
+
+  signatureHelp(doc: Doc, offset: number): SignatureHelpInfo | undefined {
+    const path = pathAt(doc.module, offset);
+    const call = [...path].reverse().find((n): n is Call => n.kind === 'Call' && offset >= n.argsStart);
+    if (!call) {
+      return undefined;
+    }
+    const { fn, cls } = this.enclosing(path);
+    const locals = fn ? this.localsIn(doc, fn, cls, offset) : undefined;
+    const calleeSym = this.resolveExpr(doc, call.callee, path, locals)?.syms[0];
+    if (!calleeSym) {
+      return undefined;
+    }
+    const targetSym = calleeSym.kind === 'class'
+      ? this.index.members(calleeSym.fqn).find((m) => m.name === '__init__') ?? calleeSym
+      : calleeSym;
+    if (!targetSym.params) {
+      return undefined;
+    }
+
+    const skipFirst = calleeSym.kind === 'class' || (targetSym.kind === 'method' && !targetSym.isStatic);
+    const params = skipFirst ? targetSym.params.slice(1) : targetSym.params;
+
+    // Count commas before `offset` inside `call` at top level to determine active parameter index.
+    let activeParam = 0;
+    for (const arg of call.args) {
+      if (arg.end < offset) {
+        activeParam++;
+      } else {
+        break;
+      }
+    }
+
+    const formattedParams = params.map((p) => {
+      let label = `${p.star ?? ''}${p.name}`;
+      if (p.type) {
+        label += `: ${p.type}`;
+      }
+      if (p.default) {
+        label += ` = ${p.default}`;
+      }
+      return { label, doc: targetSym.notes?.params?.[p.name] };
+    });
+
+    const label = `${calleeSym.name}(${formattedParams.map((p) => p.label).join(', ')})${targetSym.type ? ` -> ${targetSym.type}` : ''}`;
+    return {
+      label,
+      params: formattedParams,
+      activeParam: Math.min(activeParam, Math.max(formattedParams.length - 1, 0)),
+      summary: targetSym.summary ?? calleeSym.summary,
+    };
+  }
+
+  /** Finds all reference spans in `doc` that resolve to `target`. */
+  references(doc: Doc, target: Resolved): Span[] {
+    const spans: Span[] = [];
+    const targetSym = target.syms[0];
+    const targetName = targetSym?.name ?? target.local?.name;
+    if (!targetName) {
+      return spans;
+    }
+
+    walk(doc.module, (node) => {
+      if (node.kind === 'Name' && node.name === targetName) {
+        const res = this.resolve(doc, node.start);
+        if (targetSym && res?.syms.some((s) => s.fqn === targetSym.fqn)) {
+          spans.push({ start: node.start, end: node.end });
+        } else if (target.local && res?.local?.start === target.local.start) {
+          spans.push({ start: node.start, end: node.end });
+        }
+      } else if (node.kind === 'Attribute' && node.name.name === targetName) {
+        const res = this.resolve(doc, node.name.start);
+        if (targetSym && res?.syms.some((s) => s.fqn === targetSym.fqn)) {
+          spans.push({ start: node.name.start, end: node.name.end });
+        }
+      } else if ((node.kind === 'FunctionDef' || node.kind === 'ClassDef') && node.name.name === targetName) {
+        const decl = doc.info.byStart.get(node.name.start);
+        if (targetSym && decl?.fqn === targetSym.fqn) {
+          spans.push({ start: node.name.start, end: node.name.end });
+        }
+      }
+    });
+
+    return spans;
+  }
+
+  /** Document highlights distinguishing write targets from reads. */
+  highlights(doc: Doc, offset: number): HighlightInfo[] {
+    const resolved = this.resolve(doc, offset);
+    if (!resolved) {
+      return [];
+    }
+    const spans = this.references(doc, resolved);
+    const writeStarts = new Set<number>();
+    const markTarget = (expr: Expr): void => {
+      if (expr.kind === 'Name') {
+        writeStarts.add(expr.start);
+      } else if (expr.kind === 'Attribute') {
+        writeStarts.add(expr.name.start);
+      } else if (expr.kind === 'Tuple' || expr.kind === 'List') {
+        expr.items.forEach(markTarget);
+      } else if (expr.kind === 'Starred') {
+        markTarget(expr.value);
+      }
+    };
+    walk(doc.module, (node) => {
+      if (node.kind === 'Assign') {
+        node.targets.forEach(markTarget);
+      } else if (node.kind === 'AnnAssign' || node.kind === 'AugAssign') {
+        markTarget(node.target);
+      } else if (node.kind === 'For') {
+        markTarget(node.target);
+      } else if (node.kind === 'FunctionDef' || node.kind === 'ClassDef') {
+        writeStarts.add(node.name.start);
+      }
+    });
+    return spans.map((s) => ({ start: s.start, end: s.end, write: writeStarts.has(s.start) }));
+  }
+
+  /** Go to Type Definition: returns the class symbol(s) for the inferred type at `offset`. */
+  typeDefinition(doc: Doc, offset: number): Sym[] {
+    const path = pathAt(doc.module, offset);
+    const leaf = path[path.length - 1];
+    if (!leaf) {
+      return [];
+    }
+    const { fn, cls } = this.enclosing(path);
+    const locals = fn ? this.localsIn(doc, fn, cls, offset) : undefined;
+    let rawType: string | undefined;
+    if (leaf.kind === 'Name') {
+      rawType = this.inferExprType(doc, leaf, path, locals);
+    } else if (leaf.kind === 'Ident') {
+      const parent = path[path.length - 2];
+      if (parent?.kind === 'Attribute' && parent.name === leaf) {
+        rawType = this.inferExprType(doc, parent, path, locals);
+      } else if (parent?.kind === 'Param' && parent.annotation) {
+        rawType = doc.src.slice(parent.annotation.start, parent.annotation.end).trim();
+      }
+    }
+    if (!rawType) {
+      return [];
+    }
+    const base = rawType.replace(/\[.*\]$/, '').split('|')[0].trim();
+    const classFqn = this.index.resolveClassName(doc.info, base);
+    return classFqn ? [...this.index.lookup(classFqn).filter((s) => s.kind === 'class')] : [];
+  }
+
+  /** Finds the base class method overridden by `methodSym`, if any. */
+  overriddenMethod(methodSym: Sym): Sym | undefined {
+    if (methodSym.kind !== 'method' || !methodSym.container) {
+      return undefined;
+    }
+    const bases = this.index.hierarchy(methodSym.container).slice(1);
+    for (const base of bases) {
+      const found = base.members?.find((m) => m.name === methodSym.name && m.kind === 'method');
+      if (found) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+
+  /** Go to Implementation: subclasses of a class, or overriding methods in subclasses. */
+  implementations(sym: Sym): Sym[] {
+    const descendants = (fqn: string): Sym[] => {
+      const out: Sym[] = [];
+      const seen = new Set<string>([fqn]);
+      const queue = [fqn];
+      for (let i = 0; i < queue.length; i++) {
+        for (const sub of this.index.subtypes(queue[i])) {
+          if (!seen.has(sub.fqn)) {
+            seen.add(sub.fqn);
+            out.push(sub);
+            queue.push(sub.fqn);
+          }
+        }
+      }
+      return out;
+    };
+
+    if (sym.kind === 'class') {
+      return descendants(sym.fqn);
+    }
+    if (sym.kind === 'method' && sym.container) {
+      const out: Sym[] = [];
+      for (const sub of descendants(sym.container)) {
+        const override = sub.members?.find((m) => m.name === sym.name && m.kind === 'method');
+        if (override) {
+          out.push(override);
+        }
+      }
+      return out;
+    }
+    return [];
+  }
+
+  /** Semantic tokens for resolved symbols in `doc` (optionally restricted to `range`). */
+  semanticTokens(doc: Doc, range?: Span, isBuiltin?: (uri: string) => boolean): SemanticTokenInfo[] {
+    const out: SemanticTokenInfo[] = [];
+    const inRange = (s: number, e: number): boolean => !range || (e >= range.start && s <= range.end);
+
+    const tokenTypeOf = (sym: Sym): typeof TOKEN_TYPES[number] => {
+      switch (sym.kind) {
+        case 'class': return 'class';
+        case 'typeAlias': return 'typeParameter';
+        case 'function': return 'function';
+        case 'method': return 'method';
+        case 'property': return 'property';
+        case 'module': return 'namespace';
+        default: return 'variable';
+      }
+    };
+
+    const modsOf = (sym: Sym, isDecl: boolean): (typeof TOKEN_MODIFIERS[number])[] => {
+      const mods: (typeof TOKEN_MODIFIERS[number])[] = [];
+      if (isDecl) mods.push('declaration');
+      if (sym.kind === 'constant') mods.push('readonly');
+      if (sym.isStatic || sym.isClassMethod) mods.push('static');
+      if (sym.isAsync) mods.push('async');
+      if (sym.deprecated) mods.push('deprecated');
+      if (isBuiltin?.(sym.uri)) mods.push('defaultLibrary');
+      return mods;
+    };
+
+    const seen = new Set<number>();
+    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+    const emit = (start: number, length: number, type: typeof TOKEN_TYPES[number], modifiers: (typeof TOKEN_MODIFIERS[number])[]): void => {
+      if (length <= 0 || seen.has(start) || !inRange(start, start + length)) {
+        return;
+      }
+      seen.add(start);
+      out.push({ start, length, type, modifiers });
+    };
+
+    walk(doc.module, (node, ancestors) => {
+      if (!inRange(node.start, node.end)) {
+        return false;
+      }
+      if (node.kind === 'FunctionDef' || node.kind === 'ClassDef') {
+        const decl = doc.info.byStart.get(node.name.start);
+        if (decl) {
+          emit(node.name.start, node.name.end - node.name.start, tokenTypeOf(decl), modsOf(decl, true));
+        }
+        for (const tp of node.typeParams) {
+          emit(tp.name.start, tp.name.end - tp.name.start, 'typeParameter', ['declaration']);
+        }
+      } else if (node.kind === 'Param' && node.name.name) {
+        emit(node.name.start, node.name.end - node.name.start, 'parameter', ['declaration']);
+      } else if (node.kind === 'Decorator') {
+        const expr = node.expr.kind === 'Call' ? node.expr.callee : node.expr;
+        if (expr.kind === 'Name') {
+          emit(expr.start, expr.end - expr.start, 'decorator', []);
+        } else if (expr.kind === 'Attribute') {
+          emit(expr.name.start, expr.name.end - expr.name.start, 'decorator', []);
+        }
+      } else if (node.kind === 'Name') {
+        const declared = doc.info.byStart.get(node.start);
+        if (declared) {
+          emit(node.start, node.end - node.start, tokenTypeOf(declared), modsOf(declared, false));
+          return;
+        }
+        const path = [...ancestors, node];
+        const { fn, locals } = this.cachedLocals(doc, path, localsCache);
+        const local = locals?.get(node.name);
+        if (local?.isParam && fn?.name.name.startsWith('test') && !local.type) {
+          const fix = this.index.fixture(node.name);
+          if (fix) {
+            emit(node.start, node.end - node.start, tokenTypeOf(fix), modsOf(fix, false));
+            return;
+          }
+        }
+        const res = this.resolveName(doc, node.name, path, locals);
+        if (res?.syms[0]) {
+          const sym = res.syms[0];
+          emit(node.start, node.end - node.start, tokenTypeOf(sym), modsOf(sym, false));
+        } else if (res?.local) {
+          emit(node.start, node.end - node.start, res.local.isParam ? 'parameter' : 'variable', []);
+        } else if (res?.moduleName) {
+          emit(node.start, node.end - node.start, 'namespace', []);
+        }
+      } else if (node.kind === 'Attribute' && node.name.name) {
+        const parent = ancestors[ancestors.length - 1];
+        if (parent?.kind !== 'Decorator') {
+          const path = [...ancestors, node];
+          const { locals } = this.cachedLocals(doc, path, localsCache);
+          const res = this.resolveAttribute(doc, node, path, locals);
+          if (res?.syms[0]) {
+            emit(node.name.start, node.name.end - node.name.start, tokenTypeOf(res.syms[0]), modsOf(res.syms[0], false));
+          }
+        }
+      }
+    });
+
+    out.sort((a, b) => a.start - b.start);
+    return out;
+  }
+
+  /** Inlay hints for parameter names, inferred variable types, and inferred return types. */
+  inlayHints(doc: Doc, range: Span, options: InlayHintOptions): InlayHintInfo[] {
+    const hints: InlayHintInfo[] = [];
+    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+
+    walk(doc.module, (node, ancestors) => {
+      if (node.end < range.start || node.start > range.end) {
+        return false;
+      }
+
+      // 1. Parameter name hints at call sites.
+      if (options.parameterNames !== 'none' && node.kind === 'Call' && node.args.length > 0) {
+        const path = [...ancestors, node];
+        const { locals } = this.cachedLocals(doc, path, localsCache);
+        const calleeSym = this.resolveExpr(doc, node.callee, path, locals)?.syms[0];
+        const targetSym = calleeSym?.kind === 'class'
+          ? this.index.members(calleeSym.fqn).find((m) => m.name === '__init__')
+          : calleeSym;
+        if (targetSym?.params) {
+          const skipFirst = calleeSym?.kind === 'class' || (targetSym.kind === 'method' && !targetSym.isStatic);
+          const params = (skipFirst ? targetSym.params.slice(1) : targetSym.params).filter((p) => !p.star);
+          for (let i = 0; i < node.args.length && i < params.length; i++) {
+            const arg = node.args[i];
+            const param = params[i];
+            if (arg.name || arg.star || !param.name || param.name.startsWith('_')) {
+              continue;
+            }
+            const isLiteral = arg.value.kind === 'Literal';
+            if (options.parameterNames === 'literals' && !isLiteral) {
+              continue;
+            }
+            // Don't hint when argument is already a Name matching the parameter name.
+            if (arg.value.kind === 'Name' && arg.value.name === param.name) {
+              continue;
+            }
+            hints.push({
+              offset: arg.start,
+              label: `${param.name}=`,
+              kind: 'parameter',
+              paddingRight: true,
+              edit: { start: arg.start, end: arg.start, text: `${param.name}=` },
+            });
+          }
+        }
+      }
+
+      // 2. Variable type hints for unannotated assignments.
+      if (options.variableTypes && node.kind === 'Assign' && node.targets.length === 1 && node.targets[0].kind === 'Name') {
+        const target = node.targets[0];
+        if (!target.name.startsWith('_')) {
+          const path = [...ancestors, node];
+          const { locals } = this.cachedLocals(doc, path, localsCache);
+          const inferred = this.inferExprType(doc, node.value, path, locals);
+          if (inferred) {
+            const short = inferred.includes('.') ? inferred.split('.').pop()! : inferred;
+            hints.push({ offset: target.end, label: `: ${short}`, kind: 'type' });
+          }
+        }
+      }
+
+      // 3. Return type hints for unannotated functions with a single obvious return literal/call type.
+      if (options.returnTypes && node.kind === 'FunctionDef' && !node.returns && node.name.name !== '__init__') {
+        const returnTypes = new Set<string>();
+        const path = [...ancestors, node];
+        const { locals } = this.cachedLocals(doc, path, localsCache);
+        walk(node, (inner) => {
+          if (inner !== node && (inner.kind === 'FunctionDef' || inner.kind === 'ClassDef')) {
+            return false;
+          }
+          if (inner.kind === 'Return') {
+            const t = inner.value ? this.inferExprType(doc, inner.value, path, locals) : 'None';
+            if (t) {
+              returnTypes.add(t.includes('.') ? t.split('.').pop()! : t);
+            }
+          }
+        });
+        if (returnTypes.size === 1) {
+          const only = [...returnTypes][0];
+          // Place hint right before `:` of the `def` header.
+          const header = doc.src.slice(node.name.end, node.body[0]?.start ?? node.end);
+          const colonIdx = header.indexOf(':');
+          if (colonIdx >= 0) {
+            const insertOff = node.name.end + colonIdx;
+            hints.push({
+              offset: insertOff,
+              label: ` -> ${only}`,
+              kind: 'type',
+              edit: { start: insertOff, end: insertOff, text: ` -> ${only}` },
+            });
+          }
+        }
+      }
+    });
+
+    return hints;
+  }
+
+  /** Outgoing calls made from inside `fnSym` in `doc`. */
+  outgoingCalls(doc: Doc, fnSym: Sym): CallSiteInfo[] {
+    const out: CallSiteInfo[] = [];
+    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+    walk(doc.module, (node, ancestors) => {
+      if (node.end < fnSym.start || node.start > fnSym.end) {
+        return false;
+      }
+      if (node.kind === 'Call') {
+        const path = [...ancestors, node];
+        const { locals } = this.cachedLocals(doc, path, localsCache);
+        const callee = this.resolveExpr(doc, node.callee, path, locals)?.syms[0];
+        if (callee && (callee.kind === 'function' || callee.kind === 'method' || callee.kind === 'class')) {
+          out.push({ caller: fnSym, callee, span: { start: node.callee.start, end: node.callee.end } });
+        }
+      }
+    });
+    return out;
+  }
+
+  /** Incoming calls to `targetSym` found inside `doc`. */
+  incomingCalls(doc: Doc, targetSym: Sym): CallSiteInfo[] {
+    const out: CallSiteInfo[] = [];
+    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+    walk(doc.module, (node, ancestors) => {
+      if (node.kind === 'Call') {
+        const path = [...ancestors, node];
+        const { fn, locals } = this.cachedLocals(doc, path, localsCache);
+        const callee = this.resolveExpr(doc, node.callee, path, locals)?.syms[0];
+        if (callee?.fqn === targetSym.fqn) {
+          const caller = fn ? doc.info.byStart.get(fn.name.start) : undefined;
+          out.push({ caller, callee, span: { start: node.callee.start, end: node.callee.end } });
+        }
+      }
+    });
+    return out;
+  }
+
+  /** Clickable import links in `doc` pointing to indexed module URIs. */
+  importLinks(doc: Doc): { start: number; end: number; targetUri: string }[] {
+    const links: { start: number; end: number; targetUri: string }[] = [];
+    for (const imp of doc.info.imports) {
+      const mod = this.index.resolveImportModule(doc.info, imp.module, imp.level);
+      const file = this.index.moduleFiles(mod)[0];
+      if (file) {
+        links.push({ start: imp.start, end: imp.end, targetUri: file.uri });
+      }
+    }
+    return links;
+  }
+
+  /** Direct module dependencies imported by `doc`. */
+  dependencies(doc: Doc): string[] {
+    const out = new Set<string>();
+    for (const imp of doc.info.imports) {
+      const mod = this.index.resolveImportModule(doc.info, imp.module, imp.level);
+      if (mod) out.add(mod);
+    }
+    return [...out];
+  }
+}

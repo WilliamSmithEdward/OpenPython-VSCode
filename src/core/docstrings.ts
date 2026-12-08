@@ -1,0 +1,208 @@
+/**
+ * Parses Python docstrings in Google, NumPy, and reST/Sphinx styles into a
+ * structured summary, parameter notes, return notes, and raised exceptions —
+ * ready for Visual Studio Quick Info-style hovers and signature help.
+ */
+
+export interface DocNotes {
+  params?: Record<string, string>;
+  returns?: string;
+  raises?: { type: string; text: string }[];
+  deprecated?: string;
+}
+
+export interface DocInfo {
+  summary: string;
+  notes: DocNotes;
+  deprecated: boolean;
+}
+
+/** Strips Python string quotes/prefixes and applies PEP 257 dedent. */
+export function unquoteDocstring(raw: string): string {
+  const quoteIdx = raw.search(/['"]/);
+  if (quoteIdx < 0) {
+    return raw;
+  }
+  const quote = raw[quoteIdx];
+  const triple = raw[quoteIdx + 1] === quote && raw[quoteIdx + 2] === quote;
+  const inner = triple
+    ? raw.slice(quoteIdx + 3, raw.length - 3)
+    : raw.slice(quoteIdx + 1, raw.length - 1);
+
+  const lines = inner.replace(/\r\n?/g, '\n').split('\n');
+  if (lines.length === 0) {
+    return '';
+  }
+  const first = lines[0].trim();
+  let minIndent = Infinity;
+  for (let i = 1; i < lines.length; i++) {
+    const stripped = lines[i].trimStart();
+    if (stripped.length > 0) {
+      minIndent = Math.min(minIndent, lines[i].length - stripped.length);
+    }
+  }
+  const dedented = [first];
+  for (let i = 1; i < lines.length; i++) {
+    dedented.push(minIndent < Infinity ? lines[i].slice(minIndent).trimEnd() : lines[i].trimEnd());
+  }
+  while (dedented.length > 0 && dedented[0] === '') {
+    dedented.shift();
+  }
+  while (dedented.length > 0 && dedented[dedented.length - 1] === '') {
+    dedented.pop();
+  }
+  return dedented.join('\n');
+}
+
+export function parseDocstring(raw: string | undefined): DocInfo {
+  if (!raw) {
+    return { summary: '', notes: {}, deprecated: false };
+  }
+  const text = unquoteDocstring(raw);
+  if (!text) {
+    return { summary: '', notes: {}, deprecated: false };
+  }
+
+  const lines = text.split('\n');
+  const summaryLines: string[] = [];
+  const params: Record<string, string> = {};
+  const raises: { type: string; text: string }[] = [];
+  let returns: string | undefined;
+  let deprecated = false;
+  let deprecatedText: string | undefined;
+
+  type Section = 'summary' | 'args' | 'returns' | 'raises' | 'other';
+  let section: Section = 'summary';
+  let currentParam: string | undefined;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    // reST / Sphinx field lists: `:param name:`, `:returns:`, `:raises Exc:`
+    const restParam = /^:(?:param|arg|argument|key|keyword)\s+(?:[\w.|[\]\s]+\s+)?(\w+)\s*:\s*(.*)$/.exec(trimmed);
+    if (restParam) {
+      section = 'args';
+      currentParam = restParam[1];
+      params[currentParam] = restParam[2].trim();
+      continue;
+    }
+    const restReturn = /^:(?:returns?|rtype)\s*:\s*(.*)$/.exec(trimmed);
+    if (restReturn) {
+      if (trimmed.startsWith(':return')) {
+        section = 'returns';
+        returns = returns ? `${returns} ${restReturn[1].trim()}` : restReturn[1].trim();
+      }
+      currentParam = undefined;
+      continue;
+    }
+    const restRaise = /^:(?:raises?|except|exception)\s+([\w.]+)\s*:\s*(.*)$/.exec(trimmed);
+    if (restRaise) {
+      section = 'raises';
+      raises.push({ type: restRaise[1], text: restRaise[2].trim() });
+      currentParam = undefined;
+      continue;
+    }
+
+    // Google-style headers: `Args:`, `Returns:`, `Raises:`
+    const googleHeader = /^(Args|Arguments|Parameters|Params|Returns|Return|Yields|Raises|Exceptions|Deprecated)\s*:\s*$/i.exec(trimmed);
+    if (googleHeader) {
+      const h = googleHeader[1].toLowerCase();
+      currentParam = undefined;
+      if (h === 'args' || h === 'arguments' || h === 'parameters' || h === 'params') {
+        section = 'args';
+      } else if (h === 'returns' || h === 'return' || h === 'yields') {
+        section = 'returns';
+      } else if (h === 'raises' || h === 'exceptions') {
+        section = 'raises';
+      } else if (h === 'deprecated') {
+        deprecated = true;
+        section = 'other';
+      }
+      continue;
+    }
+
+    // NumPy-style headers followed by `---` underline
+    if (i + 1 < lines.length && /^-{3,}\s*$/.test(lines[i + 1].trim())) {
+      const h = trimmed.toLowerCase();
+      currentParam = undefined;
+      if (h === 'parameters' || h === 'args' || h === 'arguments') {
+        section = 'args';
+        i++;
+        continue;
+      }
+      if (h === 'returns' || h === 'yields') {
+        section = 'returns';
+        i++;
+        continue;
+      }
+      if (h === 'raises') {
+        section = 'raises';
+        i++;
+        continue;
+      }
+    }
+
+    if (section === 'summary') {
+      if (/^deprecated\b/i.test(trimmed)) {
+        deprecated = true;
+        deprecatedText = trimmed;
+      }
+      summaryLines.push(line);
+    } else if (section === 'args') {
+      if (trimmed === '') {
+        currentParam = undefined;
+        continue;
+      }
+      // Google style: `    name (type): description` or `    name: description`
+      const gParam = /^\s*(\*{0,2}\w+)(?:\s*\([^)]*\))?\s*:\s*(.*)$/.exec(line);
+      if (gParam && (line.startsWith(' ') || line.startsWith('\t'))) {
+        currentParam = gParam[1].replace(/^\*+/, '');
+        params[currentParam] = gParam[2].trim();
+      } else if (currentParam && (line.startsWith('  ') || line.startsWith('\t'))) {
+        params[currentParam] = `${params[currentParam]} ${trimmed}`.trim();
+      } else {
+        // NumPy style: `name : type`
+        const npParam = /^(\*{0,2}\w+)\s*:\s*(.*)$/.exec(trimmed);
+        if (npParam) {
+          currentParam = npParam[1].replace(/^\*+/, '');
+          params[currentParam] = '';
+        }
+      }
+    } else if (section === 'returns') {
+      if (trimmed) {
+        returns = returns ? `${returns} ${trimmed}` : trimmed;
+      }
+    } else if (section === 'raises') {
+      if (!trimmed) {
+        continue;
+      }
+      const gRaise = /^\s*([\w.]+)\s*:\s*(.*)$/.exec(line);
+      if (gRaise) {
+        raises.push({ type: gRaise[1], text: gRaise[2].trim() });
+      } else if (raises.length > 0 && (line.startsWith('  ') || line.startsWith('\t'))) {
+        raises[raises.length - 1].text = `${raises[raises.length - 1].text} ${trimmed}`.trim();
+      }
+    }
+  }
+
+  const notes: DocNotes = {};
+  if (Object.keys(params).length > 0) {
+    notes.params = params;
+  }
+  if (returns) {
+    notes.returns = returns;
+  }
+  if (raises.length > 0) {
+    notes.raises = raises;
+  }
+  if (deprecatedText) {
+    notes.deprecated = deprecatedText;
+  }
+
+  return {
+    summary: summaryLines.join('\n').trim(),
+    notes,
+    deprecated,
+  };
+}

@@ -1,0 +1,85 @@
+/**
+ * Pure parser and cost formatter for OpenPython cProfile JSON profiles,
+ * plus the zero-dependency stdlib Python cProfile runner snippet.
+ */
+
+export interface ProfiledCall {
+  name: string;
+  calls: number;
+  inclusiveUs: number;
+}
+
+export interface ProfiledFunction {
+  name: string;
+  file?: string;
+  line?: number;
+  calls: number;
+  /** Self time in microseconds. */
+  selfUs: number;
+  /** Inclusive (cumulative) time in microseconds. */
+  inclusiveUs: number;
+  callers?: ProfiledCall[];
+}
+
+export interface Profile {
+  totalUs: number;
+  functions: ProfiledFunction[];
+}
+
+export function formatDuration(us: number): string {
+  if (us >= 1_000_000) {
+    return `${(us / 1_000_000).toFixed(2)} s`;
+  }
+  if (us >= 1_000) {
+    return `${(us / 1_000).toFixed(2)} ms`;
+  }
+  return `${Math.round(us)} µs`;
+}
+
+export function parseProfileJson(text: string): Profile | undefined {
+  try {
+    const raw = JSON.parse(text) as { functions?: ProfiledFunction[] };
+    if (!raw || !Array.isArray(raw.functions)) {
+      return undefined;
+    }
+    const functions = raw.functions.filter((f) => typeof f.name === 'string' && typeof f.inclusiveUs === 'number');
+    const totalUs = functions.reduce((max, f) => Math.max(max, f.inclusiveUs), 1);
+    return { totalUs, functions };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Zero-dependency Python stdlib cProfile runner that writes OpenPython JSON output. */
+export const PROFILE_SCRIPT = `
+import cProfile, json, os, pstats, runpy, sys
+
+target = os.environ["OPENPYTHON_PROFILE_TARGET"]
+out_file = os.environ["OPENPYTHON_PROFILE_OUT"]
+sys.argv = [target]
+pr = cProfile.Profile()
+pr.enable()
+try:
+    runpy.run_path(target, run_name="__main__")
+finally:
+    pr.disable()
+    stats = pstats.Stats(pr)
+    funcs = []
+    for (filename, lineno, funcname), (cc, nc, tt, ct, callers) in stats.stats.items():
+        caller_list = []
+        for (cf, cl, cn), cinfo in callers.items():
+            c_nc = cinfo[0] if isinstance(cinfo, tuple) else 1
+            c_ct = cinfo[3] if isinstance(cinfo, tuple) and len(cinfo) > 3 else 0.0
+            caller_list.append({"name": cn, "calls": c_nc, "inclusiveUs": round(c_ct * 1_000_000, 2)})
+        funcs.append({
+            "name": funcname,
+            "file": os.path.abspath(filename) if filename and filename != "~" else None,
+            "line": lineno if lineno > 0 else None,
+            "calls": nc,
+            "selfUs": round(tt * 1_000_000, 2),
+            "inclusiveUs": round(ct * 1_000_000, 2),
+            "callers": caller_list,
+        })
+    with open(out_file, "w", encoding="utf-8") as fp:
+        json.dump({"functions": funcs}, fp)
+`;

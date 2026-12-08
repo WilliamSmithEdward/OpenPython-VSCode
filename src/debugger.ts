@@ -1,0 +1,425 @@
+/**
+ * Inline VS Code Debug Adapter for Python using the built-in zero-dependency
+ * stdlib `bdb` tracer (`src/core/dap.ts`). Listens strictly on 127.0.0.1.
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import * as net from 'node:net';
+import * as vscode from 'vscode';
+import { DEBUGGER_SCRIPT, toLocalPath, toRemotePath, type PathMappings } from './core/dap';
+import { activeFolder, pythonExecutable, pythonFileOf } from './launchpad';
+
+interface LaunchConfig {
+  program?: string;
+  module?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  python?: string;
+  stopOnEntry?: boolean;
+  skipFiles?: string[];
+  pathMappings?: PathMappings;
+  host?: string;
+  port?: number;
+}
+
+interface DapRequest {
+  seq: number;
+  command: string;
+  arguments?: Record<string, unknown>;
+}
+
+interface FrameInfo {
+  id: number;
+  name: string;
+  file: string;
+  line: number;
+}
+
+class PythonDebugSession implements vscode.DebugAdapter {
+  private readonly emitter = new vscode.EventEmitter<vscode.DebugProtocolMessage>();
+  readonly onDidSendMessage = this.emitter.event;
+
+  private seq = 1;
+  private server?: net.Server;
+  private socket?: net.Socket;
+  private child?: ChildProcess;
+  private config: LaunchConfig = {};
+  private frames: FrameInfo[] = [];
+  private readonly pendingBreakpoints = new Map<string, { line: number; condition?: string; hitCondition?: string; logMessage?: string }[]>();
+  private breakOnExceptions = false;
+  private readonly waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+  private cmdSeq = 1;
+  private buf = '';
+
+  private sendEvent(event: string, body?: Record<string, unknown>): void {
+    this.emitter.fire({ seq: this.seq++, type: 'event', event, body });
+  }
+
+  private sendResponse(req: DapRequest, body?: Record<string, unknown>, success = true, message?: string): void {
+    this.emitter.fire({
+      seq: this.seq++,
+      type: 'response',
+      request_seq: req.seq,
+      command: req.command,
+      success,
+      message,
+      body,
+    });
+  }
+
+  private sendPy(payload: Record<string, unknown>): void {
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.write(`${JSON.stringify(payload)}\n`);
+    }
+  }
+
+  private askPy(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const seq = this.cmdSeq++;
+    return new Promise((resolve) => {
+      this.waiters.set(seq, resolve);
+      this.sendPy({ ...payload, seq });
+    });
+  }
+
+  handleMessage(message: vscode.DebugProtocolMessage): void {
+    const req = message as DapRequest;
+    void this.dispatch(req);
+  }
+
+  private async dispatch(req: DapRequest): Promise<void> {
+    switch (req.command) {
+      case 'initialize':
+        this.sendResponse(req, {
+          supportsConfigurationDoneRequest: true,
+          supportsConditionalBreakpoints: true,
+          supportsHitConditionalBreakpoints: true,
+          supportsLogPoints: true,
+          supportsSetVariable: true,
+          supportsEvaluateForHovers: true,
+          supportsTerminateRequest: true,
+          exceptionBreakpointFilters: [
+            { filter: 'raised', label: 'Raised Exceptions', default: false },
+          ],
+        });
+        this.sendEvent('initialized');
+        return;
+
+      case 'launch':
+        await this.launch(req, (req.arguments ?? {}) as unknown as LaunchConfig);
+        return;
+
+      case 'attach':
+        await this.attach(req, (req.arguments ?? {}) as unknown as LaunchConfig);
+        return;
+
+      case 'setBreakpoints': {
+        const source = (req.arguments?.source as { path?: string } | undefined)?.path ?? '';
+        const bps = ((req.arguments?.breakpoints as { line: number; condition?: string; hitCondition?: string; logMessage?: string }[] | undefined) ?? []);
+        const remote = toRemotePath(source, this.config.pathMappings);
+        this.pendingBreakpoints.set(remote, bps);
+        if (this.socket) {
+          const reply = await this.askPy({ cmd: 'setBreakpoints', file: remote, breakpoints: bps });
+          this.sendResponse(req, { breakpoints: reply.breakpoints ?? bps.map((b) => ({ line: b.line, verified: true })) });
+        } else {
+          this.sendResponse(req, { breakpoints: bps.map((b) => ({ line: b.line, verified: true })) });
+        }
+        return;
+      }
+
+      case 'setExceptionBreakpoints': {
+        const filters = (req.arguments?.filters as string[] | undefined) ?? [];
+        this.breakOnExceptions = filters.includes('raised');
+        if (this.socket) {
+          await this.askPy({ cmd: 'setExceptionBreakpoints', enabled: this.breakOnExceptions });
+        }
+        this.sendResponse(req);
+        return;
+      }
+
+      case 'configurationDone':
+        this.sendResponse(req);
+        if (this.socket) {
+          this.sendPy({ cmd: 'continue' });
+        }
+        return;
+
+      case 'threads':
+        this.sendResponse(req, { threads: [{ id: 1, name: 'MainThread' }] });
+        return;
+
+      case 'stackTrace':
+        this.sendResponse(req, {
+          stackFrames: this.frames.map((f) => ({
+            id: f.id,
+            name: f.name,
+            line: f.line,
+            column: 1,
+            source: { name: f.file.split(/[\\/]/).pop(), path: toLocalPath(f.file, this.config.pathMappings) },
+          })),
+          totalFrames: this.frames.length,
+        });
+        return;
+
+      case 'scopes': {
+        const frameId = Number(req.arguments?.frameId ?? 0);
+        this.sendResponse(req, {
+          scopes: [
+            { name: 'Locals', variablesReference: frameId * 2 + 1, expensive: false },
+            { name: 'Globals', variablesReference: frameId * 2 + 2, expensive: true },
+          ],
+        });
+        return;
+      }
+
+      case 'variables': {
+        const ref = Number(req.arguments?.variablesReference ?? 1);
+        const frameId = ref < 1000 ? Math.floor((ref - 1) / 2) : 0;
+        const scope = ref % 2 === 1 ? 'locals' : 'globals';
+        const reply = await this.askPy({ cmd: 'variables', ref, frameId, scope });
+        const vars = ((reply.variables as { name: string; value: string; type: string; ref?: number }[]) ?? []).map((v) => ({
+          name: v.name,
+          value: v.value,
+          type: v.type,
+          variablesReference: v.ref ?? 0,
+        }));
+        this.sendResponse(req, { variables: vars });
+        return;
+      }
+
+      case 'setVariable': {
+        const ref = Number(req.arguments?.variablesReference ?? 1);
+        const frameId = Math.floor((ref - 1) / 2);
+        const name = String(req.arguments?.name ?? '');
+        const value = String(req.arguments?.value ?? '');
+        const reply = await this.askPy({ cmd: 'setVariable', frameId, name, value });
+        if (reply.error) {
+          this.sendResponse(req, undefined, false, String(reply.error));
+        } else {
+          this.sendResponse(req, { value: String(reply.value ?? ''), type: String(reply.type ?? '') });
+        }
+        return;
+      }
+
+      case 'evaluate': {
+        const frameId = Number(req.arguments?.frameId ?? 0);
+        const expression = String(req.arguments?.expression ?? '');
+        const reply = await this.askPy({ cmd: 'evaluate', frameId, expression });
+        if (reply.error) {
+          this.sendResponse(req, undefined, false, String(reply.error));
+        } else {
+          this.sendResponse(req, {
+            result: String(reply.result ?? ''),
+            type: String(reply.type ?? ''),
+            variablesReference: Number(reply.ref ?? 0),
+          });
+        }
+        return;
+      }
+
+      case 'continue':
+        this.sendPy({ cmd: 'continue' });
+        this.sendResponse(req, { allThreadsContinued: true });
+        return;
+
+      case 'next':
+        this.sendPy({ cmd: 'next' });
+        this.sendResponse(req);
+        return;
+
+      case 'stepIn':
+        this.sendPy({ cmd: 'stepIn' });
+        this.sendResponse(req);
+        return;
+
+      case 'stepOut':
+        this.sendPy({ cmd: 'stepOut' });
+        this.sendResponse(req);
+        return;
+
+      case 'disconnect':
+      case 'terminate':
+        this.sendPy({ cmd: 'quit' });
+        this.cleanup();
+        this.sendResponse(req);
+        return;
+
+      default:
+        this.sendResponse(req);
+    }
+  }
+
+  private async launch(req: DapRequest, cfg: LaunchConfig): Promise<void> {
+    if (!vscode.workspace.isTrusted) {
+      this.sendResponse(req, undefined, false, vscode.l10n.t('Debugging is disabled in an untrusted workspace.'));
+      return;
+    }
+    this.config = cfg;
+    const target = cfg.module ?? cfg.program;
+    if (!target) {
+      this.sendResponse(req, undefined, false, vscode.l10n.t("Specify 'program' or 'module' in the launch configuration."));
+      return;
+    }
+
+    const port = await new Promise<number>((resolve, reject) => {
+      const srv = net.createServer((sock) => this.onConnect(sock));
+      this.server = srv;
+      srv.on('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+      });
+    });
+
+    const exe = cfg.python || pythonExecutable();
+    const cwd = cfg.cwd ?? activeFolder()?.uri.fsPath;
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...(cfg.env ?? {}),
+      OPENPYTHON_DEBUG_HOST: '127.0.0.1',
+      OPENPYTHON_DEBUG_PORT: String(port),
+      OPENPYTHON_STOP_ON_ENTRY: cfg.stopOnEntry ? '1' : '0',
+      OPENPYTHON_DEBUG_MODE: cfg.module ? 'module' : 'script',
+      OPENPYTHON_DEBUG_TARGET: target,
+      OPENPYTHON_DEBUG_ARGS: JSON.stringify(cfg.args ?? []),
+      OPENPYTHON_SKIP_FILES: JSON.stringify(cfg.skipFiles ?? []),
+    };
+
+    this.child = spawn(exe, ['-u', '-c', DEBUGGER_SCRIPT], { cwd, env });
+    this.child.stdout?.on('data', (d: Buffer) => this.sendEvent('output', { category: 'stdout', output: d.toString('utf8') }));
+    this.child.stderr?.on('data', (d: Buffer) => this.sendEvent('output', { category: 'stderr', output: d.toString('utf8') }));
+    this.child.on('error', (err) => {
+      this.sendEvent('output', { category: 'stderr', output: `Failed to start Python: ${err.message}\n` });
+      this.sendEvent('terminated');
+    });
+    this.child.on('close', () => {
+      this.sendEvent('terminated');
+      this.cleanup();
+    });
+
+    this.sendResponse(req);
+  }
+
+  /** Listens on `host:port` (default `127.0.0.1:5678`) for a remote OpenPython debug script to connect. */
+  private async attach(req: DapRequest, cfg: LaunchConfig): Promise<void> {
+    if (!vscode.workspace.isTrusted) {
+      this.sendResponse(req, undefined, false, vscode.l10n.t('Debugging is disabled in an untrusted workspace.'));
+      return;
+    }
+    this.config = cfg;
+    const host = cfg.host ?? '127.0.0.1';
+    const port = cfg.port ?? 5678;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const srv = net.createServer((sock) => this.onConnect(sock));
+        this.server = srv;
+        srv.on('error', reject);
+        srv.listen(port, host, () => resolve());
+      });
+      this.sendEvent('output', { category: 'console', output: `Listening for OpenPython debugger on ${host}:${port}...\n` });
+      this.sendResponse(req);
+    } catch (err) {
+      this.sendResponse(req, undefined, false, String(err));
+    }
+  }
+
+  private onConnect(sock: net.Socket): void {
+    this.socket = sock;
+    sock.on('data', (chunk: Buffer) => {
+      this.buf += chunk.toString('utf8');
+      for (let nl = this.buf.indexOf('\n'); nl >= 0; nl = this.buf.indexOf('\n')) {
+        const line = this.buf.slice(0, nl).trim();
+        this.buf = this.buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          this.onPyMessage(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          // Ignore malformed lines
+        }
+      }
+    });
+  }
+
+  private onPyMessage(msg: Record<string, unknown>): void {
+    const seq = typeof msg.seq === 'number' ? msg.seq : undefined;
+    if (seq !== undefined && this.waiters.has(seq)) {
+      const w = this.waiters.get(seq)!;
+      this.waiters.delete(seq);
+      w(msg);
+      return;
+    }
+    if (msg.event === 'ready') {
+      for (const [file, bps] of this.pendingBreakpoints) {
+        this.sendPy({ cmd: 'setBreakpoints', file, breakpoints: bps });
+      }
+      if (this.breakOnExceptions) {
+        this.sendPy({ cmd: 'setExceptionBreakpoints', enabled: true });
+      }
+      this.sendPy({ cmd: 'continue' });
+    } else if (msg.event === 'stopped') {
+      this.frames = (msg.frames as FrameInfo[]) ?? [];
+      this.sendEvent('stopped', { reason: String(msg.reason ?? 'step'), threadId: 1, allThreadsStopped: true });
+    } else if (msg.event === 'output') {
+      this.sendEvent('output', { category: 'console', output: String(msg.text ?? '') });
+    } else if (msg.event === 'terminated') {
+      this.sendEvent('terminated');
+    }
+  }
+
+  private cleanup(): void {
+    this.socket?.destroy();
+    this.socket = undefined;
+    this.server?.close();
+    this.server = undefined;
+    if (this.child && !this.child.killed) {
+      this.child.kill();
+    }
+    this.child = undefined;
+  }
+
+  dispose(): void {
+    this.cleanup();
+    this.emitter.dispose();
+  }
+}
+
+export function registerDebugger(): vscode.Disposable[] {
+  return [
+    vscode.debug.registerDebugAdapterDescriptorFactory('openpython', {
+      createDebugAdapterDescriptor: () => new vscode.DebugAdapterInlineImplementation(new PythonDebugSession()),
+    }),
+    vscode.languages.registerInlineValuesProvider({ language: 'python' }, {
+      provideInlineValues(document, viewport, context) {
+        const out: vscode.InlineValue[] = [];
+        const seen = new Set<string>();
+        const endLine = Math.min(viewport.end.line, context.stoppedLocation.end.line);
+        for (let line = viewport.start.line; line <= endLine; line++) {
+          const text = document.lineAt(line).text;
+          for (const m of text.matchAll(/\b([a-zA-Z_]\w*)\b/g)) {
+            const name = m[1];
+            if (seen.has(name) || /^(?:def|class|if|elif|else|for|while|return|import|from|as|in|is|not|and|or|None|True|False|self|cls)$/.test(name)) {
+              continue;
+            }
+            seen.add(name);
+            const col = m.index ?? 0;
+            out.push(new vscode.InlineValueVariableLookup(new vscode.Range(line, col, line, col + name.length), name, false));
+          }
+        }
+        return out;
+      },
+    }),
+    vscode.commands.registerCommand('openpython.debugFile', async (resource?: vscode.Uri) => {
+      const uri = pythonFileOf(resource);
+      if (!uri) {
+        void vscode.window.showWarningMessage(vscode.l10n.t('Open a Python file to debug it.'));
+        return;
+      }
+      await vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString())?.save();
+      await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(uri), {
+        type: 'openpython',
+        request: 'launch',
+        name: 'Debug Current File',
+        program: uri.fsPath,
+      });
+    }),
+  ];
+}

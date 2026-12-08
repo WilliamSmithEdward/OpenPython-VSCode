@@ -1,0 +1,282 @@
+/**
+ * Data-driven runner for external project Python tools:
+ * Analyzers (Ruff, Mypy, Flake8) run on save and via `Analyse Workspace`;
+ * Formatters (Ruff format, Black) run via stdin and verify the result parses.
+ * Nothing runs in an untrusted workspace.
+ */
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import * as vscode from 'vscode';
+import type { Edit } from './core/actions';
+import { openDoc } from './core/service';
+import { flake8Report, mypyReport, rewriteEdits, ruffReport, type ToolReport } from './core/tools';
+
+export function words(command: string): string[] {
+  return [...command.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
+}
+
+/** Finds a tool binary inside `.venv`/`venv` or falls back to the bare command name. */
+export function toolCommand(folder: vscode.WorkspaceFolder, section: string, bin: string): string[] {
+  const configured = vscode.workspace.getConfiguration(`openpython.${section}`, folder).get<string>('command', '').trim();
+  if (configured) {
+    return words(configured).map((w) => w.replaceAll('${workspaceFolder}', folder.uri.fsPath));
+  }
+  const isWin = process.platform === 'win32';
+  const exe = isWin ? `${bin}.exe` : bin;
+  for (const venv of ['.venv', 'venv']) {
+    const candidate = join(folder.uri.fsPath, venv, isWin ? 'Scripts' : 'bin', exe);
+    if (existsSync(candidate)) {
+      return [candidate];
+    }
+  }
+  return [bin];
+}
+
+/** Resolves a path reported by a tool (including container paths) to a local workspace file. */
+export function localFile(name: string, folder: vscode.WorkspaceFolder): vscode.Uri | undefined {
+  if (existsSync(name)) {
+    return vscode.Uri.file(name);
+  }
+  const direct = join(folder.uri.fsPath, name);
+  if (existsSync(direct)) {
+    return vscode.Uri.file(direct);
+  }
+  const parts = name.split(/[\\/]/).filter(Boolean);
+  for (let i = 1; i < parts.length; i++) {
+    const candidate = vscode.Uri.joinPath(folder.uri, ...parts.slice(i));
+    if (existsSync(candidate.fsPath)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+interface Analyzer {
+  name: string;
+  section: string;
+  bin: string;
+  configs: string[];
+  args(paths: string[]): string[];
+  read(output: string): ToolReport | undefined;
+}
+
+export const ANALYZERS: Analyzer[] = [
+  {
+    name: 'Ruff',
+    section: 'ruff',
+    bin: 'ruff',
+    configs: ['ruff.toml', '.ruff.toml', 'pyproject.toml'],
+    args: (paths) => ['check', '--output-format=json', '--no-fix', ...(paths.length > 0 ? paths : ['.'])],
+    read: ruffReport,
+  },
+  {
+    name: 'Mypy',
+    section: 'mypy',
+    bin: 'mypy',
+    configs: ['mypy.ini', '.mypy.ini', 'pyproject.toml'],
+    args: (paths) => ['--show-column-numbers', '--no-error-summary', '--no-pretty', ...(paths.length > 0 ? paths : ['.'])],
+    read: mypyReport,
+  },
+  {
+    name: 'Flake8',
+    section: 'flake8',
+    bin: 'flake8',
+    configs: ['.flake8', 'setup.cfg', 'tox.ini'],
+    args: (paths) => ['--format=%(path)s:%(row)d:%(col)d:%(code)s:%(text)s', ...(paths.length > 0 ? paths : ['.'])],
+    read: flake8Report,
+  },
+];
+
+interface Formatter {
+  name: string;
+  section: string;
+  bin: string;
+  args(path: string): string[];
+  read(output: string, src: string): Edit[] | undefined;
+}
+
+const FORMATTERS: Record<string, Formatter> = {
+  ruff: {
+    name: 'Ruff',
+    section: 'ruff',
+    bin: 'ruff',
+    args: (path) => ['format', '--stdin-filename', path, '-'],
+    read: (output, src) => rewriteEdits(src, output),
+  },
+  black: {
+    name: 'Black',
+    section: 'black',
+    bin: 'black',
+    args: (path) => ['--quiet', '--stdin-filename', path, '-'],
+    read: (output, src) => rewriteEdits(src, output),
+  },
+};
+
+function hasAnalyzer(folder: vscode.WorkspaceFolder, tool: Analyzer): boolean {
+  const configured = vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('command', '').trim();
+  if (configured) {
+    return true;
+  }
+  const isWin = process.platform === 'win32';
+  const exe = isWin ? `${tool.bin}.exe` : tool.bin;
+  const inVenv = ['.venv', 'venv'].some((v) => existsSync(join(folder.uri.fsPath, v, isWin ? 'Scripts' : 'bin', exe)));
+  return inVenv && tool.configs.some((c) => existsSync(join(folder.uri.fsPath, c)));
+}
+
+interface Ran {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+  failed?: string;
+}
+
+function run(command: string[], args: string[], cwd: string, input: string | undefined, token?: vscode.CancellationToken): Promise<Ran> {
+  return new Promise((resolve) => {
+    const child = spawn(command[0], [...command.slice(1), ...args], { cwd });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    const cancel = token?.onCancellationRequested(() => child.kill());
+    child.stdout.on('data', (chunk: Buffer) => void out.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => void err.push(chunk));
+    const text = (chunks: Buffer[]): string => Buffer.concat(chunks).toString('utf8');
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      cancel?.dispose();
+      resolve({ stdout: text(out), stderr: text(err), code: null, failed: error.code === 'ENOENT' ? `'${command[0]}' was not found` : error.message });
+    });
+    child.on('close', (code) => {
+      cancel?.dispose();
+      resolve({ stdout: text(out), stderr: text(err), code });
+    });
+    child.stdin.on('error', () => undefined);
+    child.stdin.end(input);
+  });
+}
+
+const fromFolder = (uri: vscode.Uri): string => vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
+const SEVERITY = {
+  error: vscode.DiagnosticSeverity.Error,
+  warning: vscode.DiagnosticSeverity.Warning,
+  information: vscode.DiagnosticSeverity.Information,
+};
+
+export interface Tools {
+  disposables: vscode.Disposable[];
+  format(document: vscode.TextDocument, token?: vscode.CancellationToken): Promise<vscode.TextEdit[] | undefined>;
+  analyseWorkspace(): Promise<void>;
+}
+
+export function registerTools(log: vscode.LogOutputChannel): Tools {
+  const collections = new Map(ANALYZERS.map((t) => [t, vscode.languages.createDiagnosticCollection(`openpython-${t.section}`)]));
+  const running = new Map<string, Set<string> | undefined>();
+
+  const analyse = async (tool: Analyzer, folder: vscode.WorkspaceFolder, files?: vscode.Uri[]): Promise<void> => {
+    if (!vscode.workspace.isTrusted || !hasAnalyzer(folder, tool)) {
+      return;
+    }
+    const key = `${tool.section} ${folder.uri.toString()}`;
+    if (running.has(key)) {
+      const queued = running.get(key);
+      if (queued && files) {
+        files.forEach((u) => queued.add(u.toString()));
+      } else {
+        running.set(key, undefined);
+      }
+      return;
+    }
+    running.set(key, new Set());
+    const col = collections.get(tool)!;
+    try {
+      const cmd = toolCommand(folder, tool.section, tool.bin);
+      const args = tool.args((files ?? []).map(fromFolder));
+      log.info(`> ${[...cmd, ...args].join(' ')}`);
+      const ran = await run(cmd, args, folder.uri.fsPath, undefined);
+      const report = ran.failed ? undefined : tool.read(ran.stdout);
+      if (!report) {
+        log.warn(`${tool.name} gave no report${ran.failed ? `: ${ran.failed}` : ''}. ${ran.stderr.trim()}`);
+        return;
+      }
+      const found = new Map<string, vscode.Diagnostic[]>();
+      for (const p of report.problems) {
+        const uri = localFile(p.file, folder);
+        if (!uri) continue;
+        const line = Math.max(p.line - 1, 0);
+        const startCol = p.column ? Math.max(p.column - 1, 0) : 0;
+        const endLine = p.endLine ? Math.max(p.endLine - 1, line) : line;
+        const endCol = p.endColumn ? Math.max(p.endColumn - 1, startCol) : Number.MAX_SAFE_INTEGER;
+        const diag = new vscode.Diagnostic(new vscode.Range(line, startCol, endLine, endCol), p.message, SEVERITY[p.severity]);
+        diag.source = tool.name;
+        diag.code = p.code;
+        found.set(uri.toString(), [...(found.get(uri.toString()) ?? []), diag]);
+      }
+      const settled = new Set(files ? files.map((u) => u.toString()) : [...col].map(([u]) => u.toString()));
+      for (const uri of settled) {
+        col.set(vscode.Uri.parse(uri), found.get(uri) ?? []);
+      }
+      for (const [uri, list] of found) {
+        if (!settled.has(uri)) {
+          col.set(vscode.Uri.parse(uri), list);
+        }
+      }
+    } finally {
+      const queued = running.get(key);
+      running.delete(key);
+      if (queued === undefined) {
+        void analyse(tool, folder);
+      } else if (queued.size > 0) {
+        void analyse(tool, folder, [...queued].map((u) => vscode.Uri.parse(u)));
+      }
+    }
+  };
+
+  const format = async (document: vscode.TextDocument, token?: vscode.CancellationToken): Promise<vscode.TextEdit[] | undefined> => {
+    const engine = vscode.workspace.getConfiguration('openpython.format', document).get<string>('engine', 'openpython');
+    const tool = FORMATTERS[engine];
+    if (!tool) {
+      return undefined;
+    }
+    const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+    const src = document.getText();
+    if (!folder || !vscode.workspace.isTrusted || openDoc(document.uri.toString(), src).errors.length > 0) {
+      return [];
+    }
+    const cmd = toolCommand(folder, tool.section, tool.bin);
+    const ran = await run(cmd, tool.args(fromFolder(document.uri)), folder.uri.fsPath, src, token);
+    if (ran.failed || ran.code !== 0) {
+      log.warn(`${tool.name} format failed: ${ran.failed ?? ran.stderr.trim()}`);
+      return [];
+    }
+    const edits = tool.read(ran.stdout, src);
+    if (!edits || (edits.length > 0 && openDoc(document.uri.toString(), ran.stdout).errors.length > 0)) {
+      return [];
+    }
+    return edits.map((e) => vscode.TextEdit.replace(new vscode.Range(document.positionAt(e.start), document.positionAt(e.end)), e.text));
+  };
+
+  const analyseWorkspace = async (): Promise<void> => {
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      await Promise.all(ANALYZERS.map((tool) => analyse(tool, folder)));
+    }
+  };
+
+  const saveSub = vscode.workspace.onDidSaveTextDocument((document) => {
+    if (document.languageId !== 'python' || !vscode.workspace.isTrusted) {
+      return;
+    }
+    const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+    if (!folder) {
+      return;
+    }
+    for (const tool of ANALYZERS) {
+      if (vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('run', 'onSave') === 'onSave') {
+        void analyse(tool, folder, [document.uri]);
+      }
+    }
+  });
+
+  return {
+    disposables: [saveSub, ...collections.values()],
+    format,
+    analyseWorkspace,
+  };
+}
