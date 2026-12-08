@@ -1,5 +1,5 @@
 /**
- * Python 3.8–3.14 syntax tree and generic zero-allocation walkers.
+ * Python 3.8–3.15 syntax tree and generic zero-allocation walkers.
  * Every node carries character offsets `[start, end)` into the source text.
  */
 
@@ -144,8 +144,10 @@ export interface CompClause extends Base<'CompClause'> {
 export interface Comprehension extends Base<'Comprehension'> {
   compKind: 'list' | 'set' | 'dict' | 'gen';
   element: Expr;
-  /** Present only for dict comprehensions. */
+  /** Present only for `key: value` dict comprehensions. */
   value?: Expr;
+  /** True for PEP 798 dict comprehension unpacking (`{**d for d in ds}`). */
+  unpacked?: boolean;
   clauses: CompClause[];
 }
 
@@ -245,6 +247,8 @@ export interface Alias extends Base<'Alias'> {
 
 export interface Import extends Base<'Import'> {
   names: Alias[];
+  /** True for PEP 810 explicit lazy imports (`lazy import ...`). */
+  lazy?: boolean;
 }
 
 export interface ImportFrom extends Base<'ImportFrom'> {
@@ -252,6 +256,8 @@ export interface ImportFrom extends Base<'ImportFrom'> {
   level: number;
   module: Ident[];
   names: Alias[];
+  /** True for PEP 810 explicit lazy imports (`lazy from ... import ...`). */
+  lazy?: boolean;
 }
 
 export interface Global extends Base<'Global'> {

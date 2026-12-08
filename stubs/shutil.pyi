@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Utility functions for copying and archiving files and directory trees."""
 
 class Error(OSError):

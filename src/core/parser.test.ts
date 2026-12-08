@@ -126,6 +126,26 @@ describe('Python lexer & parser', () => {
     expect(res.module.body).toHaveLength(9);
   });
 
+  it('parses Python 3.15 PEP 798 unpacking in comprehensions and PEP 810 lazy imports', () => {
+    const src = [
+      'lazy import json',
+      'lazy from pathlib import Path',
+      'flat = [*row for row in matrix]',
+      'uniq = {*row for row in matrix}',
+      'gen = (*row for row in matrix)',
+      'merged = {**d for d in dicts}',
+      'total = sum(*row for row in matrix)',
+      '',
+    ].join('\n');
+    const res = parse(src);
+    expect(res.errors).toEqual([]);
+    expect(res.module.body).toHaveLength(7);
+    expect(res.module.body[0].kind === 'Import' && res.module.body[0].lazy).toBe(true);
+    expect(res.module.body[1].kind === 'ImportFrom' && res.module.body[1].lazy).toBe(true);
+    const merged = res.module.body[5];
+    expect(merged.kind === 'Assign' && merged.value.kind === 'Comprehension' && merged.value.compKind === 'dict' && merged.value.unpacked).toBe(true);
+  });
+
   it('guards against extreme nesting without throwing', () => {
     const deep = '('.repeat(500) + '1' + ')'.repeat(500);
     const res = parse(deep);

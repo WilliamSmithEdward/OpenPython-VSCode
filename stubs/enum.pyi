@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 
 CONFORM: object
 CONTINUOUS: object
@@ -103,6 +103,12 @@ class auto:
         """Initialize self.  See help(type(self)) for accurate signature."""
         ...
 
+def bin(num, max_bits = ...):
+    """Like built-in bin(), except negative values are represented in
+twos-complement, and the leading bit always indicates sign
+(0=positive, 1=negative)."""
+    ...
+
 def global_enum(cls, update_str = ...):
     """decorator that makes the repr() of an enum member reference its module
 instead of its class; also exports all members to the enum's module's
@@ -144,6 +150,8 @@ Instance access is the same as property(), but access to an attribute
 through the enum class will instead look in the class' _member_map_ for
 a corresponding enum member."""
     member: object
+
+def show_flag_values(value): ...
 
 def unique(enumeration):
     """Class decorator for enumerations ensuring unique member values."""

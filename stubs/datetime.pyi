@@ -1,23 +1,23 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Specific date/time and related types."""
 
 MAXYEAR: int
 MINYEAR: int
 UTC: object
 class date:
-    """date(year, month, day) --> date object"""
+    """Concrete date type."""
     def ctime(self, /):
         """Return ctime() style string."""
         ...
     day: object
-    def fromisocalendar(self, *args, **kwargs):
-        """int, int, int -> Construct a date from the ISO year, week number and weekday."""
+    def fromisocalendar(self, type, /, year, week, day):
+        """Construct a date from the ISO year, week number and weekday."""
         ...
-    def fromisoformat(self, type, object, /):
-        """str -> Construct a date from a string in ISO 8601 format."""
+    def fromisoformat(self, type, string, /):
+        """Construct a date from a string in ISO 8601 format."""
         ...
-    def fromordinal(self, *args, **kwargs):
-        """int -> date corresponding to a proleptic Gregorian ordinal."""
+    def fromordinal(self, type, ordinal, /):
+        """Construct a date from a proleptic Gregorian ordinal."""
         ...
     def fromtimestamp(self, type, timestamp, /):
         """Create a date from a POSIX timestamp."""
@@ -39,17 +39,17 @@ Monday == 1 ... Sunday == 7"""
         """Return date with new specified fields."""
         ...
     resolution: object
-    def strftime(self, *args, **kwargs):
-        """format -> strftime() style string."""
+    def strftime(self, /, format):
+        """Format using strftime()."""
         ...
-    def strptime(self, *args, **kwargs):
-        """string, format -> new date parsed from a string (like time.strptime())."""
+    def strptime(self, type, string, format, /):
+        """Parse string according to the given date format (like time.strptime())."""
         ...
     def timetuple(self, /):
         """Return time tuple, compatible with time.localtime()."""
         ...
     def today(self, type, /):
-        """Current date or datetime:  same as self.__class__.fromtimestamp(time.time())."""
+        """Current date or datetime."""
         ...
     def toordinal(self, /):
         """Return proleptic Gregorian ordinal.  January 1 of year 1 is day 1."""
@@ -61,12 +61,12 @@ Monday == 0 ... Sunday == 6"""
     year: object
 
 class datetime(date):
-    """datetime(year, month, day[, hour[, minute[, second[, microsecond[,tzinfo]]]]])"""
-    def astimezone(self, *args, **kwargs):
-        """tz -> convert to local time in new timezone tz"""
+    """A combination of a date and a time."""
+    def astimezone(self, /, tz = ...):
+        """Convert to local time in new timezone tz."""
         ...
     def combine(self, *args, **kwargs):
-        """date, time -> datetime with same date and time fields"""
+        """Construct a datetime from a given date and a given time."""
         ...
     def ctime(self, /):
         """Return ctime() style string."""
@@ -78,19 +78,15 @@ class datetime(date):
         """Return self.tzinfo.dst(self)."""
         ...
     fold: object
-    def fromisoformat(self, type, object, /):
-        """string -> datetime from a string in most ISO 8601 formats"""
+    def fromisoformat(self, type, string, /):
+        """Construct a date from a string in ISO 8601 format."""
         ...
-    def fromtimestamp(self, *args, **kwargs):
-        """timestamp[, tz] -> tz's local time from POSIX timestamp."""
+    def fromtimestamp(self, type, /, timestamp, tz = ...):
+        """Create a datetime from a POSIX timestamp."""
         ...
     hour: object
-    def isoformat(self, *args, **kwargs):
-        """[sep] -> string in ISO 8601 format, YYYY-MM-DDT[HH[:MM[:SS[.mmm[uuu]]]]][+HH:MM].
-sep is used to separate the year from the time, and defaults to 'T'.
-The optional argument timespec specifies the number of additional terms
-of the time to include. Valid options are 'auto', 'hours', 'minutes',
-'seconds', 'milliseconds' and 'microseconds'."""
+    def isoformat(self, /, sep = ..., timespec = ...):
+        """Return the time formatted according to ISO."""
         ...
     max: object
     microsecond: object
@@ -104,8 +100,8 @@ of the time to include. Valid options are 'auto', 'hours', 'minutes',
         ...
     resolution: object
     second: object
-    def strptime(self, *args, **kwargs):
-        """string, format -> new datetime parsed from a string (like time.strptime())."""
+    def strptime(self, type, string, format, /):
+        """Parse string according to the given date and time format (like time.strptime())."""
         ...
     def time(self, /):
         """Return time object with same time but with tzinfo=None."""
@@ -123,8 +119,8 @@ of the time to include. Valid options are 'auto', 'hours', 'minutes',
     def tzname(self, /):
         """Return self.tzinfo.tzname(self)."""
         ...
-    def utcfromtimestamp(self, *args, **kwargs):
-        """Construct a naive UTC datetime from a POSIX timestamp."""
+    def utcfromtimestamp(self, type, timestamp, /):
+        """Create a naive UTC datetime from a POSIX timestamp."""
         ...
     def utcnow(self, type, /):
         """Return a new datetime representing UTC day and time."""
@@ -137,17 +133,17 @@ of the time to include. Valid options are 'auto', 'hours', 'minutes',
         ...
 
 class time:
-    """time([hour[, minute[, second[, microsecond[, tzinfo]]]]]) --> a time object"""
+    """Time with time zone."""
     def dst(self, /):
         """Return self.tzinfo.dst(self)."""
         ...
     fold: object
-    def fromisoformat(self, type, object, /):
-        """string -> time from a string in ISO 8601 format"""
+    def fromisoformat(self, type, string, /):
+        """Construct a time from a string in ISO 8601 format."""
         ...
     hour: object
-    def isoformat(self, *args, **kwargs):
-        """Return string in ISO 8601 format, [HH[:MM[:SS[.mmm[uuu]]]]][+HH:MM]."""
+    def isoformat(self, /, timespec = ...):
+        """Return the time formatted according to ISO."""
         ...
     max: object
     microsecond: object
@@ -158,11 +154,11 @@ class time:
         ...
     resolution: object
     second: object
-    def strftime(self, *args, **kwargs):
-        """format -> strftime() style string."""
+    def strftime(self, /, format):
+        """Format using strftime()."""
         ...
-    def strptime(self, *args, **kwargs):
-        """string, format -> new time parsed from a string (like time.strptime())."""
+    def strptime(self, type, string, format, /):
+        """Parse string according to the given time format (like time.strptime())."""
         ...
     tzinfo: object
     def tzname(self, /):

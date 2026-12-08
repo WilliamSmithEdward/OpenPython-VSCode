@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """The asyncio package, tracking PEP 3156."""
 
 ALL_COMPLETED: str
@@ -814,6 +814,9 @@ class TaskGroup:
     """Asynchronous context manager for managing groups of tasks."""
     def __init__(self):
         """Initialize self.  See help(type(self)) for accurate signature."""
+        ...
+    def cancel(self):
+        """Cancel the task group"""
         ...
     def create_task(self, coro, **kwargs):
         """Create a new task in this group and return it."""

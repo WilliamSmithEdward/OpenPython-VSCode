@@ -84,9 +84,10 @@ export function organizeImports(doc: Doc): Edit[] {
         const local = a.asname?.name ?? a.name[0]?.name ?? '';
         return isInit || !local || local.startsWith('_') || used.has(local);
       });
+      const prefix = stmt.lazy ? 'lazy ' : '';
       for (const alias of kept) {
         const mod = alias.name.map((i) => i.name).join('.');
-        const line = alias.asname ? `import ${mod} as ${alias.asname.name}` : `import ${mod}`;
+        const line = alias.asname ? `${prefix}import ${mod} as ${alias.asname.name}` : `${prefix}import ${mod}`;
         if (seenLines.has(line)) continue;
         seenLines.add(line);
         const top = alias.name[0]?.name ?? '';
@@ -108,7 +109,8 @@ export function organizeImports(doc: Doc): Edit[] {
         .map((a) => (a.star ? '*' : a.asname ? `${a.name[0].name} as ${a.asname.name}` : a.name[0].name))
         .sort((a, b) => a.localeCompare(b))
         .join(', ');
-      const line = `from ${dots}${mod} import ${namesText}`;
+      const prefix = stmt.lazy ? 'lazy ' : '';
+      const line = `${prefix}from ${dots}${mod} import ${namesText}`;
       if (seenLines.has(line)) continue;
       seenLines.add(line);
       const bucket = isFuture ? 0 : stmt.level > 0 ? 3 : STDLIB_TOP.has(mod.split('.')[0]) ? 1 : 2;

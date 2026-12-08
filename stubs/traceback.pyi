@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Extract, format and print information about Python stack traces."""
 
 class FrameSummary:
@@ -97,7 +97,7 @@ def format_tb(tb, limit = ...):
     """A shorthand for 'format_list(extract_tb(tb, limit))'."""
     ...
 
-def print_exc(limit = ..., file = ..., chain = ...):
+def print_exc(limit = ..., file = ..., chain = ..., **kwargs):
     """Shorthand for 'print_exception(sys.exception(), limit=limit, file=file, chain=chain)'."""
     ...
 

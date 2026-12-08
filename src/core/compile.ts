@@ -10,6 +10,7 @@ import { eachChild, type Call, type FunctionDef, type Lambda, type Module, type 
 interface Scope {
   kind: 'module' | 'class' | 'function' | 'async_function';
   inLoop: boolean;
+  inTry: boolean;
   paramNames: Set<string>;
 }
 
@@ -127,6 +128,7 @@ export function compileErrors(module: Module): SyntaxError[] {
         const inner: Scope = {
           kind: fn.isAsync ? 'async_function' : 'function',
           inLoop: false,
+          inTry: false,
           paramNames: new Set(fn.params.map((p) => p.name.name).filter(Boolean)),
         };
         for (const stmt of fn.body) {
@@ -145,6 +147,7 @@ export function compileErrors(module: Module): SyntaxError[] {
         const inner: Scope = {
           kind: 'function',
           inLoop: false,
+          inTry: false,
           paramNames: new Set(lam.params.map((p) => p.name.name).filter(Boolean)),
         };
         visit(lam.body, inner);
@@ -160,7 +163,7 @@ export function compileErrors(module: Module): SyntaxError[] {
         for (const base of node.bases) {
           visit(base, scope);
         }
-        const inner: Scope = { kind: 'class', inLoop: false, paramNames: new Set() };
+        const inner: Scope = { kind: 'class', inLoop: false, inTry: false, paramNames: new Set() };
         for (const stmt of node.body) {
           visit(stmt, inner);
         }
@@ -254,6 +257,34 @@ export function compileErrors(module: Module): SyntaxError[] {
         }
         return;
       }
+      case 'Import': {
+        if (node.lazy) {
+          if (scope.kind === 'function' || scope.kind === 'async_function') {
+            errors.push({ message: 'lazy import not allowed inside functions', start: node.start, end: node.end });
+          } else if (scope.kind === 'class') {
+            errors.push({ message: 'lazy import not allowed inside classes', start: node.start, end: node.end });
+          } else if (scope.inTry) {
+            errors.push({ message: 'lazy import not allowed inside try/except blocks', start: node.start, end: node.end });
+          }
+        }
+        return;
+      }
+      case 'ImportFrom': {
+        if (node.lazy) {
+          if (scope.kind === 'function' || scope.kind === 'async_function') {
+            errors.push({ message: 'lazy import not allowed inside functions', start: node.start, end: node.end });
+          } else if (scope.kind === 'class') {
+            errors.push({ message: 'lazy import not allowed inside classes', start: node.start, end: node.end });
+          } else if (scope.inTry) {
+            errors.push({ message: 'lazy import not allowed inside try/except blocks', start: node.start, end: node.end });
+          } else if (node.names.some((a) => a.star)) {
+            errors.push({ message: 'lazy from ... import * is not allowed', start: node.start, end: node.end });
+          } else if (node.level === 0 && node.module.length === 1 && node.module[0].name === '__future__') {
+            errors.push({ message: 'lazy from __future__ import is not allowed', start: node.start, end: node.end });
+          }
+        }
+        return;
+      }
       case 'Call': {
         checkCallArgs(node, errors);
         eachChild(node, (child) => visit(child, scope));
@@ -261,7 +292,8 @@ export function compileErrors(module: Module): SyntaxError[] {
       }
       case 'Try': {
         checkTry(node, errors);
-        eachChild(node, (child) => visit(child, scope));
+        const tryScope: Scope = { ...scope, inTry: true };
+        eachChild(node, (child) => visit(child, tryScope));
         return;
       }
       default:
@@ -269,6 +301,6 @@ export function compileErrors(module: Module): SyntaxError[] {
     }
   };
 
-  visit(module, { kind: 'module', inLoop: false, paramNames: new Set() });
+  visit(module, { kind: 'module', inLoop: false, inTry: false, paramNames: new Set() });
   return errors;
 }

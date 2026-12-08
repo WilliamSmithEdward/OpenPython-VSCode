@@ -16,13 +16,14 @@ from pathlib import Path
 
 MODULES = [
     "builtins",
-    "abc", "argparse", "asyncio", "collections", "contextlib", "copy", "csv",
-    "dataclasses", "datetime", "decimal", "enum", "functools", "glob", "hashlib",
-    "inspect", "io", "itertools", "json", "logging", "math", "operator", "os",
-    "pathlib", "pickle", "platform", "pprint", "queue", "random", "re", "shutil",
-    "signal", "socket", "sqlite3", "ssl", "statistics", "string", "struct",
-    "subprocess", "sys", "tempfile", "textwrap", "threading", "time", "traceback",
-    "types", "typing", "unittest", "uuid", "warnings", "weakref",
+    "abc", "annotationlib", "argparse", "asyncio", "collections", "compression",
+    "contextlib", "copy", "csv", "dataclasses", "datetime", "decimal", "enum",
+    "functools", "glob", "hashlib", "inspect", "io", "itertools", "json",
+    "logging", "math", "operator", "os", "pathlib", "pickle", "platform",
+    "pprint", "profiling", "queue", "random", "re", "shutil", "signal",
+    "socket", "sqlite3", "ssl", "statistics", "string", "struct", "subprocess",
+    "sys", "tempfile", "textwrap", "threading", "time", "traceback", "types",
+    "typing", "unittest", "uuid", "warnings", "weakref",
 ]
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

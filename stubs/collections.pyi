@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """This module implements specialized container datatypes providing
 alternatives to Python's general purpose built-in containers, dict,
 list, set, and tuple."""
@@ -134,6 +134,9 @@ key/value pairs."""
     def fromkeys(cls, iterable, value = ...): ...
     def get(self, key, default = ...):
         """D.get(k[,d]) -> D[k] if k in D, else d.  d defaults to None."""
+        ...
+    def popitem(self):
+        """Remove and return a (key, value) pair as a 2-tuple."""
         ...
 
 class UserList(MutableSequence):

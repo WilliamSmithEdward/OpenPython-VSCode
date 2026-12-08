@@ -1,5 +1,5 @@
 /**
- * Indentation-aware Python 3.8–3.14 lexer.
+ * Indentation-aware Python 3.8–3.15 lexer.
  *
  * Emits NEWLINE, INDENT, DEDENT, NAME, KEYWORD, NUMBER, STRING, OP, and EOF
  * tokens with exact character offsets `[start, end)`. Tracks bracket depth so

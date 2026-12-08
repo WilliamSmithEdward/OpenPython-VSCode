@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """This module provides access to the mathematical functions
 defined by the C standard."""
 
@@ -99,6 +99,14 @@ def fma(x, y, z, /):
     """Fused multiply-add operation."""
     ...
 
+def fmax(x, y, /):
+    """Return the larger of two floating-point arguments."""
+    ...
+
+def fmin(x, y, /):
+    """Return the smaller of two floating-point arguments."""
+    ...
+
 def fmod(x, y, /):
     """Return fmod(x, y), according to platform C."""
     ...
@@ -140,8 +148,16 @@ def isnan(x, /):
     """Return True if x is a NaN (not a number), and False otherwise."""
     ...
 
+def isnormal(x, /):
+    """Return True if x is normal, and False otherwise."""
+    ...
+
 def isqrt(n, /):
     """Return the integer part of the square root of the input."""
+    ...
+
+def issubnormal(x, /):
+    """Return True if x is subnormal, and False otherwise."""
     ...
 
 def lcm(*integers):
@@ -201,6 +217,10 @@ def radians(x, /):
 
 def remainder(x, y, /):
     """Difference between x and the closest integer multiple of y."""
+    ...
+
+def signbit(x, /):
+    """Return True if the sign of x is negative and False otherwise."""
     ...
 
 def sin(x, /):

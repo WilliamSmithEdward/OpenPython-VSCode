@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """This module provides some more Pythonic support for SSL."""
 
 ALERT_DESCRIPTION_ACCESS_DENIED: object
@@ -86,6 +86,7 @@ HAS_NEVER_CHECK_COMMON_NAME: bool
 HAS_NPN: bool
 HAS_PHA: bool
 HAS_PSK: bool
+HAS_PSK_TLS13: bool
 HAS_SNI: bool
 HAS_SSLv2: bool
 HAS_SSLv3: bool
@@ -242,6 +243,9 @@ through separate "BIO" objects which are OpenSSL's IO abstraction layer."""
         """Return the currently selected cipher as a 3-tuple ``(name,
 ssl_version, secret_bits)``."""
         ...
+    def client_sigalg(self):
+        """Return the selected client authentication signature algorithm."""
+        ...
     def compression(self):
         """Return the current compression algorithm in use, or ``None`` if
 compression was not negotiated or not supported by one of the peers."""
@@ -270,6 +274,9 @@ end of the SSL channel as a list of DER-encoded bytes."""
         """Returns a formatted version of the data in the certificate provided
 by the other end of the SSL channel."""
         ...
+    def group(self):
+        """Return the currently selected key agreement group name."""
+        ...
     def pending(self):
         """Return the number of bytes that can be read immediately."""
         ...
@@ -294,6 +301,9 @@ server hostname is set."""
     @property
     def server_side(self):
         """Whether this is a server-side socket."""
+        ...
+    def server_sigalg(self):
+        """Return the selected server handshake signature algorithm."""
         ...
     @property
     def session(self):
@@ -343,6 +353,9 @@ SSL channel, and the address of the remote client."""
         """Return the currently selected cipher as a 3-tuple ``(name,
 ssl_version, secret_bits)``."""
         ...
+    def client_sigalg(self):
+        """Return the selected client authentication signature algorithm."""
+        ...
     def compression(self):
         """Return the current compression algorithm in use, or ``None`` if
 compression was not negotiated or not supported by one of the peers."""
@@ -382,6 +395,9 @@ end of the SSL channel as a list of DER-encoded bytes."""
         """Returns a formatted version of the data in the certificate provided
 by the other end of the SSL channel."""
         ...
+    def group(self):
+        """Return the currently selected key agreement group name."""
+        ...
     def pending(self):
         """Return the number of bytes that can be read immediately."""
         ...
@@ -418,20 +434,23 @@ if a next protocol was not negotiated or if NPN is not supported by one
 of the peers."""
         ...
     def send(self, data, flags = ...):
-        """send(data[, flags]) -> count"""
+        """Send a data string to the socket."""
         ...
     def sendall(self, data, flags = ...):
-        """sendall(data[, flags])"""
+        """Send a data string to the socket."""
         ...
     def sendfile(self, file, offset = ..., count = ...):
-        """Send a file, possibly by using os.sendfile() if this is a
-clear-text socket.  Return the total number of bytes sent."""
+        """Send a file, possibly by using an efficient sendfile() call if
+the system supports it.  Return the total number of bytes sent."""
         ...
     def sendmsg(self, *args, **kwargs):
-        """sendmsg(buffers[, ancdata[, flags[, address]]]) -> count"""
+        """Send normal and ancillary data to the socket."""
         ...
     def sendto(self, data, flags_or_addr, addr = ...):
         """sendto(data[, flags], address) -> count"""
+        ...
+    def server_sigalg(self):
+        """Return the selected server handshake signature algorithm."""
         ...
     @property
     def session(self):
@@ -548,6 +567,8 @@ If 'ca_certs' is specified, validate the server cert against it.
 If 'ssl_version' is specified, use it in the connection attempt.
 If 'timeout' is specified, use it in the connection attempt."""
     ...
+
+def get_sigalgs(): ...
 
 def namedtuple(typename, field_names, *, rename = ..., defaults = ..., module = ...):
     """Returns a new subclass of tuple with named fields."""

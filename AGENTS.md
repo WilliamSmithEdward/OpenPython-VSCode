@@ -32,7 +32,7 @@ with zero third-party runtime dependencies.
 ## Layout
 
     src/core/       pure engine: no `vscode` import, character offsets in and out
-      lexer.ts      indentation-aware Python 3.8–3.14 tokenizer
+      lexer.ts      indentation-aware Python 3.8–3.15 tokenizer
       ast.ts        node types and generic walkers (`eachChild`, `walk`, `pathAt`)
       parser.ts     tolerant recursive-descent parser; records syntax errors
       compile.ts    CPython compile-time rules in code that parses

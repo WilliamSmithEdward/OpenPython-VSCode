@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Logging package for Python. Based on PEP 282 and comments thereto in
 comp.lang.python."""
 

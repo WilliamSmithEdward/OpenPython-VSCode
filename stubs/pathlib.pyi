@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Object-oriented filesystem paths."""
 
 class Path(PurePath):
@@ -92,7 +92,7 @@ permissions are changed, rather than its target's."""
         """Like stat(), except if the path points to a symlink, the symlink's
 status information is returned, rather than its target's."""
         ...
-    def mkdir(self, mode = ..., parents = ..., exist_ok = ...):
+    def mkdir(self, mode = ..., parents = ..., exist_ok = ..., *, parent_mode = ...):
         """Create a new directory at this given path."""
         ...
     def move(self, target):
@@ -198,10 +198,6 @@ a drive)."""
         ...
     def is_relative_to(self, other):
         """Return True if the path is relative to another path or False."""
-        ...
-    def is_reserved(self):
-        """Return True if the path contains one of the special names reserved
-by the system, if any."""
         ...
     def joinpath(self, *pathsegments):
         """Combine this path with one or several arguments, and return a

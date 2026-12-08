@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """This module tries to retrieve as much platform-identifying data as
 possible. It makes this information available via function APIs."""
 
@@ -36,10 +36,6 @@ def invalidate_caches():
 def ios_ver(system = ..., release = ..., model = ..., is_simulator = ...):
     """Get iOS version information, and return it as a namedtuple:
     (system, release, model, is_simulator)."""
-    ...
-
-def java_ver(release = ..., vendor = ..., vminfo = ..., osinfo = ...):
-    """Version interface for Jython."""
     ...
 
 def libc_ver(executable = ..., lib = ..., version = ..., chunksize = ...):

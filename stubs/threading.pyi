@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Thread module emulating a subset of Java's threading model."""
 
 class Barrier:
@@ -101,16 +101,11 @@ call threading.Lock().  Methods are:"""
     def __enter__(self, /):
         """Lock the lock."""
         ...
-    def __exit__(self, /, *exc_info):
+    def __exit__(self, exc_type, exc_value, exc_tb, /):
         """Release the lock."""
         ...
     def acquire(self, /, blocking = ..., timeout = ...):
-        """Lock the lock.  Without argument, this blocks if the lock is already
-locked (even by the same thread), waiting for another thread to release
-the lock, and return True once the lock is acquired.
-With an argument, this will only block if the argument is true,
-and the return value reflects whether the lock is acquired.
-The blocking operation is interruptible."""
+        """Lock the lock."""
         ...
     def acquire_lock(self, /, blocking = ..., timeout = ...):
         """An obsolete synonym of acquire()."""
@@ -122,15 +117,13 @@ The blocking operation is interruptible."""
         """An obsolete synonym of locked()."""
         ...
     def release(self, /):
-        """Release the lock, allowing another thread that is blocked waiting for
-the lock to acquire the lock.  The lock must be in the locked state,
-but it needn't be locked by the same thread that unlocks it."""
+        """Release the lock."""
         ...
     def release_lock(self, /):
         """An obsolete synonym of release()."""
         ...
 
-def RLock(*args, **kwargs):
+def RLock():
     """Factory function that returns a new reentrant lock."""
     ...
 
@@ -217,6 +210,10 @@ def active_count():
     """Return the number of Thread objects currently alive."""
     ...
 
+def concurrent_tee(iterable, n = ...):
+    """Variant of itertools.tee() but with guaranteed threading semantics."""
+    ...
+
 def current_thread():
     """Return the current Thread object, corresponding to the caller's thread of control."""
     ...
@@ -260,6 +257,23 @@ def main_thread():
     """Return the main thread object."""
     ...
 
+class serialize_iterator:
+    """Wrap a non-concurrent iterator with a lock to enforce sequential access."""
+    def __init__(self, iterable):
+        """Initialize self.  See help(type(self)) for accurate signature."""
+        ...
+    def __iter__(self): ...
+    def __next__(self): ...
+    def close(self):
+        """Call close() on a generator."""
+        ...
+    def send(self, value, /):
+        """Send a value to a generator."""
+        ...
+    def throw(self, *args):
+        """Call throw() on a generator."""
+        ...
+
 def setprofile(func):
     """Set a profile function for all threads started from the threading module."""
     ...
@@ -285,4 +299,8 @@ for subsequently created threads, and must be 0 (use platform or
 configured default) or a positive integer value of at least 32,768 (32k).
 If changing the thread stack size is unsupported, a ThreadError
 exception is raise..."""
+    ...
+
+def synchronized_iterator(func):
+    """Wrap an iterator-returning callable to make its iterators thread-safe."""
     ...

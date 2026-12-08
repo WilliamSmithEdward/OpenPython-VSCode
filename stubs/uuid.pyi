@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """UUID objects (universally unique identifiers) according to RFC 4122/9562."""
 
 class Enum:
@@ -164,7 +164,7 @@ bytes() -> empty bytes object"""
     def removesuffix(self, suffix, /):
         """Return a bytes object with the given suffix string removed if present."""
         ...
-    def replace(self, old, new, count = ..., /):
+    def replace(self, old, new, /, count = ...):
         """Return a copy with all occurrences of substring old replaced by new."""
         ...
     def rfind(self, *args, **kwargs):

@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """functools.py - Tools for working with functions and callable objects"""
 
 Placeholder: object
@@ -36,7 +36,7 @@ class partialmethod:
 and keywords."""
     ...
 
-def reduce(*args, **kwargs):
+def reduce(function, iterable, /, initial = ...):
     """Apply a function of two arguments cumulatively to the items of an iterable, from left to right."""
     ...
 

@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """hashlib module - A common interface to many hash functions."""
 
 algorithms_available: set
@@ -62,6 +62,10 @@ optionally initialized with data (which must be a bytes-like object)."""
 
 def pbkdf2_hmac(hash_name, password, salt, iterations, dklen = ...):
     """Password based key derivation function 2 (PKCS #5 v2.0) with HMAC as pseudorandom function."""
+    ...
+
+def scrypt(password, *, salt, n, r, p, maxmem = ..., dklen = ...):
+    """scrypt password-based key derivation function."""
     ...
 
 def sha1(data = ..., *, usedforsecurity = ..., string = ...):

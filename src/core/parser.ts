@@ -1,5 +1,5 @@
 /**
- * Tolerant recursive-descent parser for Python 3.8–3.14.
+ * Tolerant recursive-descent parser for Python 3.8–3.15.
  *
  * Never throws; records syntax errors and recovers at statement/block boundaries
  * so incomplete code while typing still produces a usable syntax tree.
@@ -219,7 +219,21 @@ export function parse(src: string): ParseResult {
         args.push({ kind: 'Arg', value, star: '**', start, end: value.end });
       } else if (match('OP', '*')) {
         const value = parseExpr();
-        args.push({ kind: 'Arg', value, star: '*', start, end: value.end });
+        if (at('KEYWORD', 'for') || (at('KEYWORD', 'async') && peek(1).kind === 'KEYWORD' && peek(1).value === 'for')) {
+          const clauses = parseCompClauses();
+          const starred: Expr = { kind: 'Starred', value, start, end: value.end };
+          const comp: Expr = {
+            kind: 'Comprehension',
+            compKind: 'gen',
+            element: starred,
+            clauses,
+            start,
+            end: clauses[clauses.length - 1]?.end ?? value.end,
+          };
+          args.push({ kind: 'Arg', value: comp, start, end: comp.end });
+        } else {
+          args.push({ kind: 'Arg', value, star: '*', start, end: value.end });
+        }
       } else if (peek().kind === 'NAME' && peek(1).kind === 'OP' && peek(1).value === '=') {
         const nameTok = advance();
         advance(); // '='
@@ -549,8 +563,20 @@ export function parse(src: string): ParseResult {
         if (match('OP', '}')) {
           return { kind: 'Dict', items: [], start: t.start, end: peek(-1).end };
         }
-        if (at('OP', '**')) {
-          return parseDictTail(t.start, []);
+        if (match('OP', '**')) {
+          const starStart = peek(-1).start;
+          const val = parseOrExpr();
+          if (at('KEYWORD', 'for') || (at('KEYWORD', 'async') && peek(1).kind === 'KEYWORD' && peek(1).value === 'for')) {
+            const clauses = parseCompClauses();
+            const close = expect('OP', '}');
+            return { kind: 'Comprehension', compKind: 'dict', element: val, unpacked: true, clauses, start: t.start, end: close.end };
+          }
+          const items: DictItem[] = [{ kind: 'DictItem', value: val, start: starStart, end: val.end }];
+          if (match('OP', ',')) {
+            return parseDictTail(t.start, items);
+          }
+          const close = expect('OP', '}');
+          return { kind: 'Dict', items, start: t.start, end: close.end };
         }
         const first = parseStarNamedExpr();
         if (match('OP', ':')) {
@@ -938,8 +964,11 @@ export function parse(src: string): ParseResult {
     return parts;
   };
 
-  const parseImport = (): Stmt => {
-    const start = expect('KEYWORD', 'import').start;
+  const parseImport = (lazyStart?: number): Stmt => {
+    const start = lazyStart ?? expect('KEYWORD', 'import').start;
+    if (lazyStart !== undefined) {
+      expect('KEYWORD', 'import');
+    }
     const names: Alias[] = [];
     for (;;) {
       const aliasStart = peek().start;
@@ -954,11 +983,14 @@ export function parse(src: string): ParseResult {
         break;
       }
     }
-    return { kind: 'Import', names, start, end: names[names.length - 1]?.end ?? start };
+    return { kind: 'Import', names, ...(lazyStart !== undefined ? { lazy: true } : {}), start, end: names[names.length - 1]?.end ?? start };
   };
 
-  const parseImportFrom = (): ImportFrom => {
-    const start = expect('KEYWORD', 'from').start;
+  const parseImportFrom = (lazyStart?: number): ImportFrom => {
+    const start = lazyStart ?? expect('KEYWORD', 'from').start;
+    if (lazyStart !== undefined) {
+      expect('KEYWORD', 'from');
+    }
     let level = 0;
     while (at('OP', '.') || at('OP', '...')) {
       const tok = advance();
@@ -989,7 +1021,7 @@ export function parse(src: string): ParseResult {
         expect('OP', ')');
       }
     }
-    return { kind: 'ImportFrom', level, module: mod, names, start, end: peek(-1).end };
+    return { kind: 'ImportFrom', level, module: mod, names, ...(lazyStart !== undefined ? { lazy: true } : {}), start, end: peek(-1).end };
   };
 
   const parseTypeAlias = (): TypeAlias => {
@@ -1083,8 +1115,8 @@ export function parse(src: string): ParseResult {
 
     // PEP 810 (Python 3.15): soft keyword `lazy import ...` / `lazy from ... import ...`
     if (atSoft('lazy') && peek(1).kind === 'KEYWORD' && (peek(1).value === 'import' || peek(1).value === 'from')) {
-      advance();
-      return peek().value === 'import' ? parseImport() : parseImportFrom();
+      const lazyTok = advance();
+      return peek().value === 'import' ? parseImport(lazyTok.start) : parseImportFrom(lazyTok.start);
     }
 
     // PEP 695 soft keyword: `type Name[T] = Expr`

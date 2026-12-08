@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Temporary files."""
 
 def NamedTemporaryFile(mode = ..., buffering = ..., encoding = ..., newline = ..., suffix = ..., prefix = ..., dir = ..., delete = ..., *, errors = ..., delete_on_close = ...):

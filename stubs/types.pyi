@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Define names for built-in types that aren't directly accessible as a builtin."""
 
 class AsyncGeneratorType:
@@ -9,6 +9,7 @@ class AsyncGeneratorType:
     ag_code: object
     ag_frame: object
     ag_running: object
+    ag_state: object
     ag_suspended: object
     def asend(self, object, /):
         """asend(v) -> send 'v' in generator."""
@@ -58,7 +59,6 @@ class CodeType:
     co_kwonlyargcount: object
     def co_lines(self, /): ...
     co_linetable: object
-    co_lnotab: object
     co_name: object
     co_names: object
     co_nlocals: object
@@ -80,6 +80,7 @@ class CoroutineType:
     cr_frame: object
     cr_origin: object
     cr_running: object
+    cr_state: object
     cr_suspended: object
     def send(self, object, /):
         """send(arg) -> send 'arg' into coroutine,
@@ -102,6 +103,24 @@ class DynamicClassAttribute:
 class EllipsisType:
     """The type of the Ellipsis singleton."""
     ...
+
+class FrameLocalsProxyType:
+    """Create a write-through view of the locals dictionary for a frame."""
+    def __getitem__(self, object, /): ...
+    def __iter__(self, /):
+        """Implement iter(self)."""
+        ...
+    def __len__(self, /):
+        """Return len(self)."""
+        ...
+    def copy(self, /): ...
+    def get(self, *args, **kwargs): ...
+    def items(self, /): ...
+    def keys(self, /): ...
+    def pop(self, *args, **kwargs): ...
+    def setdefault(self, *args, **kwargs): ...
+    def update(self, object, /): ...
+    def values(self, /): ...
 
 class FrameType:
     def clear(self, /):
@@ -138,6 +157,7 @@ class GeneratorType:
     gi_code: object
     gi_frame: object
     gi_running: object
+    gi_state: object
     gi_suspended: object
     gi_yieldfrom: object
     def send(self, object, /):
@@ -168,6 +188,12 @@ class LambdaType:
     """Create a function object."""
     def __call__(self, /, *args, **kwargs):
         """Call self as a function."""
+        ...
+
+class LazyImportType:
+    """Represents a lazy import that will be resolved on first use."""
+    def resolve(self, /):
+        """Resolve the lazy import and return the imported object."""
         ...
 
 class MappingProxyType:

@@ -176,6 +176,28 @@ class dict[K, V]:
         """Return a shallow copy of D."""
         ...
 
+class frozendict[K, V]:
+    """Built-in immutable, hashable mapping (PEP 814)."""
+    def get(self, key: K, default: V | None = None) -> V | None:
+        """Return the value for key if key is in the frozendict, else default."""
+        ...
+    def keys(self) -> list[K]:
+        """Return a set-like object providing a view on D's keys."""
+        ...
+    def values(self) -> list[V]:
+        """Return an object providing a view on D's values."""
+        ...
+    def items(self) -> list[tuple[K, V]]:
+        """Return a set-like object providing a view on D's items."""
+        ...
+    def copy(self) -> frozendict[K, V]:
+        """Return a shallow copy of D."""
+        ...
+    @classmethod
+    def fromkeys(cls, iterable: object, value: V | None = None) -> frozendict[K, V]:
+        """Create a new frozendict with keys from iterable and values set to value."""
+        ...
+
 class set[T]:
     """Build an unordered collection of unique elements."""
     def add(self, element: T) -> None:

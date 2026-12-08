@@ -52,6 +52,44 @@ describe('compile-time & version checks', () => {
     const tstr = 'x = t"hello {name}"\n';
     expect(versionErrors(parse(tstr).module, '3.13')).toHaveLength(1);
     expect(versionErrors(parse(tstr).module, '3.14')).toHaveLength(0);
+
+    const py315 = [
+      'lazy import json',
+      'flat = [*x for x in xs]',
+      'merged = {**d for d in ds}',
+      '',
+    ].join('\n');
+    expect(versionErrors(parse(py315).module, '3.14')).toHaveLength(3);
+    expect(versionErrors(parse(py315).module, '3.15')).toHaveLength(0);
+  });
+
+  it('enforces PEP 810 lazy import compile-time rules', () => {
+    const valid = 'lazy import os\nif True:\n    lazy from pathlib import Path\n';
+    expect(compileErrors(parse(valid).module)).toEqual([]);
+
+    const invalid = [
+      'def f():',
+      '    lazy import os',
+      'class C:',
+      '    lazy from sys import argv',
+      'try:',
+      '    lazy import json',
+      'except Exception:',
+      '    pass',
+      'lazy from os import *',
+      'lazy from __future__ import annotations',
+      '',
+    ].join('\n');
+    const parsed = parse(invalid);
+    expect(parsed.errors).toEqual([]);
+    const msgs = compileErrors(parsed.module).map((e) => e.message);
+    expect(msgs).toEqual([
+      'lazy import not allowed inside functions',
+      'lazy import not allowed inside classes',
+      'lazy import not allowed inside try/except blocks',
+      'lazy from ... import * is not allowed',
+      'lazy from __future__ import is not allowed',
+    ]);
   });
 
   it('parses requires-python from pyproject.toml', () => {

@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Python unit testing framework, based on Erich Gamma's JUnit and Kent Beck's
 Smalltalk testing framework (used with permission)."""
 
@@ -124,7 +124,7 @@ default message."""
     def assertListEqual(self, list1, list2, msg = ...):
         """A list-specific equality assertion."""
         ...
-    def assertLogs(self, logger = ..., level = ...):
+    def assertLogs(self, logger = ..., level = ..., formatter = ...):
         """Fail unless a log message of level *level* or higher is emitted
 on *logger_name* or its children.  If omitted, *level* defaults to
 INFO and *logger* defaults to the root logger."""

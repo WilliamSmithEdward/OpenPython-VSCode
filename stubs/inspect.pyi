@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Get useful information from live Python objects."""
 
 AGEN_CLOSED: str
@@ -266,7 +266,7 @@ def getcoroutinestate(coroutine):
     """Get current state of a coroutine object."""
     ...
 
-def getdoc(object):
+def getdoc(object, *, fallback_to_class_doc = ..., inherit_class_doc = ...):
     """Get the documentation string for an object."""
     ...
 
@@ -278,7 +278,7 @@ def getframeinfo(frame, context = ...):
     """Get information about a frame or traceback object."""
     ...
 
-def getfullargspec(func):
+def getfullargspec(func, *, annotation_format = ...):
     """Get the names and default values of a callable object's parameters."""
     ...
 

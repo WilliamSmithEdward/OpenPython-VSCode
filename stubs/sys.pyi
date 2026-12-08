@@ -1,7 +1,8 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """This module provides access to some objects used or maintained by the
 interpreter and to functions that interact strongly with the interpreter."""
 
+abi_info: object
 abiflags: str
 def activate_stack_trampoline(backend, /):
     """Activate stack profiler trampoline *backend*."""
@@ -72,6 +73,14 @@ def get_int_max_str_digits():
     """Return the maximum string digits limit for non-binary int<->str conversions."""
     ...
 
+def get_lazy_imports():
+    """Gets the global lazy imports mode."""
+    ...
+
+def get_lazy_imports_filter():
+    """Get the current lazy imports filter callback."""
+    ...
+
 def getallocatedblocks():
     """Return the number of memory blocks currently allocated."""
     ...
@@ -140,6 +149,7 @@ def is_stack_trampoline_active():
     """Return *True* if a stack profiler trampoline is active."""
     ...
 
+lazy_modules: set
 maxsize: int
 maxunicode: int
 meta_path: list
@@ -166,6 +176,14 @@ def set_coroutine_origin_tracking_depth(depth):
 
 def set_int_max_str_digits(maxdigits):
     """Set the maximum string digits limit for non-binary int<->str conversions."""
+    ...
+
+def set_lazy_imports(mode):
+    """Sets the global lazy imports mode."""
+    ...
+
+def set_lazy_imports_filter(filter):
+    """Set the lazy imports filter callback."""
     ...
 
 def setdlopenflags(flags, /):

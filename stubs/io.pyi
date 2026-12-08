@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """The io module provides the Python interfaces to stream handling. The
 builtin open function is defined in this module."""
 

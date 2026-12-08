@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """JSON (JavaScript Object Notation) <https://json.org> is a subset of
 JavaScript syntax (ECMA-262 3rd edition) used as a lightweight data
 interchange format."""
@@ -11,7 +11,7 @@ class JSONDecodeError(ValueError):
 
 class JSONDecoder:
     """Simple JSON <https://json.org> decoder"""
-    def __init__(self, *, object_hook = ..., parse_float = ..., parse_int = ..., parse_constant = ..., strict = ..., object_pairs_hook = ...):
+    def __init__(self, *, object_hook = ..., parse_float = ..., parse_int = ..., parse_constant = ..., strict = ..., object_pairs_hook = ..., array_hook = ...):
         """``object_hook``, if specified, will be called with the result
 of every JSON object decoded and its return value will be used in
 place of the given ``dict``.  This can be used to provide custom
@@ -56,12 +56,12 @@ def dumps(obj, *, skipkeys = ..., ensure_ascii = ..., check_circular = ..., allo
     """Serialize ``obj`` to a JSON formatted ``str``."""
     ...
 
-def load(fp, *, cls = ..., object_hook = ..., parse_float = ..., parse_int = ..., parse_constant = ..., object_pairs_hook = ..., **kw):
+def load(fp, *, cls = ..., object_hook = ..., parse_float = ..., parse_int = ..., parse_constant = ..., object_pairs_hook = ..., array_hook = ..., **kw):
     """Deserialize ``fp`` (a ``.read()``-supporting file-like object containing
 a JSON document) to a Python object."""
     ...
 
-def loads(s, *, cls = ..., object_hook = ..., parse_float = ..., parse_int = ..., parse_constant = ..., object_pairs_hook = ..., **kw):
+def loads(s, *, cls = ..., object_hook = ..., parse_float = ..., parse_int = ..., parse_constant = ..., object_pairs_hook = ..., array_hook = ..., **kw):
     """Deserialize ``s`` (a ``str``, ``bytes`` or ``bytearray`` instance
 containing a JSON document) to a Python object."""
     ...

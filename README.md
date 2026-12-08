@@ -1,6 +1,6 @@
 # OpenPython
 
-Fast, MIT-licensed Python 3.8–3.14 language intelligence, step debugging,
+Fast, MIT-licensed Python 3.8–3.15 language intelligence, step debugging,
 testing, and profiling for VS Code, with zero third-party runtime dependencies,
 no account, no telemetry, and no paid tier.
 
@@ -17,7 +17,7 @@ no account, no telemetry, and no paid tier.
   fuzzy Workspace Symbols, Type & Call Hierarchies, CodeLens (references,
   implementations, overrides), Document Links, Copy Fully Qualified Name,
   Show Dependencies / Dependants, Folding, Smart Select, and TODO highlights.
-- **Diagnostics & Refactorings**: Full Python 3.8–3.14 syntax & CPython
+- **Diagnostics & Refactorings**: Full Python 3.8–3.15 syntax & CPython
   compile-time error checks, version-gated syntax checks (`pyproject.toml`
   `requires-python`, `.python-version`, or `openpython.python.version`),
   open-file or background workspace diagnostics (`unused-import`,
@@ -32,7 +32,7 @@ no account, no telemetry, and no paid tier.
   folder) plus optional external tool integration for `ruff` (lint + format),
   `mypy`, `flake8`, and `black` (trusted workspaces only).
 - **Environments, Packaging & Settings**: Auto-detects `.venv`/`venv` and PATH
-  interpreters, bundles 51 CPython 3.14 stdlib `.pyi` stub modules (2,570+
+  interpreters, bundles 54 CPython 3.15 stdlib `.pyi` stub modules (2,650+
   declarations), indexes active `site-packages` (`.pyi`-first with safety
   caps), provides `pyproject.toml` `[project.scripts]` Run CodeLenses and
   installed package version hints, a Launchpad Activity Bar view + Welcome
@@ -74,5 +74,5 @@ Verified on **50 major open-source Python repositories** (**123,444 files, 1.25 
     npm install
     npm run check             type check, build, l10n check, unit tests
     npm run test:integration  real VS Code host integration suite
-    npm run generate:stubs    rebuild stubs/ from pinned CPython 3.14 Docker image
+    npm run generate:stubs    rebuild stubs/ from pinned CPython 3.15 Docker image
     npm run l10n              regenerate l10n/bundle.l10n.json

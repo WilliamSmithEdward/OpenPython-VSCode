@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Decimal fixed-point and floating-point arithmetic."""
 
 BasicContext: object
@@ -7,19 +7,14 @@ class Clamped(DecimalException):
     ...
 
 class Context:
-    """The context affects almost all operations and controls rounding,
-Over/Underflow, raising of exceptions and much more.  A new context
-can be constructed as follows:"""
+    """Create context."""
     Emax: object
     Emin: object
     def Etiny(self, /):
-        """Return a value equal to Emin - prec + 1, which is the minimum exponent value
-for subnormal results.  When underflow occurs, the exponent is set to Etiny."""
+        """Return a value equal to Emin - prec + 1."""
         ...
     def Etop(self, /):
-        """Return a value equal to Emax - prec + 1.  This is the maximum exponent
-if the _clamp field of the context is set to 1 (IEEE clamp mode).  Etop()
-must not be negative."""
+        """Return a value equal to Emax - prec + 1."""
         ...
     def __init__(self, /, *args, **kwargs):
         """Initialize self.  See help(type(self)) for accurate signature."""
@@ -69,12 +64,10 @@ must not be negative."""
         """Copy the sign from y to x."""
         ...
     def create_decimal(self, num = ..., /):
-        """Create a new Decimal instance from num, using self as the context. Unlike the
-Decimal constructor, this function observes the context limits."""
+        """Create a new Decimal instance from num, using self as the context."""
         ...
     def create_decimal_from_float(self, f, /):
-        """Create a new Decimal instance from float f.  Unlike the Decimal.from_float()
-class method, this function observes the context limits."""
+        """Create a new Decimal instance from float f."""
         ...
     def divide(self, x, y, /):
         """Return x divided by y."""
@@ -155,8 +148,7 @@ class method, this function observes the context limits."""
         """Compare the values numerically with their sign ignored."""
         ...
     def minus(self, x, /):
-        """Minus corresponds to the unary prefix minus operator in Python, but applies
-the context to the result."""
+        """Minus corresponds to unary prefix minus in Python."""
         ...
     def multiply(self, x, y, /):
         """Return the product of x and y."""
@@ -177,15 +169,10 @@ the context to the result."""
         """Return an indication of the class of x."""
         ...
     def plus(self, x, /):
-        """Plus corresponds to the unary prefix plus operator in Python, but applies
-the context to the result."""
+        """Plus corresponds to the unary prefix plus operator in Python."""
         ...
     def power(self, /, a, b, modulo = ...):
-        """Compute a**b. If 'a' is negative, then 'b' must be integral. The result
-will be inexact unless 'a' is integral and the result is finite and can
-be expressed exactly in 'precision' digits.  In the Python version the
-result is always correctly rounded, in the C version the result is almost
-always correctly rounded."""
+        """Compute a**b."""
         ...
     prec: object
     def quantize(self, x, y, /):
@@ -195,12 +182,10 @@ always correctly rounded."""
         """Return 10."""
         ...
     def remainder(self, x, y, /):
-        """Return the remainder from integer division.  The sign of the result,
-if non-zero, is the same as that of the original dividend."""
+        """Return the remainder from integer division."""
         ...
     def remainder_near(self, x, y, /):
-        """Return x - y * n, where n is the integer nearest the exact value of x / y
-(if the result is 0 then its sign will be the sign of x)."""
+        """Return x - y * n."""
         ...
     def rotate(self, x, y, /):
         """Return a copy of x, rotated by y places."""
@@ -242,128 +227,94 @@ class ConversionSyntax(InvalidOperation):
     ...
 
 class Decimal:
-    """Construct a new Decimal object. 'value' can be an integer, string, tuple,
-or another Decimal object. If no value is given, return Decimal('0'). The
-context does not affect the conversion and is only passed to determine if
-the InvalidOperation trap is active."""
+    """Construct a new Decimal object."""
     def adjusted(self, /):
-        """Return the adjusted exponent of the number.  Defined as exp + digits - 1."""
+        """Return the adjusted exponent (exp + digits - 1) of the number."""
         ...
     def as_integer_ratio(self, /):
-        """Decimal.as_integer_ratio() -> (int, int)"""
+        """Return a pair of integers whose ratio is exactly equal to the original."""
         ...
     def as_tuple(self, /):
         """Return a tuple representation of the number."""
         ...
     def canonical(self, /):
-        """Return the canonical encoding of the argument.  Currently, the encoding
-of a Decimal instance is always canonical, so this operation returns its
-argument unchanged."""
+        """Return the canonical encoding of the argument."""
         ...
     def compare(self, /, other, context = ...):
-        """Compare self to other.  Return a decimal value:"""
+        """Compare self to other."""
         ...
     def compare_signal(self, /, other, context = ...):
         """Identical to compare, except that all NaNs signal."""
         ...
     def compare_total(self, /, other, context = ...):
-        """Compare two operands using their abstract representation rather than
-their numerical value.  Similar to the compare() method, but the result
-gives a total ordering on Decimal instances.  Two Decimal instances with
-the same numeric value but different representations compare unequal
-in this ordering:"""
+        """Compare two operands using their abstract representation."""
         ...
     def compare_total_mag(self, /, other, context = ...):
-        """Compare two operands using their abstract representation rather than their
-value as in compare_total(), but ignoring the sign of each operand."""
+        """As compare_total(), but ignores the sign of each operand."""
         ...
     def conjugate(self, /):
         """Return self."""
         ...
     def copy_abs(self, /):
-        """Return the absolute value of the argument.  This operation is unaffected by
-context and is quiet: no flags are changed and no rounding is performed."""
+        """Return the absolute value of the argument."""
         ...
     def copy_negate(self, /):
-        """Return the negation of the argument.  This operation is unaffected by context
-and is quiet: no flags are changed and no rounding is performed."""
+        """Return the negation of the argument."""
         ...
     def copy_sign(self, /, other, context = ...):
-        """Return a copy of the first operand with the sign set to be the same as the
-sign of the second operand. For example:"""
+        """Return a copy of *self* with the sign of *other*."""
         ...
     def exp(self, /, context = ...):
-        """Return the value of the (natural) exponential function e**x at the given
-number.  The function always uses the ROUND_HALF_EVEN mode and the result
-is correctly rounded."""
+        """Return the value of the (natural) exponential function e**x."""
         ...
     def fma(self, /, other, third, context = ...):
-        """Fused multiply-add.  Return self*other+third with no rounding of the
-intermediate product self*other."""
+        """Fused multiply-add."""
         ...
     def from_float(self, type, f, /):
-        """Class method that converts a float to a decimal number, exactly.
-Since 0.1 is not exactly representable in binary floating point,
-Decimal.from_float(0.1) is not the same as Decimal('0.1')."""
+        """Class method that converts a float to a decimal number, exactly."""
         ...
     def from_number(self, type, number, /):
         """Class method that converts a real number to a decimal number, exactly."""
         ...
     imag: object
     def is_canonical(self, /):
-        """Return True if the argument is canonical and False otherwise.  Currently,
-a Decimal instance is always canonical, so this operation always returns
-True."""
+        """Return True if the argument is canonical and False otherwise."""
         ...
     def is_finite(self, /):
-        """Return True if the argument is a finite number, and False if the argument
-is infinite or a NaN."""
+        """Return True if the argument is a finite number, and False otherwise."""
         ...
     def is_infinite(self, /):
-        """Return True if the argument is either positive or negative infinity and
-False otherwise."""
+        """Return True if the argument is infinite, and False otherwise."""
         ...
     def is_nan(self, /):
-        """Return True if the argument is a (quiet or signaling) NaN and False
-otherwise."""
+        """Return True if the argument is a (quiet or signaling) NaN, else False."""
         ...
     def is_normal(self, /, context = ...):
-        """Return True if the argument is a normal finite non-zero number with an
-adjusted exponent greater than or equal to Emin. Return False if the
-argument is zero, subnormal, infinite or a NaN."""
+        """Return True if the argument is a normal number and False otherwise."""
         ...
     def is_qnan(self, /):
         """Return True if the argument is a quiet NaN, and False otherwise."""
         ...
     def is_signed(self, /):
-        """Return True if the argument has a negative sign and False otherwise.
-Note that both zeros and NaNs can carry signs."""
+        """Return True if the argument has a negative sign and False otherwise."""
         ...
     def is_snan(self, /):
         """Return True if the argument is a signaling NaN and False otherwise."""
         ...
     def is_subnormal(self, /, context = ...):
-        """Return True if the argument is subnormal, and False otherwise. A number is
-subnormal if it is non-zero, finite, and has an adjusted exponent less
-than Emin."""
+        """Return True if the argument is subnormal, and False otherwise."""
         ...
     def is_zero(self, /):
-        """Return True if the argument is a (positive or negative) zero and False
-otherwise."""
+        """Return True if the argument is a zero and False otherwise."""
         ...
     def ln(self, /, context = ...):
-        """Return the natural (base e) logarithm of the operand. The function always
-uses the ROUND_HALF_EVEN mode and the result is correctly rounded."""
+        """Return the natural (base e) logarithm of the operand."""
         ...
     def log10(self, /, context = ...):
-        """Return the base ten logarithm of the operand. The function always uses the
-ROUND_HALF_EVEN mode and the result is correctly rounded."""
+        """Return the base ten logarithm of the operand."""
         ...
     def logb(self, /, context = ...):
-        """For a non-zero number, return the adjusted exponent of the operand as a
-Decimal instance.  If the operand is a zero, then Decimal('-Infinity') is
-returned and the DivisionByZero condition is raised. If the operand is
-an infinity then Decimal('Infinity') is returned."""
+        """Return the adjusted exponent of the operand as a Decimal instance."""
         ...
     def logical_and(self, /, other, context = ...):
         """Applies an 'and' operation between self and other's digits."""
@@ -378,110 +329,68 @@ an infinity then Decimal('Infinity') is returned."""
         """Applies an 'xor' operation between self and other's digits."""
         ...
     def max(self, /, other, context = ...):
-        """Maximum of self and other.  If one operand is a quiet NaN and the other is
-numeric, the numeric operand is returned."""
+        """Maximum of self and other."""
         ...
     def max_mag(self, /, other, context = ...):
-        """Similar to the max() method, but the comparison is done using the absolute
-values of the operands."""
+        """As the max() method, but compares the absolute values of the operands."""
         ...
     def min(self, /, other, context = ...):
-        """Minimum of self and other. If one operand is a quiet NaN and the other is
-numeric, the numeric operand is returned."""
+        """Minimum of self and other."""
         ...
     def min_mag(self, /, other, context = ...):
-        """Similar to the min() method, but the comparison is done using the absolute
-values of the operands."""
+        """As the min() method, but compares the absolute values of the operands."""
         ...
     def next_minus(self, /, context = ...):
-        """Return the largest number representable in the given context (or in the
-current default context if no context is given) that is smaller than the
-given operand."""
+        """Returns the largest representable number smaller than itself."""
         ...
     def next_plus(self, /, context = ...):
-        """Return the smallest number representable in the given context (or in the
-current default context if no context is given) that is larger than the
-given operand."""
+        """Returns the smallest representable number larger than itself."""
         ...
     def next_toward(self, /, other, context = ...):
-        """If the two operands are unequal, return the number closest to the first
-operand in the direction of the second operand.  If both operands are
-numerically equal, return a copy of the first operand with the sign set
-to be the same as the sign of the second operand."""
+        """Returns the number closest to self, in the direction towards other."""
         ...
     def normalize(self, /, context = ...):
-        """Normalize the number by stripping the rightmost trailing zeros and
-converting any result equal to Decimal('0') to Decimal('0e0').  Used
-for producing canonical values for members of an equivalence class.
-For example, Decimal('32.100') and Decimal('0.321000e+2') both normalize
-to the equivalent value Decimal('32.1')."""
+        """Normalize the number by stripping trailing 0s"""
         ...
     def number_class(self, /, context = ...):
-        """Return a string describing the class of the operand.  The returned value
-is one of the following ten strings:"""
+        """Return a string describing the class of the operand."""
         ...
     def quantize(self, /, exp, rounding = ..., context = ...):
-        """Return a value equal to the first operand after rounding and having the
-exponent of the second operand."""
+        """Quantize *self* so its exponent is the same as that of *exp*."""
         ...
     def radix(self, /):
-        """Return Decimal(10), the radix (base) in which the Decimal class does
-all its arithmetic. Included for compatibility with the specification."""
+        """Return Decimal(10)."""
         ...
     real: object
     def remainder_near(self, /, other, context = ...):
-        """Return the remainder from dividing self by other.  This differs from
-self % other in that the sign of the remainder is chosen so as to minimize
-its absolute value. More precisely, the return value is self - n * other
-where n is the integer nearest to the exact value of self / other, and
-if two integers are equally near then the even one is chosen."""
+        """Return the remainder from dividing self by other."""
         ...
     def rotate(self, /, other, context = ...):
-        """Return the result of rotating the digits of the first operand by an amount
-specified by the second operand.  The second operand must be an integer in
-the range -precision through precision. The absolute value of the second
-operand gives the number of places to rotate. If the second operand is
-positive then rotation is to the left; otherwise rotation is to..."""
+        """Returns a rotated copy of self's digits, value-of-other times."""
         ...
     def same_quantum(self, /, other, context = ...):
-        """Test whether self and other have the same exponent or whether both are NaN."""
+        """Test whether self and other have the same exponent or both are NaN."""
         ...
     def scaleb(self, /, other, context = ...):
-        """Return the first operand with the exponent adjusted the second.  Equivalently,
-return the first operand multiplied by 10**other. The second operand must be
-an integer."""
+        """Return the first operand with the exponent adjusted the second."""
         ...
     def shift(self, /, other, context = ...):
-        """Return the result of shifting the digits of the first operand by an amount
-specified by the second operand.  The second operand must be an integer in
-the range -precision through precision. The absolute value of the second
-operand gives the number of places to shift. If the second operand is
-positive, then the shift is to the left; otherwise the shift is..."""
+        """Returns a shifted copy of self's digits, value-of-other times."""
         ...
     def sqrt(self, /, context = ...):
-        """Return the square root of the argument to full precision. The result is
-correctly rounded using the ROUND_HALF_EVEN rounding mode."""
+        """Return the square root of the argument to full precision."""
         ...
     def to_eng_string(self, /, context = ...):
-        """Convert to an engineering-type string.  Engineering notation has an exponent
-which is a multiple of 3, so there are up to 3 digits left of the decimal
-place. For example, Decimal('123E+1') is converted to Decimal('1.23E+3')."""
+        """Convert to an engineering-type string."""
         ...
     def to_integral(self, /, rounding = ..., context = ...):
-        """Identical to the to_integral_value() method.  The to_integral() name has been
-kept for compatibility with older versions."""
+        """Identical to the to_integral_value() method."""
         ...
     def to_integral_exact(self, /, rounding = ..., context = ...):
-        """Round to the nearest integer, signaling Inexact or Rounded as appropriate if
-rounding occurs.  The rounding mode is determined by the rounding parameter
-if given, else by the given context. If neither parameter is given, then the
-rounding mode of the current default context is used."""
+        """Round to the nearest integer."""
         ...
     def to_integral_value(self, /, rounding = ..., context = ...):
-        """Round to the nearest integer without signaling Inexact or Rounded.  The
-rounding mode is determined by the rounding parameter if given, else by
-the given context. If neither parameter is given, then the rounding mode
-of the current default context is used."""
+        """Round to the nearest integer without signaling Inexact or Rounded."""
         ...
 
 class DecimalException(ArithmeticError):
@@ -515,9 +424,7 @@ class FloatOperation(DecimalException, TypeError):
 HAVE_CONTEXTVAR: bool
 HAVE_THREADS: bool
 def IEEEContext(bits, /):
-    """Return a context object initialized to the proper values for one of the
-IEEE interchange formats.  The argument must be a multiple of 32 and less
-than IEEE_CONTEXT_MAX_BITS."""
+    """Return a context, initialized as one of the IEEE interchange formats."""
     ...
 
 IEEE_CONTEXT_MAX_BITS: int
@@ -553,6 +460,7 @@ class Rounded(DecimalException):
     """Base class for arithmetic errors."""
     ...
 
+SPEC_VERSION: str
 class Subnormal(DecimalException):
     """Base class for arithmetic errors."""
     ...
@@ -566,10 +474,7 @@ def getcontext():
     ...
 
 def localcontext(ctx = ..., **kwargs):
-    """Return a context manager that will set the default context to a copy of ctx
-on entry to the with-statement and restore the previous default context when
-exiting the with-statement. If no context is specified, a copy of the current
-default context is used."""
+    """Return a context manager for a copy of the supplied context."""
     ...
 
 def setcontext(context, /):

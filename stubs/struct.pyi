@@ -1,11 +1,11 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Functions to convert between Python values and C structs.
 Python bytes objects are used to hold the data representing the C struct.
 The format string (explained below) describes the layout of data
 in the C struct."""
 
 class Struct:
-    """Struct(fmt) --> compiled struct object"""
+    """Create a compiled struct object."""
     def __init__(self, /, *args, **kwargs):
         """Initialize self.  See help(type(self)) for accurate signature."""
         ...
@@ -13,11 +13,11 @@ class Struct:
     def iter_unpack(self, buffer, /):
         """Return an iterator yielding tuples."""
         ...
-    def pack(self, *args, **kwargs):
-        """S.pack(v1, v2, ...) -> bytes"""
+    def pack(self, /, *values):
+        """Pack values and return the packed bytes."""
         ...
-    def pack_into(self, *args, **kwargs):
-        """S.pack_into(buffer, offset, v1, v2, ...)"""
+    def pack_into(self, buffer, offset, /, *values):
+        """Pack values and write the packed bytes into the buffer."""
         ...
     size: object
     def unpack(self, buffer, /):
@@ -39,12 +39,12 @@ def iter_unpack(format, buffer, /):
     """Return an iterator yielding tuples unpacked from the given bytes."""
     ...
 
-def pack(*args, **kwargs):
-    """pack(format, v1, v2, ...) -> bytes"""
+def pack(format, /, *values):
+    """Pack values and return the packed bytes."""
     ...
 
-def pack_into(*args, **kwargs):
-    """pack_into(format, buffer, offset, v1, v2, ...)"""
+def pack_into(format, buffer, offset, /, *values):
+    """Pack values and write the packed bytes into the buffer."""
     ...
 
 def unpack(format, buffer, /):

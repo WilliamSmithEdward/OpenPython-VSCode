@@ -1,6 +1,10 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """OS routines for NT or Posix depending on what system we're on."""
 
+AT_NO_AUTOMOUNT: int
+AT_STATX_DONT_SYNC: int
+AT_STATX_FORCE_SYNC: int
+AT_STATX_SYNC_AS_STAT: int
 CLD_CONTINUED: int
 CLD_DUMPED: int
 CLD_EXITED: int
@@ -87,6 +91,7 @@ MFD_HUGE_8MB: int
 MFD_HUGE_MASK: int
 MFD_HUGE_SHIFT: int
 NGROUPS_MAX: int
+NODEV: int
 O_ACCMODE: int
 O_APPEND: int
 O_ASYNC: int
@@ -140,6 +145,7 @@ RTLD_NODELETE: int
 RTLD_NOLOAD: int
 RTLD_NOW: int
 RWF_APPEND: int
+RWF_ATOMIC: int
 RWF_DSYNC: int
 RWF_HIPRI: int
 RWF_NOWAIT: int
@@ -161,6 +167,24 @@ SEEK_SET: int
 SPLICE_F_MORE: int
 SPLICE_F_MOVE: int
 SPLICE_F_NONBLOCK: int
+STATX_ATIME: int
+STATX_BASIC_STATS: int
+STATX_BLOCKS: int
+STATX_BTIME: int
+STATX_CTIME: int
+STATX_DIOALIGN: int
+STATX_GID: int
+STATX_INO: int
+STATX_MNT_ID: int
+STATX_MNT_ID_UNIQUE: int
+STATX_MODE: int
+STATX_MTIME: int
+STATX_NLINK: int
+STATX_SIZE: int
+STATX_SUBVOL: int
+STATX_TYPE: int
+STATX_UID: int
+STATX_WRITE_ATOMIC: int
 ST_APPEND: int
 ST_MANDLOCK: int
 ST_NOATIME: int
@@ -581,8 +605,8 @@ def makedev(major, minor, /):
     """Composes a raw device number from the major and minor device numbers."""
     ...
 
-def makedirs(name, mode = ..., exist_ok = ...):
-    """makedirs(name [, mode=0o777][, exist_ok=False])"""
+def makedirs(name, mode = ..., exist_ok = ..., *, parent_mode = ...):
+    """makedirs(name [, mode=0o777][, exist_ok=False][, parent_mode=None])"""
     ...
 
 def memfd_create(name, flags = ...): ...
@@ -937,6 +961,44 @@ class statvfs_result(tuple):
     n_fields: int
     n_sequence_fields: int
     n_unnamed_fields: int
+
+def statx(path, mask, *, flags = ..., dir_fd = ..., follow_symlinks = ...):
+    """Perform a statx system call on the given path."""
+    ...
+
+class statx_result:
+    stx_atime: object
+    stx_atime_ns: object
+    stx_atomic_write_segments_max: object
+    stx_atomic_write_unit_max: object
+    stx_atomic_write_unit_min: object
+    stx_attributes: object
+    stx_attributes_mask: object
+    stx_blksize: object
+    stx_blocks: object
+    stx_btime: object
+    stx_btime_ns: object
+    stx_ctime: object
+    stx_ctime_ns: object
+    stx_dev: object
+    stx_dev_major: object
+    stx_dev_minor: object
+    stx_dio_mem_align: object
+    stx_dio_offset_align: object
+    stx_gid: object
+    stx_ino: object
+    stx_mask: object
+    stx_mnt_id: object
+    stx_mode: object
+    stx_mtime: object
+    stx_mtime_ns: object
+    stx_nlink: object
+    stx_rdev: object
+    stx_rdev_major: object
+    stx_rdev_minor: object
+    stx_size: object
+    stx_subvol: object
+    stx_uid: object
 
 def strerror(code, /):
     """Translate an error code to a message string."""

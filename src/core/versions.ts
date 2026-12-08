@@ -1,6 +1,6 @@
 /**
  * Checks syntax constructs against a target Python `major.minor` version
- * (3.8 through 3.14), and extracts the minimum Python version from
+ * (3.8 through 3.15), and extracts the minimum Python version from
  * `pyproject.toml` (`requires-python`) or `.python-version`.
  */
 import { walk, type Module, type SyntaxError } from './ast';
@@ -91,6 +91,17 @@ export function versionErrors(module: Module, target: string): SyntaxError[] {
       case 'Literal':
         if (node.type === 'str' && /^[rR]?[tT]['"]|^[tT][rR]['"]/.test(node.raw)) {
           requireVer(3, 14, 'Template string literals (PEP 750)', node.start, node.end);
+        }
+        break;
+      case 'Import':
+      case 'ImportFrom':
+        if (node.lazy) {
+          requireVer(3, 15, 'Lazy imports (PEP 810)', node.start, node.start + 4);
+        }
+        break;
+      case 'Comprehension':
+        if (node.unpacked || node.element.kind === 'Starred') {
+          requireVer(3, 15, 'Unpacking in comprehensions (PEP 798)', node.start, node.end);
         }
         break;
     }

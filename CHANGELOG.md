@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.1
+
+- Full Python 3.15 support:
+  - **PEP 798**: unpacking in comprehensions (`[*x for x in y]`, `{*x for x in y}`,
+    `(*x for x in y)`, `{**d for d in ds}`, and `f(*x for x in y)`).
+  - **PEP 810**: explicit `lazy import` / `lazy from` AST flag, CPython
+    compile-time validation (rejecting lazy imports inside functions, classes,
+    `try`/`except`/`else`/`finally`, `import *`, and `from __future__`), and
+    `lazy` preservation in Organize Imports.
+  - **Python 3.15 version gating**: flags PEP 798 and PEP 810 when targeting
+    Python `<3.15`.
+  - **CPython 3.15 stdlib & builtin stubs**: regenerated bundled `.pyi` stubs
+    from `python:3.15-slim` (54 modules, 2,650+ declarations including
+    `builtins.frozendict`, `typing.TypeForm`, `annotationlib`, `compression`,
+    and `profiling`).
+
 ## 1.0.0
 
 - Initial OpenPython engine and VS Code extension:

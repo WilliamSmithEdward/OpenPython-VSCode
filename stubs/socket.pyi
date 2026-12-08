@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """This module provides socket operations and some related functions.
 On Unix, it supports IP (Internet Protocol) and Unix domain sockets.
 On other systems, it only supports IP. Functions specific for a
@@ -177,6 +177,33 @@ CAN_EFF_MASK: int
 CAN_ERR_FLAG: int
 CAN_ERR_MASK: int
 CAN_ISOTP: int
+CAN_ISOTP_CHK_PAD_DATA: int
+CAN_ISOTP_CHK_PAD_LEN: int
+CAN_ISOTP_DEFAULT_EXT_ADDRESS: int
+CAN_ISOTP_DEFAULT_FLAGS: int
+CAN_ISOTP_DEFAULT_FRAME_TXTIME: int
+CAN_ISOTP_DEFAULT_LL_MTU: int
+CAN_ISOTP_DEFAULT_LL_TX_DL: int
+CAN_ISOTP_DEFAULT_LL_TX_FLAGS: int
+CAN_ISOTP_DEFAULT_PAD_CONTENT: int
+CAN_ISOTP_DEFAULT_RECV_BS: int
+CAN_ISOTP_DEFAULT_RECV_STMIN: int
+CAN_ISOTP_DEFAULT_RECV_WFTMAX: int
+CAN_ISOTP_EXTEND_ADDR: int
+CAN_ISOTP_FORCE_RXSTMIN: int
+CAN_ISOTP_FORCE_TXSTMIN: int
+CAN_ISOTP_HALF_DUPLEX: int
+CAN_ISOTP_LISTEN_MODE: int
+CAN_ISOTP_LL_OPTS: int
+CAN_ISOTP_OPTS: int
+CAN_ISOTP_RECV_FC: int
+CAN_ISOTP_RX_EXT_ADDR: int
+CAN_ISOTP_RX_PADDING: int
+CAN_ISOTP_RX_STMIN: int
+CAN_ISOTP_SF_BROADCAST: int
+CAN_ISOTP_TX_PADDING: int
+CAN_ISOTP_TX_STMIN: int
+CAN_ISOTP_WAIT_TX_DONE: int
 CAN_J1939: int
 CAN_RAW: int
 CAN_RAW_ERR_FILTER: int
@@ -261,6 +288,7 @@ IPPROTO_UDPLITE: int
 IPV6_CHECKSUM: int
 IPV6_DONTFRAG: int
 IPV6_DSTOPTS: int
+IPV6_HDRINCL: int
 IPV6_HOPLIMIT: int
 IPV6_HOPOPTS: int
 IPV6_JOIN_GROUP: int
@@ -393,6 +421,7 @@ SOCK_STREAM: object
 SOL_ALG: int
 SOL_BLUETOOTH: int
 SOL_CAN_BASE: int
+SOL_CAN_ISOTP: int
 SOL_CAN_RAW: int
 SOL_HCI: int
 SOL_IP: int
@@ -513,14 +542,14 @@ socket(family=-1, type=-1, proto=-1, fileno=None) -> socket object"""
     def recvmsg_into(self, *args, **kwargs):
         """recvmsg_into(buffers[, ancbufsize[, flags]]) -> (nbytes, ancdata, msg_flags, address)"""
         ...
-    def send(self, *args, **kwargs):
-        """send(data[, flags]) -> count"""
+    def send(self, data, flags = ..., /):
+        """Send a data string to the socket."""
         ...
-    def sendall(self, *args, **kwargs):
-        """sendall(data[, flags])"""
+    def sendall(self, data, flags = ..., /):
+        """Send a data string to the socket."""
         ...
-    def sendmsg(self, *args, **kwargs):
-        """sendmsg(buffers[, ancdata[, flags[, address]]]) -> count"""
+    def sendmsg(self, buffers, ancdata = ..., flags = ..., address = ..., /):
+        """Send normal and ancillary data to the socket."""
         ...
     def sendmsg_afalg(self, *args, **kwargs):
         """sendmsg_afalg([msg], *, op[, iv[, assoclen[, flags=MSG_MORE]]])"""

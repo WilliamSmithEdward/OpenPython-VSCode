@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Abstract Base Classes (ABCs) according to PEP 3119."""
 
 class ABC:

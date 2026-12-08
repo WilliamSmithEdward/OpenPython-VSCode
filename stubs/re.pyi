@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Support for regular expressions (RE)."""
 
 A: object
@@ -11,7 +11,7 @@ LOCALE: object
 M: object
 MULTILINE: object
 class Match:
-    """The result of re.match() and re.search().
+    """The result of re.search(), re.prefixmatch(), and re.fullmatch().
 Match objects always have a boolean value of True."""
     def __getitem__(self, key, /):
         """Return self[key]."""
@@ -62,10 +62,14 @@ class Pattern:
         ...
     groupindex: object
     groups: object
-    def match(self, /, string, pos = ..., endpos = ...):
-        """Matches zero or more characters at the beginning of the string."""
+    def match(self, *args, **kwargs):
+        """prefixmatch($self, /, string, pos=0, endpos=sys.maxsize)
+--"""
         ...
     pattern: object
+    def prefixmatch(self, /, string, pos = ..., endpos = ...):
+        """Matches zero or more characters at the beginning of the string."""
+        ...
     def scanner(self, /, string, pos = ..., endpos = ...): ...
     def search(self, /, string, pos = ..., endpos = ...):
         """Scan through string looking for a match, and return a corresponding match object instance."""
@@ -139,6 +143,11 @@ a Match object, or None if no match was found."""
     ...
 
 def match(pattern, string, flags = ...):
+    """Try to apply the pattern at the start of the string, returning
+a Match object, or None if no match was found."""
+    ...
+
+def prefixmatch(pattern, string, flags = ...):
     """Try to apply the pattern at the start of the string, returning
 a Match object, or None if no match was found."""
     ...

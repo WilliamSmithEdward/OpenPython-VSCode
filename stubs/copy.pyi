@@ -1,4 +1,4 @@
-# Generated from CPython 3.14.10 (PSF License).
+# Generated from CPython 3.15.2 (PSF License).
 """Generic (shallow and deep) copying operations."""
 
 class Error(Exception):
@@ -9,7 +9,7 @@ def copy(x):
     """Shallow copy operation on arbitrary Python objects."""
     ...
 
-def deepcopy(x, memo = ..., _nil = ...):
+def deepcopy(x, memo = ...):
     """Deep copy operation on arbitrary Python objects."""
     ...
 
