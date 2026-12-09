@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.2
+
+- Fixed regex escaping of glob metacharacters (`*`, `?`, `{`, `}`) inside brace
+  alternations in `globToRegExp`, caught by property-based fuzzing.
+- Added `fast-check` property-based fuzzing for the lexer, parser, compile-time
+  checker, version checker, docstring parser, formatter, and glob matcher.
+- Completed full repository security, malware scanning (ClamAV + YARA-X),
+  CodeQL (JavaScript/TypeScript, Python, GitHub Actions), Semgrep, `zizmor`,
+  OpenSSF Scorecard, and release provenance attestation standards.
+
 ## 1.0.1
 
 - Full Python 3.15 support:
