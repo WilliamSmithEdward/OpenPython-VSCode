@@ -1,0 +1,4 @@
+# Test fixture exercising Python 3.13 PEP 696 type-parameter defaults
+# (`type Matrix[T = float]`), which Semgrep's Python parser does not yet
+# support under --strict. Never executed; covered by unit/integration tests.
+fixtures/workspace/syntax_zoo.py

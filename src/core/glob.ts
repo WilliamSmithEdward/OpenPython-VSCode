@@ -25,14 +25,14 @@ export function globToRegExp(glob: string): RegExp {
     } else if (ch === '{') {
       const end = normalized.indexOf('}', i + 1);
       if (end > i) {
-        const alts = normalized.slice(i + 1, end).split(',').map((part) => part.replace(/[.+^$|()[\]\\]/g, '\\$&'));
+        const alts = normalized.slice(i + 1, end).split(',').map((part) => part.replace(/[.+^$|()[\]\\*?{}]/g, '\\$&'));
         out += `(?:${alts.join('|')})`;
         i = end + 1;
       } else {
         out += '\\{';
         i++;
       }
-    } else if (/[.+^$|()[\]\\]/.test(ch)) {
+    } else if (/[.+^$|()[\]\\{}]/.test(ch)) {
       out += `\\${ch}`;
       i++;
     } else {

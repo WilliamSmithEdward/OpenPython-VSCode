@@ -85,3 +85,8 @@ test('the formatter, docstring parser, and glob matcher do not throw on arbitrar
     globToRegExp(src);
   }));
 }, timeout * 2);
+
+test('globToRegExp handles regex quantifiers inside brace alternations', () => {
+  expect(() => globToRegExp('{*}}')).not.toThrow();
+  expect(() => globToRegExp('{a*,b?}')).not.toThrow();
+});
