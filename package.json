@@ -676,7 +676,7 @@
     "test:integration": "npm run compile && vscode-test",
     "check": "npm run compile && node scripts/l10n.js --check && npm test",
     "l10n": "node scripts/l10n.js",
-    "generate:stubs": "docker build -q -t openpython-py scripts/python && docker run --rm -v ./scripts:/scripts:ro -v ./stubs:/stubs openpython-py python3 /scripts/generate-stubs.py /stubs"
+    "generate:stubs": "docker build -q -t openpython-py .github/test/python && docker run --rm -v ./scripts:/scripts:ro -v ./stubs:/stubs openpython-py python3 /scripts/generate-stubs.py /stubs"
   },
   "overrides": {
     "@vscode/test-cli": {

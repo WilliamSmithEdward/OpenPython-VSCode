@@ -1,5 +1,14 @@
 # OpenPython
 
+[![Marketplace version](https://vsmarketplacebadges.dev/version-short/WilliamSmithE.openpython.svg)](https://marketplace.visualstudio.com/items?itemName=WilliamSmithE.openpython)
+[![Installs](https://vsmarketplacebadges.dev/installs-short/WilliamSmithE.openpython.svg)](https://marketplace.visualstudio.com/items?itemName=WilliamSmithE.openpython)
+[![Rating](https://vsmarketplacebadges.dev/rating-short/WilliamSmithE.openpython.svg)](https://marketplace.visualstudio.com/items?itemName=WilliamSmithE.openpython&ssr=false#review-details)
+[![CI](https://github.com/WilliamSmithEdward/OpenPython-VSCode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/WilliamSmithEdward/OpenPython-VSCode/actions/workflows/ci.yml)
+[![Security](https://github.com/WilliamSmithEdward/OpenPython-VSCode/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/WilliamSmithEdward/OpenPython-VSCode/actions/workflows/security.yml)
+[![Malware scan](https://github.com/WilliamSmithEdward/OpenPython-VSCode/actions/workflows/malware-scan.yml/badge.svg?branch=main)](https://github.com/WilliamSmithEdward/OpenPython-VSCode/actions/workflows/malware-scan.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/WilliamSmithEdward/OpenPython-VSCode/badge)](https://scorecard.dev/viewer/?uri=github.com/WilliamSmithEdward/OpenPython-VSCode)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/WilliamSmithEdward/OpenPython-VSCode/blob/main/LICENSE)
+
 Fast, MIT-licensed Python 3.8–3.15 language intelligence, step debugging,
 testing, and profiling for VS Code, with zero third-party runtime dependencies,
 no account, no telemetry, and no paid tier.

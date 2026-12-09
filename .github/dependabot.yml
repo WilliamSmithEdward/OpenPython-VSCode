@@ -4,11 +4,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A release is adopted once it is a week old; a security update is not held back.
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
     ignore:
+      # Keep editor API types aligned with engines.vscode; raise both deliberately.
       - dependency-name: '@types/vscode'
+      # Node types track the supported toolchain, not the newest Node release.
       - dependency-name: '@types/node'
         update-types: [version-update:semver-major]
     groups:
@@ -21,6 +24,31 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    groups:
+      minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+  - package-ecosystem: docker
+    directories:
+      - /.github/security/clamav
+      - /.github/security/semgrep
+      - /.github/test/python
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+  # zizmor, which the Security workflow installs from a hash-locked file.
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 7
+      exclude: [pyopenvba, pyofficeeditor, pyprettyvba, vba-reference, pyvbaanalysis, pyvbaharness, xlide-mcp]
     groups:
       minor-and-patch:
         patterns: ["*"]
