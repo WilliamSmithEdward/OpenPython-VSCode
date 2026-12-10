@@ -3,9 +3,8 @@
  * Activity Bar Launchpad view + commands.
  */
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import * as vscode from 'vscode';
+import { discoverInterpreterCandidates, parsePythonVersionOutput, type InterpreterCandidate } from './core/interpreters';
 import { counterpartBaseName, starterTestSource } from './core/pytest';
 import { moduleNameFromPath } from './core/symbols';
 import type { Workspace } from './workspace';
@@ -83,25 +82,15 @@ export function pythonFileOf(resource?: vscode.Uri): vscode.Uri | undefined {
   return uri?.scheme === 'file' ? uri : undefined;
 }
 
-/** Discovers candidate Python executables in the workspace (`.venv`, `venv`) and system PATH. */
-export function discoverInterpreters(folder?: vscode.WorkspaceFolder): { label: string; executable: string }[] {
-  const found: { label: string; executable: string }[] = [];
-  const isWin = process.platform === 'win32';
-  const exeName = isWin ? 'python.exe' : 'python';
+/** Cached verified working executable per workspace folder (or global key ''). */
+const resolvedInterpreters = new Map<string, string>();
 
-  if (folder) {
-    for (const venv of ['.venv', 'venv', 'env']) {
-      const candidate = join(folder.uri.fsPath, venv, isWin ? 'Scripts' : 'bin', exeName);
-      if (existsSync(candidate)) {
-        found.push({ label: `${venv} (${folder.name})`, executable: candidate });
-      }
-    }
-  }
-  found.push({ label: isWin ? 'python (PATH)' : 'python3 (PATH)', executable: isWin ? 'python' : 'python3' });
-  if (!isWin) {
-    found.push({ label: 'python (PATH)', executable: 'python' });
-  }
-  return found;
+/** Discovers candidate Python executables in the workspace (`.venv`, `venv`, `env`) and system PATH. */
+export function discoverInterpreters(folder?: vscode.WorkspaceFolder): InterpreterCandidate[] {
+  return discoverInterpreterCandidates({
+    workspaceDir: folder?.uri.fsPath,
+    workspaceName: folder?.name,
+  });
 }
 
 /** Resolves the active Python executable for `scope`. */
@@ -111,6 +100,10 @@ export function pythonExecutable(scope?: vscode.Uri): string {
     return configured;
   }
   const folder = (scope && vscode.workspace.getWorkspaceFolder(scope)) ?? activeFolder();
+  const cached = resolvedInterpreters.get(folder?.uri.fsPath ?? '');
+  if (cached) {
+    return cached;
+  }
   const candidates = discoverInterpreters(folder);
   return candidates[0]?.executable ?? (process.platform === 'win32' ? 'python' : 'python3');
 }
@@ -120,11 +113,41 @@ export function probePythonVersion(executable: string): Promise<string | undefin
     return Promise.resolve(undefined);
   }
   return new Promise((resolve) => {
-    execFile(executable, ['--version'], { timeout: 4000 }, (error, stdout, stderr) => {
+    execFile(executable, ['--version'], { timeout: 8000, windowsHide: true }, (error, stdout, stderr) => {
       const text = `${stdout}\n${stderr}`;
-      resolve(error ? undefined : /Python (\d+\.\d+\.\d+)/.exec(text)?.[1]);
+      resolve(error ? undefined : parsePythonVersionOutput(text));
     });
   });
+}
+
+/** Probes configured or discovered interpreters in priority order (venv -> PATH -> fallback). */
+async function resolveWorkingInterpreter(
+  folder: vscode.WorkspaceFolder | undefined,
+  log: vscode.LogOutputChannel,
+): Promise<{ executable: string; version?: string }> {
+  const scope = folder?.uri;
+  const configured = vscode.workspace.getConfiguration('openpython.python', scope).get<string>('executable', '').trim();
+  if (configured) {
+    const version = await probePythonVersion(configured);
+    if (!version) {
+      log.warn(`Configured Python executable did not respond to --version: ${configured}`);
+    }
+    return { executable: configured, version };
+  }
+
+  const candidates = discoverInterpreters(folder);
+  for (const candidate of candidates) {
+    const version = await probePythonVersion(candidate.executable);
+    if (version) {
+      resolvedInterpreters.set(folder?.uri.fsPath ?? '', candidate.executable);
+      log.debug(`Selected Python ${version} at ${candidate.executable}`);
+      return { executable: candidate.executable, version };
+    }
+  }
+  resolvedInterpreters.delete(folder?.uri.fsPath ?? '');
+  const fallback = candidates[0]?.executable ?? (process.platform === 'win32' ? 'python' : 'python3');
+  log.warn(`No working Python interpreter found (tried ${candidates.length} candidates)`);
+  return { executable: fallback, version: undefined };
 }
 
 function runTask(name: string, executable: string, args: string[], folder?: vscode.WorkspaceFolder): Thenable<vscode.TaskExecution> {
@@ -148,8 +171,24 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
   statusBar.command = 'openpython.selectInterpreter';
 
   const refreshStatus = async (): Promise<void> => {
-    activeExe = pythonExecutable();
-    detectedVersion = await probePythonVersion(activeExe);
+    const folder = activeFolder();
+    if (!vscode.workspace.isTrusted) {
+      activeExe = pythonExecutable(folder?.uri);
+      detectedVersion = undefined;
+      const label = vscode.l10n.t('Python (untrusted)');
+      statusBar.text = `$(shield) ${label}`;
+      statusBar.tooltip = new vscode.MarkdownString(
+        `**OpenPython**: ${label}\n\n`
+        + `${vscode.l10n.t('Trust this workspace to detect and run Python.')}`,
+      );
+      statusBar.show();
+      void vscode.commands.executeCommand('setContext', 'openpython.pythonFound', false);
+      changed.fire();
+      return;
+    }
+    const resolved = await resolveWorkingInterpreter(folder, log);
+    activeExe = resolved.executable;
+    detectedVersion = resolved.version;
     const label = detectedVersion ? `Python ${detectedVersion}` : vscode.l10n.t('Python not found');
     const icon = workspace.indexing ? '$(sync~spin)' : detectedVersion ? '$(symbol-misc)' : '$(warning)';
     const indexed = workspace.indexing
@@ -157,7 +196,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       : vscode.l10n.t('{0} files, {1} symbols', workspace.index.files.size, workspace.index.symbolCount);
     statusBar.text = `${icon} ${label}`;
     const tip = new vscode.MarkdownString(
-      `**OpenPython** — ${label}\n\n`
+      `**OpenPython**: ${label}\n\n`
       + `\`${activeExe}\`\n\n`
       + `${indexed}\n\n`
       + `_${vscode.l10n.t('Click to select Python interpreter')}_`,
@@ -176,10 +215,14 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       if (!row) {
         const statusRows: Row[] = [
           {
-            status: detectedVersion ? `Python ${detectedVersion}` : vscode.l10n.t('Python not found'),
+            status: !vscode.workspace.isTrusted
+              ? vscode.l10n.t('Python (untrusted)')
+              : detectedVersion
+                ? `Python ${detectedVersion}`
+                : vscode.l10n.t('Python not found'),
             detail: activeExe,
-            icon: detectedVersion ? 'check' : 'warning',
-            warn: !detectedVersion,
+            icon: !vscode.workspace.isTrusted ? 'shield' : detectedVersion ? 'check' : 'warning',
+            warn: vscode.workspace.isTrusted && !detectedVersion,
             tooltip: vscode.l10n.t('Click to select Python interpreter'),
             action: GROUPS[4].actions[0],
           },
@@ -321,14 +364,32 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     }
   };
 
+  let lastFolderPath = activeFolder()?.uri.fsPath;
+
   return [
     changed,
     statusBar,
     vscode.window.registerTreeDataProvider('openpython.launchpad', provider),
-    vscode.window.onDidChangeActiveTextEditor(() => changed.fire()),
-    workspace.onDidChange(() => void refreshStatus()),
+    vscode.window.onDidChangeActiveTextEditor(() => {
+      changed.fire();
+      const nextFolder = activeFolder()?.uri.fsPath;
+      if (nextFolder !== lastFolderPath) {
+        lastFolderPath = nextFolder;
+        void refreshStatus();
+      }
+    }),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => void refreshStatus()),
+    workspace.onDidChange(() => {
+      if (detectedVersion || !vscode.workspace.isTrusted) {
+        // Keep status bar index counts fresh without re-spawning Python on every edit.
+        changed.fire();
+      } else {
+        void refreshStatus();
+      }
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('openpython.python')) {
+        resolvedInterpreters.clear();
         void refreshStatus();
       }
     }),
