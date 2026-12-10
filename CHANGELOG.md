@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.3
+
+- Improved Python interpreter discovery and fallback probing:
+  - Scans workspace virtualenvs (`.venv`, `venv`, `env`), active `VIRTUAL_ENV`
+    / `CONDA_PREFIX`, explicit `PATH` entries (preferring non-`WindowsApps`
+    installs over Windows Store redirect stubs on Windows, plus `py.exe`), and
+    common Windows user install directories.
+  - Probes candidates in priority order until a working interpreter responds
+    and caches the resolved executable per workspace folder.
+  - Displays `Python (untrusted)` in untrusted workspaces instead of
+    `Python not found`, and automatically re-probes when workspace trust is
+    granted.
+
 ## 1.0.2
 
 - Fixed regex escaping of glob metacharacters (`*`, `?`, `{`, `}`) inside brace
