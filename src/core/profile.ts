@@ -61,14 +61,15 @@ extra_args = json.loads(os.environ.get("OPENPYTHON_PROFILE_ARGS", "[]"))
 sys.argv = (["pytest"] + (extra_args if extra_args else [target])) if mode == "pytest" else ([target] + extra_args)
 pr = cProfile.Profile()
 pr.enable()
+exit_code = 0
 try:
     if mode == "pytest":
         runpy.run_module("pytest", run_name="__main__")
     else:
         sys.path[0] = os.path.dirname(os.path.abspath(target))
         runpy.run_path(target, run_name="__main__")
-except SystemExit:
-    pass
+except SystemExit as exc:
+    exit_code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
 finally:
     pr.disable()
     stats = pstats.Stats(pr)
@@ -90,4 +91,6 @@ finally:
         })
     with open(out_file, "w", encoding="utf-8") as fp:
         json.dump({"functions": funcs}, fp)
+if exit_code:
+    sys.exit(exit_code)
 `;
