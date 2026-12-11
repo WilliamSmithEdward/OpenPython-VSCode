@@ -5,7 +5,7 @@
  * so the extension remains compatible with `engines.vscode: ^1.95.0`.
  */
 import * as vscode from 'vscode';
-import { pasteImportEdits } from './core/paste';
+import { pasteImportEditsFromSnapshot, snapshotCopiedImports, type CopiedImport } from './core/paste';
 import { rangeOf, type Workspace } from './workspace';
 
 const MIME = 'application/vnd.openpython.copy';
@@ -17,7 +17,7 @@ interface PasteApi {
       prepareDocumentPaste(document: vscode.TextDocument, ranges: readonly vscode.Range[], dataTransfer: vscode.DataTransfer): void;
       provideDocumentPasteEdits(document: vscode.TextDocument, ranges: readonly vscode.Range[], dataTransfer: vscode.DataTransfer): Promise<unknown[] | undefined>;
     },
-    metadata: { pasteMimeTypes: string[]; providedPasteEditKinds: unknown[] },
+    metadata: { copyMimeTypes: string[]; pasteMimeTypes: string[]; providedPasteEditKinds: unknown[] },
   ) => vscode.Disposable;
 }
 
@@ -41,10 +41,15 @@ export function registerPaste(workspace: Workspace): { disposables: vscode.Dispo
         prepareDocumentPaste(document, ranges, dataTransfer) {
           if (ranges.length === 0) return;
           const first = ranges[0];
-          dataTransfer.set(MIME, new vscode.DataTransferItem(JSON.stringify({
-            uri: document.uri.toString(),
+          const fromDoc = workspace.doc(document);
+          const imports = snapshotCopiedImports(fromDoc, {
             start: document.offsetAt(first.start),
             end: document.offsetAt(first.end),
+          });
+          if (imports.length === 0) return;
+          dataTransfer.set(MIME, new vscode.DataTransferItem(JSON.stringify({
+            uri: document.uri.toString(),
+            imports,
           })));
         },
         async provideDocumentPasteEdits(document, _ranges, dataTransfer) {
@@ -57,11 +62,9 @@ export function registerPaste(workspace: Workspace): { disposables: vscode.Dispo
             return undefined;
           }
           try {
-            const meta = JSON.parse(raw) as { uri: string; start: number; end: number };
-            const fromDoc = await workspace.docAt(meta.uri);
-            if (!fromDoc) return undefined;
+            const meta = JSON.parse(raw) as { uri: string; imports: CopiedImport[] };
             const toDoc = workspace.doc(document);
-            const edits = pasteImportEdits(fromDoc, { start: meta.start, end: meta.end }, toDoc);
+            const edits = pasteImportEditsFromSnapshot(meta.uri, meta.imports ?? [], toDoc);
             if (edits.length === 0) return undefined;
             const pasteEdit = new PasteEdit(plain, vscode.l10n.t('Paste with imports'), emptyKind);
             const additional = new vscode.WorkspaceEdit();
@@ -75,6 +78,7 @@ export function registerPaste(workspace: Workspace): { disposables: vscode.Dispo
           }
         },
       }, {
+        copyMimeTypes: [MIME],
         pasteMimeTypes: [MIME, 'text/plain'],
         providedPasteEditKinds: [emptyKind],
       }),

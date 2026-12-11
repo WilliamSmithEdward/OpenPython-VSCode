@@ -6,7 +6,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import * as vscode from 'vscode';
 import type { Edit } from './core/actions';
 import { openDoc } from './core/service';
@@ -35,7 +35,7 @@ export function toolCommand(folder: vscode.WorkspaceFolder, section: string, bin
 
 /** Resolves a path reported by a tool (including container paths) to a local workspace file. */
 export function localFile(name: string, folder: vscode.WorkspaceFolder): vscode.Uri | undefined {
-  if (existsSync(name)) {
+  if (isAbsolute(name) && existsSync(name)) {
     return vscode.Uri.file(name);
   }
   const direct = join(folder.uri.fsPath, name);
@@ -133,7 +133,7 @@ interface Ran {
 
 function run(command: string[], args: string[], cwd: string, input: string | undefined, token?: vscode.CancellationToken): Promise<Ran> {
   return new Promise((resolve) => {
-    const child = spawn(command[0], [...command.slice(1), ...args], { cwd });
+    const child = spawn(command[0], [...command.slice(1), ...args], { cwd, windowsHide: true });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     const cancel = token?.onCancellationRequested(() => child.kill());
@@ -203,13 +203,20 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
         const line = Math.max(p.line - 1, 0);
         const startCol = p.column ? Math.max(p.column - 1, 0) : 0;
         const endLine = p.endLine ? Math.max(p.endLine - 1, line) : line;
-        const endCol = p.endColumn ? Math.max(p.endColumn - 1, startCol) : Number.MAX_SAFE_INTEGER;
+        const endCol = p.endColumn
+          ? (endLine === line ? Math.max(p.endColumn - 1, startCol) : Math.max(p.endColumn - 1, 0))
+          : Number.MAX_SAFE_INTEGER;
         const diag = new vscode.Diagnostic(new vscode.Range(line, startCol, endLine, endCol), p.message, SEVERITY[p.severity]);
         diag.source = tool.name;
         diag.code = p.code;
         found.set(uri.toString(), [...(found.get(uri.toString()) ?? []), diag]);
       }
-      const settled = new Set(files ? files.map((u) => u.toString()) : [...col].map(([u]) => u.toString()));
+      const folderPrefix = folder.uri.toString().endsWith('/') ? folder.uri.toString() : `${folder.uri.toString()}/`;
+      const settled = new Set(
+        files
+          ? files.map((u) => u.toString())
+          : [...col].map(([u]) => u.toString()).filter((u) => u.startsWith(folderPrefix)),
+      );
       for (const uri of settled) {
         col.set(vscode.Uri.parse(uri), found.get(uri) ?? []);
       }
@@ -237,7 +244,10 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
     const folder = vscode.workspace.getWorkspaceFolder(document.uri);
     const src = document.getText();
-    if (!folder || !vscode.workspace.isTrusted || openDoc(document.uri.toString(), src).errors.length > 0) {
+    if (!folder) {
+      return undefined; // Fall back to built-in formatter for untitled/standalone files.
+    }
+    if (!vscode.workspace.isTrusted || openDoc(document.uri.toString(), src).errors.length > 0) {
       return [];
     }
     const cmd = toolCommand(folder, tool.section, tool.bin);
@@ -274,8 +284,24 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
   });
 
+  const deleteSub = vscode.workspace.onDidDeleteFiles((event) => {
+    for (const col of collections.values()) {
+      for (const uri of event.files) {
+        col.delete(uri);
+      }
+    }
+  });
+
+  const renameSub = vscode.workspace.onDidRenameFiles((event) => {
+    for (const col of collections.values()) {
+      for (const { oldUri } of event.files) {
+        col.delete(oldUri);
+      }
+    }
+  });
+
   return {
-    disposables: [saveSub, ...collections.values()],
+    disposables: [saveSub, deleteSub, renameSub, ...collections.values()],
     format,
     analyseWorkspace,
   };

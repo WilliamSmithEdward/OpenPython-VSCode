@@ -63,6 +63,8 @@ export interface ImportBinding {
   local: string;
   /** Target module path (empty for relative imports before resolution). */
   module: string;
+  /** Module bound to `local` when `import a.b` binds `a` (defaults to `module`). */
+  boundModule?: string;
   /** Relative import dot level (`0` for absolute). */
   level: number;
   /** Symbol name imported from `module` (undefined for `import a.b`). */
@@ -81,6 +83,12 @@ export interface FileInfo {
   isStub: boolean;
   symbols: Sym[];
   imports: ImportBinding[];
+  /** O(1) lookup of top-level symbols by name. */
+  symbolsByName: Map<string, Sym>;
+  /** O(1) lookup of non-star imports by local bound name. */
+  importsByLocal: Map<string, ImportBinding>;
+  /** Star imports (`from x import *`) in this file. */
+  starImports: ImportBinding[];
   /** Exported names if `__all__` is statically declared as a list/tuple of string literals. */
   exports?: string[];
   /** Every declared symbol indexed by the offset its name starts at. */
@@ -163,6 +171,9 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
     isStub,
     symbols: [],
     imports: [],
+    symbolsByName: new Map(),
+    importsByLocal: new Map(),
+    starImports: [],
     byStart: new Map(),
     keys: isStub ? [] : extractFrameworkKeys(mod),
     summary: modDoc.summary || undefined,
@@ -176,6 +187,9 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
       (container.members ??= []).push(sym);
     } else {
       info.symbols.push(sym);
+      if (!info.symbolsByName.has(sym.name)) {
+        info.symbolsByName.set(sym.name, sym);
+      }
     }
     if (!info.byStart.has(sym.nameStart)) {
       info.byStart.set(sym.nameStart, sym);
@@ -225,15 +239,23 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
       container: container?.fqn,
     }, container);
 
-    // Collect `self.attr = ...` and `self.attr: T = ...` attributes inside `__init__`.
+    // Collect `self.attr = ...` and `self.attr: T = ...` attributes inside `__init__` (including nested blocks).
     if (container && fn.name.name === '__init__') {
       const seenAttrs = new Set((container.members ?? []).map((m) => m.name));
+      const paramTypes = new Map<string, string>();
+      for (const p of params) {
+        if (p.type && p.name !== 'self' && p.name !== 'cls') {
+          paramTypes.set(p.name, p.type);
+        }
+      }
       const recordSelfAttr = (target: Expr, typeExpr?: Expr, valueExpr?: Expr, stmtStart?: number, stmtEnd?: number): void => {
         if (target.kind === 'Attribute' && target.object.kind === 'Name' && target.object.name === 'self' && target.name.name) {
           if (seenAttrs.has(target.name.name)) {
             return;
           }
           seenAttrs.add(target.name.name);
+          const inferredType = excerpt(src, typeExpr, 80)
+            ?? (valueExpr?.kind === 'Name' ? paramTypes.get(valueExpr.name) : undefined);
           addSym({
             kind: 'property',
             name: target.name.name,
@@ -243,21 +265,34 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
             end: stmtEnd ?? target.end,
             nameStart: target.name.start,
             nameEnd: target.name.end,
-            type: excerpt(src, typeExpr, 80),
+            type: inferredType,
             value: excerpt(src, valueExpr, 40),
             container: container.fqn,
           }, container);
         }
       };
-      for (const stmt of fn.body) {
-        if (stmt.kind === 'AnnAssign') {
-          recordSelfAttr(stmt.target, stmt.annotation, stmt.value, stmt.start, stmt.end);
-        } else if (stmt.kind === 'Assign') {
-          for (const t of stmt.targets) {
-            recordSelfAttr(t, undefined, stmt.value, stmt.start, stmt.end);
+      const collectSelfAttrs = (stmts: readonly Stmt[]): void => {
+        for (const stmt of stmts) {
+          if (stmt.kind === 'AnnAssign') {
+            recordSelfAttr(stmt.target, stmt.annotation, stmt.value, stmt.start, stmt.end);
+          } else if (stmt.kind === 'Assign') {
+            for (const t of stmt.targets) {
+              recordSelfAttr(t, undefined, stmt.value, stmt.start, stmt.end);
+            }
+          } else if (stmt.kind === 'If') {
+            collectSelfAttrs(stmt.body);
+            collectSelfAttrs(stmt.orelse);
+          } else if (stmt.kind === 'Try') {
+            collectSelfAttrs(stmt.body);
+            for (const h of stmt.handlers) collectSelfAttrs(h.body);
+            collectSelfAttrs(stmt.orelse);
+            collectSelfAttrs(stmt.finalbody);
+          } else if (stmt.kind === 'With' || stmt.kind === 'For' || stmt.kind === 'While') {
+            collectSelfAttrs(stmt.body);
           }
         }
-      }
+      };
+      collectSelfAttrs(fn.body);
     }
   };
 
@@ -328,6 +363,38 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
         }
       }
     }
+    if (made.isDataclass && !(made.members ?? []).some((m) => m.name === '__init__')) {
+      const dcParams: ParamInfo[] = [{ name: 'self' }];
+      for (const stmt of cls.body) {
+        if (stmt.kind === 'AnnAssign' && stmt.target.kind === 'Name') {
+          const ann = excerpt(src, stmt.annotation, 80);
+          if (ann && /\bClassVar\b/.test(ann)) {
+            continue;
+          }
+          dcParams.push({
+            name: stmt.target.name,
+            type: ann,
+            default: excerpt(src, stmt.value, 40),
+          });
+        }
+      }
+      if (dcParams.length > 1) {
+        made.members ??= [];
+        made.members.push({
+          kind: 'method',
+          name: '__init__',
+          fqn: qualify('__init__', made),
+          uri,
+          start: cls.start,
+          end: cls.end,
+          nameStart: cls.name.start,
+          nameEnd: cls.name.end,
+          params: dcParams,
+          type: 'None',
+          container: made.fqn,
+        });
+      }
+    }
     if (isDjangoModel) {
       const names = new Set((made.members ?? []).map((m) => m.name));
       if (!names.has('id')) {
@@ -347,14 +414,24 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
     }
   };
 
+  const addImport = (binding: ImportBinding): void => {
+    info.imports.push(binding);
+    if (binding.star) {
+      info.starImports.push(binding);
+    } else if (!info.importsByLocal.has(binding.local)) {
+      info.importsByLocal.set(binding.local, binding);
+    }
+  };
+
   const analyzeImport = (stmt: Import): void => {
     for (const alias of stmt.names) {
       const modPath = alias.name.map((id) => id.name).join('.');
       const local = alias.asname?.name ?? alias.name[0]?.name ?? '';
       if (local) {
-        info.imports.push({
+        addImport({
           local,
           module: modPath,
+          boundModule: !alias.asname && alias.name.length > 1 ? alias.name[0].name : undefined,
           level: 0,
           start: alias.start,
           end: alias.end,
@@ -367,7 +444,7 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
     const modPath = stmt.module.map((id) => id.name).join('.');
     for (const alias of stmt.names) {
       if (alias.star) {
-        info.imports.push({
+        addImport({
           local: '*',
           module: modPath,
           level: stmt.level,
@@ -380,7 +457,7 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
       const importedName = alias.name[0]?.name ?? '';
       const local = alias.asname?.name ?? importedName;
       if (local) {
-        info.imports.push({
+        addImport({
           local,
           module: modPath,
           level: stmt.level,
@@ -415,6 +492,24 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
     });
   };
 
+  const collectConditionalImports = (stmts: readonly Stmt[]): void => {
+    for (const s of stmts) {
+      if (s.kind === 'Import') {
+        analyzeImport(s);
+      } else if (s.kind === 'ImportFrom') {
+        analyzeImportFrom(s);
+      } else if (s.kind === 'If') {
+        collectConditionalImports(s.body);
+        collectConditionalImports(s.orelse);
+      } else if (s.kind === 'Try') {
+        collectConditionalImports(s.body);
+        for (const h of s.handlers) collectConditionalImports(h.body);
+        collectConditionalImports(s.orelse);
+        collectConditionalImports(s.finalbody);
+      }
+    }
+  };
+
   for (const stmt of mod.body) {
     switch (stmt.kind) {
       case 'FunctionDef':
@@ -442,6 +537,16 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
         break;
       case 'ImportFrom':
         analyzeImportFrom(stmt);
+        break;
+      case 'If':
+        collectConditionalImports(stmt.body);
+        collectConditionalImports(stmt.orelse);
+        break;
+      case 'Try':
+        collectConditionalImports(stmt.body);
+        for (const h of stmt.handlers) collectConditionalImports(h.body);
+        collectConditionalImports(stmt.orelse);
+        collectConditionalImports(stmt.finalbody);
         break;
       case 'AnnAssign':
         if (stmt.target.kind === 'Name') {

@@ -6,6 +6,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import * as net from 'node:net';
 import * as vscode from 'vscode';
 import { DEBUGGER_SCRIPT, toLocalPath, toRemotePath, type PathMappings } from './core/dap';
+import { KEYWORDS } from './core/lexer';
 import { activeFolder, pythonExecutable, pythonFileOf } from './launchpad';
 
 interface LaunchConfig {
@@ -47,6 +48,9 @@ class PythonDebugSession implements vscode.DebugAdapter {
   private frames: FrameInfo[] = [];
   private readonly pendingBreakpoints = new Map<string, { line: number; condition?: string; hitCondition?: string; logMessage?: string }[]>();
   private breakOnExceptions = false;
+  private configured = false;
+  private pyReady = false;
+  private started = false;
   private readonly waiters = new Map<number, (msg: Record<string, unknown>) => void>();
   private cmdSeq = 1;
   private buf = '';
@@ -74,6 +78,9 @@ class PythonDebugSession implements vscode.DebugAdapter {
   }
 
   private askPy(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.socket || this.socket.destroyed) {
+      return Promise.resolve({ error: 'Debug session ended' });
+    }
     const seq = this.cmdSeq++;
     return new Promise((resolve) => {
       this.waiters.set(seq, resolve);
@@ -81,9 +88,25 @@ class PythonDebugSession implements vscode.DebugAdapter {
     });
   }
 
+  private flushStart(): void {
+    if (this.started || !this.configured || !this.pyReady || !this.socket || this.socket.destroyed) {
+      return;
+    }
+    this.started = true;
+    for (const [file, bps] of this.pendingBreakpoints) {
+      this.sendPy({ cmd: 'setBreakpoints', file, breakpoints: bps });
+    }
+    if (this.breakOnExceptions) {
+      this.sendPy({ cmd: 'setExceptionBreakpoints', enabled: true });
+    }
+    this.sendPy({ cmd: 'continue' });
+  }
+
   handleMessage(message: vscode.DebugProtocolMessage): void {
     const req = message as DapRequest;
-    void this.dispatch(req);
+    void this.dispatch(req).catch((err) => {
+      this.sendResponse(req, undefined, false, String(err));
+    });
   }
 
   private async dispatch(req: DapRequest): Promise<void> {
@@ -137,10 +160,9 @@ class PythonDebugSession implements vscode.DebugAdapter {
       }
 
       case 'configurationDone':
+        this.configured = true;
         this.sendResponse(req);
-        if (this.socket) {
-          this.sendPy({ cmd: 'continue' });
-        }
+        this.flushStart();
         return;
 
       case 'threads':
@@ -188,10 +210,15 @@ class PythonDebugSession implements vscode.DebugAdapter {
 
       case 'setVariable': {
         const ref = Number(req.arguments?.variablesReference ?? 1);
+        if (ref >= 1000) {
+          this.sendResponse(req, undefined, false, 'Setting nested container elements is not supported.');
+          return;
+        }
         const frameId = Math.floor((ref - 1) / 2);
+        const scope = ref % 2 === 1 ? 'locals' : 'globals';
         const name = String(req.arguments?.name ?? '');
         const value = String(req.arguments?.value ?? '');
-        const reply = await this.askPy({ cmd: 'setVariable', frameId, name, value });
+        const reply = await this.askPy({ cmd: 'setVariable', frameId, scope, name, value });
         if (reply.error) {
           this.sendResponse(req, undefined, false, String(reply.error));
         } else {
@@ -260,18 +287,26 @@ class PythonDebugSession implements vscode.DebugAdapter {
       return;
     }
 
-    const port = await new Promise<number>((resolve, reject) => {
-      const srv = net.createServer((sock) => this.onConnect(sock));
-      this.server = srv;
-      srv.on('error', reject);
-      srv.listen(0, '127.0.0.1', () => {
-        const addr = srv.address();
-        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+    let port: number;
+    try {
+      port = await new Promise<number>((resolve, reject) => {
+        const srv = net.createServer((sock) => this.onConnect(sock));
+        this.server = srv;
+        srv.on('error', reject);
+        srv.listen(0, '127.0.0.1', () => {
+          const addr = srv.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : 0);
+        });
       });
-    });
+    } catch (err) {
+      this.sendResponse(req, undefined, false, String(err));
+      return;
+    }
 
-    const exe = cfg.python || pythonExecutable();
-    const cwd = cfg.cwd ?? activeFolder()?.uri.fsPath;
+    const programUri = cfg.program ? vscode.Uri.file(cfg.program) : undefined;
+    const programFolder = (programUri && vscode.workspace.getWorkspaceFolder(programUri)) ?? activeFolder();
+    const exe = cfg.python || pythonExecutable(programFolder?.uri);
+    const cwd = cfg.cwd ?? programFolder?.uri.fsPath;
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(cfg.env ?? {}),
@@ -324,6 +359,14 @@ class PythonDebugSession implements vscode.DebugAdapter {
 
   private onConnect(sock: net.Socket): void {
     this.socket = sock;
+    this.buf = '';
+    sock.on('error', () => this.cleanup());
+    sock.on('close', () => {
+      for (const resolve of this.waiters.values()) {
+        resolve({ error: 'Debug session ended' });
+      }
+      this.waiters.clear();
+    });
     sock.on('data', (chunk: Buffer) => {
       this.buf += chunk.toString('utf8');
       for (let nl = this.buf.indexOf('\n'); nl >= 0; nl = this.buf.indexOf('\n')) {
@@ -348,13 +391,8 @@ class PythonDebugSession implements vscode.DebugAdapter {
       return;
     }
     if (msg.event === 'ready') {
-      for (const [file, bps] of this.pendingBreakpoints) {
-        this.sendPy({ cmd: 'setBreakpoints', file, breakpoints: bps });
-      }
-      if (this.breakOnExceptions) {
-        this.sendPy({ cmd: 'setExceptionBreakpoints', enabled: true });
-      }
-      this.sendPy({ cmd: 'continue' });
+      this.pyReady = true;
+      this.flushStart();
     } else if (msg.event === 'stopped') {
       this.frames = (msg.frames as FrameInfo[]) ?? [];
       this.sendEvent('stopped', { reason: String(msg.reason ?? 'step'), threadId: 1, allThreadsStopped: true });
@@ -366,6 +404,10 @@ class PythonDebugSession implements vscode.DebugAdapter {
   }
 
   private cleanup(): void {
+    for (const resolve of this.waiters.values()) {
+      resolve({ error: 'Debug session ended' });
+    }
+    this.waiters.clear();
     this.socket?.destroy();
     this.socket = undefined;
     this.server?.close();
@@ -393,10 +435,13 @@ export function registerDebugger(): vscode.Disposable[] {
         const seen = new Set<string>();
         const endLine = Math.min(viewport.end.line, context.stoppedLocation.end.line);
         for (let line = viewport.start.line; line <= endLine; line++) {
-          const text = document.lineAt(line).text;
+          // Strip quoted strings and `# ...` comments so inline values don't pollute comments or literals.
+          const text = document.lineAt(line).text
+            .replace(/(["'])(?:\\.|(?!\1).)*\1/g, (s) => ' '.repeat(s.length))
+            .replace(/#.*$/, '');
           for (const m of text.matchAll(/\b([a-zA-Z_]\w*)\b/g)) {
             const name = m[1];
-            if (seen.has(name) || /^(?:def|class|if|elif|else|for|while|return|import|from|as|in|is|not|and|or|None|True|False|self|cls)$/.test(name)) {
+            if (seen.has(name) || KEYWORDS.has(name) || name === 'self' || name === 'cls') {
               continue;
             }
             seen.add(name);

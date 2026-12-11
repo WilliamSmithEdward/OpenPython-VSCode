@@ -1,6 +1,6 @@
 /**
  * Parses Python docstrings in Google, NumPy, and reST/Sphinx styles into a
- * structured summary, parameter notes, return notes, and raised exceptions —
+ * structured summary, parameter notes, return notes, and raised exceptions,
  * ready for Visual Studio Quick Info-style hovers and signature help.
  */
 
@@ -74,16 +74,21 @@ export function parseDocstring(raw: string | undefined): DocInfo {
   type Section = 'summary' | 'args' | 'returns' | 'raises' | 'other';
   let section: Section = 'summary';
   let currentParam: string | undefined;
+  let paramIndent = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    // reST / Sphinx field lists: `:param name:`, `:returns:`, `:raises Exc:`
+    // reST / Sphinx field lists: `:param name:`, `:type name:`, `:returns:`, `:raises Exc:`
+    if (/^:type\s+\w+\s*:/.test(trimmed)) {
+      continue;
+    }
     const restParam = /^:(?:param|arg|argument|key|keyword)\s+(?:[\w.|[\]\s]+\s+)?(\w+)\s*:\s*(.*)$/.exec(trimmed);
     if (restParam) {
       section = 'args';
       currentParam = restParam[1];
+      paramIndent = -1;
       params[currentParam] = restParam[2].trim();
       continue;
     }
@@ -94,6 +99,7 @@ export function parseDocstring(raw: string | undefined): DocInfo {
         returns = returns ? `${returns} ${restReturn[1].trim()}` : restReturn[1].trim();
       }
       currentParam = undefined;
+      paramIndent = -1;
       continue;
     }
     const restRaise = /^:(?:raises?|except|exception)\s+([\w.]+)\s*:\s*(.*)$/.exec(trimmed);
@@ -101,14 +107,16 @@ export function parseDocstring(raw: string | undefined): DocInfo {
       section = 'raises';
       raises.push({ type: restRaise[1], text: restRaise[2].trim() });
       currentParam = undefined;
+      paramIndent = -1;
       continue;
     }
 
-    // Google-style headers: `Args:`, `Returns:`, `Raises:`
-    const googleHeader = /^(Args|Arguments|Parameters|Params|Returns|Return|Yields|Raises|Exceptions|Deprecated)\s*:\s*$/i.exec(trimmed);
+    // Google-style headers: `Args:`, `Returns:`, `Raises:`, plus common non-signature sections.
+    const googleHeader = /^(Args|Arguments|Parameters|Params|Returns|Return|Yields|Raises|Exceptions|Deprecated|Examples?|Notes?|Attributes|Warnings?|See Also|References|Todo)\s*:\s*$/i.exec(trimmed);
     if (googleHeader) {
       const h = googleHeader[1].toLowerCase();
       currentParam = undefined;
+      paramIndent = -1;
       if (h === 'args' || h === 'arguments' || h === 'parameters' || h === 'params') {
         section = 'args';
       } else if (h === 'returns' || h === 'return' || h === 'yields') {
@@ -118,6 +126,8 @@ export function parseDocstring(raw: string | undefined): DocInfo {
       } else if (h === 'deprecated') {
         deprecated = true;
         section = 'other';
+      } else {
+        section = 'other';
       }
       continue;
     }
@@ -126,6 +136,7 @@ export function parseDocstring(raw: string | undefined): DocInfo {
     if (i + 1 < lines.length && /^-{3,}\s*$/.test(lines[i + 1].trim())) {
       const h = trimmed.toLowerCase();
       currentParam = undefined;
+      paramIndent = -1;
       if (h === 'parameters' || h === 'args' || h === 'arguments') {
         section = 'args';
         i++;
@@ -141,10 +152,15 @@ export function parseDocstring(raw: string | undefined): DocInfo {
         i++;
         continue;
       }
+      if (h === 'examples' || h === 'notes' || h === 'attributes' || h === 'warnings' || h === 'see also' || h === 'references') {
+        section = 'other';
+        i++;
+        continue;
+      }
     }
 
     if (section === 'summary') {
-      if (/^deprecated\b/i.test(trimmed)) {
+      if (/^(?:\.\.\s+deprecated::|deprecated\s*[:.!(-]|deprecated\s+(?:since|in|as\s+of)\b)/i.test(trimmed)) {
         deprecated = true;
         deprecatedText = trimmed;
       }
@@ -154,12 +170,14 @@ export function parseDocstring(raw: string | undefined): DocInfo {
         currentParam = undefined;
         continue;
       }
+      const indent = line.length - line.trimStart().length;
       // Google style: `    name (type): description` or `    name: description`
       const gParam = /^\s*(\*{0,2}\w+)(?:\s*\([^)]*\))?\s*:\s*(.*)$/.exec(line);
-      if (gParam && (line.startsWith(' ') || line.startsWith('\t'))) {
+      if (gParam && indent > 0 && (paramIndent < 0 || indent <= paramIndent)) {
+        paramIndent = indent;
         currentParam = gParam[1].replace(/^\*+/, '');
         params[currentParam] = gParam[2].trim();
-      } else if (currentParam && (line.startsWith('  ') || line.startsWith('\t'))) {
+      } else if (currentParam && (indent > 1 || line.startsWith('\t'))) {
         params[currentParam] = `${params[currentParam]} ${trimmed}`.trim();
       } else {
         // NumPy style: `name : type`

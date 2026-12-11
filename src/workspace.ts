@@ -2,8 +2,7 @@
  * Keeps the core index synchronized with the workspace, bundled stdlib stubs,
  * active virtual environment site-packages, and open unsaved editors.
  */
-import { existsSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { access, readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import * as vscode from 'vscode';
 import type { Span } from './core/ast';
@@ -73,8 +72,10 @@ export class Workspace implements vscode.Disposable {
   private readonly open = new Map<string, { version: number; doc: Doc }>();
   private readonly stale = new Set<vscode.TextDocument>();
   private readonly stubs = new Set<string>();
+  private readonly sitePackages = new Set<string>();
   private readonly words = new Map<string, Uint32Array>();
   private readonly reads = new Map<string, number>();
+  private readSeq = 0;
   private readonly excludes = new Map<string, RegExp[]>();
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
@@ -103,11 +104,13 @@ export class Workspace implements vscode.Disposable {
     };
 
     const settled = async (): Promise<void> => {
+      let mutated = false;
       const gone = new Set(deleted);
       deleted.clear();
       for (const key of [...this.index.files.keys()]) {
         if (within(gone, key) && !this.open.has(key)) {
           this.forget(key);
+          mutated = true;
         }
       }
       const uris = new Set(created);
@@ -121,9 +124,14 @@ export class Workspace implements vscode.Disposable {
           for (let i = 0; i < files.length; i += BATCH) {
             await Promise.all(files.slice(i, i + BATCH).map((f) => this.indexFile(f, this.moduleNameFor(f), maxSize)));
           }
+          if (files.length > 0) {
+            mutated = true;
+          }
         }
       }
-      this.changed.fire();
+      if (mutated) {
+        this.changed.fire();
+      }
     };
 
     const later = (): void => {
@@ -131,17 +139,19 @@ export class Workspace implements vscode.Disposable {
       settle = setTimeout(() => void settled().catch((e) => this.log.debug(`Folders not updated: ${String(e)}`)), FOLDER_SETTLE_MS);
     };
 
+    const isNoisePath = (p: string): boolean => /\/(?:\.git|node_modules|__pycache__|\.venv|venv|\.pytest_cache|\.mypy_cache|\.ruff_cache)(?:\/|$)/i.test(p);
+
     const anyWatcher = vscode.workspace.createFileSystemWatcher('**', false, true, false);
     this.disposables.push(
       anyWatcher,
       anyWatcher.onDidCreate((uri) => {
-        if (!/\.pyi?$/i.test(uri.path) && !this.excluded(uri)) {
+        if (!/\.pyi?$/i.test(uri.path) && !isNoisePath(uri.path) && !this.excluded(uri)) {
           created.add(uri.toString());
           later();
         }
       }),
       anyWatcher.onDidDelete((uri) => {
-        if (!/\.pyi?$/i.test(uri.path)) {
+        if (!/\.pyi?$/i.test(uri.path) && !isNoisePath(uri.path)) {
           deleted.add(uri.toString());
           later();
         }
@@ -199,6 +209,11 @@ export class Workspace implements vscode.Disposable {
 
   isStub(uri: string): boolean {
     return this.stubs.has(uri);
+  }
+
+  /** True for bundled stdlib stubs and `.venv` site-packages (not editable workspace source). */
+  isExternal(uri: string): boolean {
+    return this.stubs.has(uri) || this.sitePackages.has(uri);
   }
 
   isIndexable(uri: vscode.Uri): boolean {
@@ -306,7 +321,7 @@ export class Workspace implements vscode.Disposable {
     const wanted = names.map((n) => n.toLowerCase());
     const open = new Map(vscode.workspace.textDocuments.map((d) => [d.uri.toString(), d]));
     const uris = [...this.index.files.keys()].filter((uri) => {
-      if (this.stubs.has(uri)) {
+      if (this.isExternal(uri)) {
         return false;
       }
       const filter = this.words.get(uri);
@@ -331,9 +346,10 @@ export class Workspace implements vscode.Disposable {
   }
 
   private forget(key: string): void {
-    this.reads.set(key, (this.reads.get(key) ?? 0) + 1);
+    this.reads.delete(key);
     this.index.delete(key);
     this.words.delete(key);
+    this.sitePackages.delete(key);
   }
 
   private forgetPrefix(prefix: string): void {
@@ -350,9 +366,9 @@ export class Workspace implements vscode.Disposable {
     }
   }
 
-  private async indexFile(uri: vscode.Uri, moduleName: string, maxSize = Infinity): Promise<void> {
+  private async indexFile(uri: vscode.Uri, moduleName: string, maxSize = Infinity, external = false): Promise<void> {
     const key = uri.toString();
-    const read = (this.reads.get(key) ?? 0) + 1;
+    const read = ++this.readSeq;
     this.reads.set(key, read);
     try {
       const bytes = await this.bytes(uri);
@@ -366,12 +382,29 @@ export class Workspace implements vscode.Disposable {
       const src = decoder.decode(bytes);
       const isStub = uri.path.endsWith('.pyi');
       this.index.set(openDoc(key, src, moduleName, isStub).info);
-      this.words.set(key, wordFilter(src));
+      if (external) {
+        this.sitePackages.add(key);
+      } else {
+        this.words.set(key, wordFilter(src));
+      }
     } catch (error) {
       if (this.reads.get(key) === read) {
         this.forget(key);
       }
       this.log.debug(`Not indexed: ${key}: ${String(error)}`);
+    } finally {
+      if (this.reads.get(key) === read) {
+        this.reads.delete(key);
+      }
+    }
+  }
+
+  private async pathExists(p: string): Promise<boolean> {
+    try {
+      await access(p);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -379,22 +412,22 @@ export class Workspace implements vscode.Disposable {
   private async findSitePackages(folder: vscode.WorkspaceFolder): Promise<string | undefined> {
     for (const venvName of ['.venv', 'venv']) {
       const base = join(folder.uri.fsPath, venvName);
-      if (!existsSync(base)) {
+      if (!(await this.pathExists(base))) {
         continue;
       }
       // Windows: <venv>/Lib/site-packages
       const winSp = join(base, 'Lib', 'site-packages');
-      if (existsSync(winSp)) {
+      if (await this.pathExists(winSp)) {
         return winSp;
       }
       // POSIX: <venv>/lib/python3.*/site-packages
       const libDir = join(base, 'lib');
-      if (existsSync(libDir)) {
+      if (await this.pathExists(libDir)) {
         const entries = await readdir(libDir).catch(() => []);
         for (const entry of entries) {
           if (entry.startsWith('python')) {
             const sp = join(libDir, entry, 'site-packages');
-            if (existsSync(sp)) {
+            if (await this.pathExists(sp)) {
               return sp;
             }
           }
@@ -432,7 +465,7 @@ export class Workspace implements vscode.Disposable {
     // Prioritize `.pyi` stubs first.
     collected.sort((a, b) => Number(b.uri.path.endsWith('.pyi')) - Number(a.uri.path.endsWith('.pyi')));
     for (let i = 0; i < collected.length; i += BATCH) {
-      await Promise.all(collected.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize)));
+      await Promise.all(collected.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize, true)));
     }
   }
 
@@ -443,9 +476,13 @@ export class Workspace implements vscode.Disposable {
       this.changed.fire();
 
       try {
-        for (const key of [...this.index.files.keys()]) {
-          if (!this.open.has(key)) {
-            this.forget(key);
+        const openKeys = new Set(this.open.keys());
+        this.index.clearNonOpen(openKeys);
+        this.stubs.clear();
+        this.sitePackages.clear();
+        for (const key of [...this.words.keys()]) {
+          if (!openKeys.has(key)) {
+            this.words.delete(key);
           }
         }
 

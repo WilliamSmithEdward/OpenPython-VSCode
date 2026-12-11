@@ -8,7 +8,15 @@ import * as vscode from 'vscode';
 import { dependencyRefs, parseDistInfoMetadata, pyprojectScripts } from './core/pyproject';
 import { pythonExecutable } from './launchpad';
 
+const pkgCache = new Map<string, { at: number; map: Map<string, string> }>();
+const PKG_CACHE_TTL_MS = 15_000;
+
 function installedPackages(folder: vscode.WorkspaceFolder): Map<string, string> {
+  const key = folder.uri.fsPath;
+  const cached = pkgCache.get(key);
+  if (cached && Date.now() - cached.at < PKG_CACHE_TTL_MS) {
+    return cached.map;
+  }
   const out = new Map<string, string>();
   const isWin = process.platform === 'win32';
   for (const venv of ['.venv', 'venv']) {
@@ -21,15 +29,25 @@ function installedPackages(folder: vscode.WorkspaceFolder): Map<string, string> 
     } else {
       const lib = join(base, 'lib');
       if (existsSync(lib)) {
-        const py = readdirSync(lib).find((d) => d.startsWith('python'));
-        if (py) {
-          const candidate = join(lib, py, 'site-packages');
-          if (existsSync(candidate)) sp = candidate;
+        try {
+          const py = readdirSync(lib).find((d) => d.startsWith('python'));
+          if (py) {
+            const candidate = join(lib, py, 'site-packages');
+            if (existsSync(candidate)) sp = candidate;
+          }
+        } catch {
+          // Ignore unreadable venv lib dir
         }
       }
     }
     if (!sp) continue;
-    for (const entry of readdirSync(sp)) {
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(sp);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
       if (!entry.endsWith('.dist-info')) continue;
       const metaPath = join(sp, entry, 'METADATA');
       if (!existsSync(metaPath)) continue;
@@ -44,6 +62,7 @@ function installedPackages(folder: vscode.WorkspaceFolder): Map<string, string> 
     }
     break;
   }
+  pkgCache.set(key, { at: Date.now(), map: out });
   return out;
 }
 
@@ -56,7 +75,9 @@ export function registerPyproject(): vscode.Disposable[] {
       if (!vscode.workspace.isTrusted) return;
       const folder = folderUri ? vscode.workspace.getWorkspaceFolder(folderUri) : vscode.workspace.workspaceFolders?.[0];
       const [mod, fn] = target.split(':');
-      const code = fn ? `import ${mod}; ${mod}.${fn}()` : `import runpy; runpy.run_module(${JSON.stringify(mod)}, run_name="__main__")`;
+      const code = fn && /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(fn)
+        ? `import importlib; obj = importlib.import_module(${JSON.stringify(mod)}); ${fn.split('.').map((p) => `obj = getattr(obj, ${JSON.stringify(p)})`).join('; ')}; obj()`
+        : `import runpy; runpy.run_module(${JSON.stringify(mod)}, run_name="__main__")`;
       const task = new vscode.Task(
         { type: 'openpython', task: `script:${target}` },
         folder ?? vscode.TaskScope.Workspace,
@@ -111,7 +132,7 @@ export function registerPyproject(): vscode.Disposable[] {
         if (!dep) return undefined;
         const ver = installedPackages(folder).get(dep.normalized);
         if (!ver) return undefined;
-        return new vscode.Hover(new vscode.MarkdownString(`**${dep.name}** — ${vscode.l10n.t('installed version `{0}`', ver)}`));
+        return new vscode.Hover(new vscode.MarkdownString(`**${dep.name}**: ${vscode.l10n.t('installed version `{0}`', ver)}`));
       },
     }),
   ];

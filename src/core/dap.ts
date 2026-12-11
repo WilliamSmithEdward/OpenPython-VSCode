@@ -13,7 +13,8 @@ export function toLocalPath(remotePath: string, mappings?: PathMappings): string
     return remotePath;
   }
   const norm = remotePath.replace(/\\/g, '/');
-  for (const [remoteRoot, localRoot] of Object.entries(mappings)) {
+  const entries = Object.entries(mappings).sort((a, b) => b[0].length - a[0].length);
+  for (const [remoteRoot, localRoot] of entries) {
     const cleanRemote = remoteRoot.replace(/\\/g, '/').replace(/\/$/, '');
     if (norm.toLowerCase().startsWith(`${cleanRemote.toLowerCase()}/`) || norm.toLowerCase() === cleanRemote.toLowerCase()) {
       const tail = norm.slice(cleanRemote.length);
@@ -28,7 +29,8 @@ export function toRemotePath(localPath: string, mappings?: PathMappings): string
     return localPath;
   }
   const norm = localPath.replace(/\\/g, '/');
-  for (const [remoteRoot, localRoot] of Object.entries(mappings)) {
+  const entries = Object.entries(mappings).sort((a, b) => b[1].length - a[1].length);
+  for (const [remoteRoot, localRoot] of entries) {
     const cleanLocal = localRoot.replace(/\\/g, '/').replace(/\/$/, '');
     if (norm.toLowerCase().startsWith(`${cleanLocal.toLowerCase()}/`) || norm.toLowerCase() === cleanLocal.toLowerCase()) {
       const tail = norm.slice(cleanLocal.length);
@@ -55,6 +57,7 @@ class _OpenPythonDebugger(bdb.Bdb):
         self._next_ref = 1000
         self._bp_meta = {}
         self._bp_hits = {}
+        self._stepping = False
         self._break_on_exceptions = False
         self._send({"event": "ready"})
         self._wait_commands()
@@ -131,30 +134,36 @@ class _OpenPythonDebugger(bdb.Bdb):
         return re.sub(r"\\{([^}]+)\\}", repl, template)
 
     def user_line(self, frame):
+        is_break = self.break_here(frame)
         if not self._started:
             self._started = True
             if self._stop_on_entry:
                 self._pause("entry", frame)
                 return
-            if not self.break_here(frame):
+            if not is_break:
                 self.set_continue()
                 return
-        if self.break_here(frame):
+        stepping = self._stepping
+        self._stepping = False
+        if is_break:
             key = (self.canonic(frame.f_code.co_filename), frame.f_lineno)
             meta = self._bp_meta.get(key)
             if meta:
                 self._bp_hits[key] = self._bp_hits.get(key, 0) + 1
                 if meta.get("hitCondition") and not self._hit_matches(self._bp_hits[key], meta["hitCondition"]):
-                    self.set_continue()
-                    return
+                    if not stepping:
+                        self.set_continue()
+                        return
                 if meta.get("logMessage"):
                     self._send({"event": "output", "text": self._format_log(meta["logMessage"], frame) + "\\n"})
-                    self.set_continue()
-                    return
-        if not self.break_here(frame) and self._is_skipped(os.path.abspath(frame.f_code.co_filename)):
+                    if not stepping:
+                        self.set_continue()
+                        return
+        if not is_break and self._is_skipped(os.path.abspath(frame.f_code.co_filename)):
+            self._stepping = True
             self.set_step()
             return
-        self._pause("breakpoint" if self.break_here(frame) else "step", frame)
+        self._pause("breakpoint" if is_break else "step", frame)
 
     def user_exception(self, frame, exc_info):
         exc_type, exc_val, _ = exc_info
@@ -188,6 +197,8 @@ class _OpenPythonDebugger(bdb.Bdb):
                 self.clear_all_file_breaks(path)
                 for k in [k for k in self._bp_meta if k[0] == path]:
                     del self._bp_meta[k]
+                for k in [k for k in self._bp_hits if k[0] == path]:
+                    del self._bp_hits[k]
                 verified = []
                 for bp in cmd.get("breakpoints", []):
                     line = int(bp["line"])
@@ -199,16 +210,20 @@ class _OpenPythonDebugger(bdb.Bdb):
                 self._break_on_exceptions = bool(cmd.get("enabled", False))
                 self._send({"event": "exceptionBreakpoints", "seq": cmd.get("seq")})
             elif op == "continue":
+                self._stepping = False
                 self.set_continue()
                 return
             elif op == "next":
+                self._stepping = True
                 if self._frames:
                     self.set_next(self._frames[0])
                 return
             elif op == "stepIn":
+                self._stepping = True
                 self.set_step()
                 return
             elif op == "stepOut":
+                self._stepping = True
                 if self._frames:
                     self.set_return(self._frames[0])
                 return
@@ -226,16 +241,20 @@ class _OpenPythonDebugger(bdb.Bdb):
                 self._send({"event": "variables", "seq": cmd.get("seq"), "variables": self._serialize_mapping(data)})
             elif op == "setVariable":
                 fid = int(cmd.get("frameId", 0))
+                scope = cmd.get("scope", "locals")
                 name = cmd.get("name", "")
                 expr = cmd.get("value", "")
                 try:
                     f = self._frames[fid]
                     val = eval(expr, f.f_globals, f.f_locals)
-                    f.f_locals[name] = val
-                    try:
-                        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(f), ctypes.c_int(0))
-                    except Exception:
-                        pass
+                    if scope == "globals":
+                        f.f_globals[name] = val
+                    else:
+                        f.f_locals[name] = val
+                        try:
+                            ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(f), ctypes.c_int(0))
+                        except Exception:
+                            pass
                     self._send({"event": "setVariable", "seq": cmd.get("seq"), "value": repr(val), "type": type(val).__name__})
                 except Exception as e:
                     self._send({"event": "setVariable", "seq": cmd.get("seq"), "error": str(e)})

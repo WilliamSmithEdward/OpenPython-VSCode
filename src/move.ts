@@ -13,10 +13,22 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
       if (mode === 'never') {
         return;
       }
-      const moved = event.files
-        .filter((f) => f.oldUri.path.endsWith('.py') && f.newUri.path.endsWith('.py'))
-        .map((f) => ({ oldMod: workspace.moduleNameFor(f.oldUri), newMod: workspace.moduleNameFor(f.newUri) }))
-        .filter((m) => m.oldMod && m.newMod && m.oldMod !== m.newMod);
+      const moved: { oldMod: string; newMod: string }[] = [];
+      for (const f of event.files) {
+        const bothPy = f.oldUri.path.endsWith('.py') && f.newUri.path.endsWith('.py');
+        let isDir = false;
+        if (!bothPy && !/\.\w+$/.test(f.newUri.path)) {
+          const stat = await Promise.resolve(vscode.workspace.fs.stat(f.newUri)).catch(() => undefined);
+          isDir = Boolean(stat && (stat.type & vscode.FileType.Directory));
+        }
+        if (bothPy || isDir) {
+          const oldMod = workspace.moduleNameFor(f.oldUri);
+          const newMod = workspace.moduleNameFor(f.newUri);
+          if (oldMod && newMod && oldMod !== newMod) {
+            moved.push({ oldMod, newMod });
+          }
+        }
+      }
 
       if (moved.length === 0) {
         return;

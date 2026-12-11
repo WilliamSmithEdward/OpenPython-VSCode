@@ -127,19 +127,11 @@ export class Index {
       }
     }
 
-    const removeSym = (sym: Sym): void => {
-      const fqnRest = this.byFqn.get(sym.fqn)?.filter((s) => s.uri !== uri);
-      if (fqnRest?.length) {
-        this.byFqn.set(sym.fqn, fqnRest);
-      } else {
-        this.byFqn.delete(sym.fqn);
-      }
-      const shortRest = this.byShort.get(sym.name)?.filter((s) => s.uri !== uri);
-      if (shortRest?.length) {
-        this.byShort.set(sym.name, shortRest);
-      } else {
-        this.byShort.delete(sym.name);
-      }
+    const fqns = new Set<string>();
+    const shorts = new Set<string>();
+    const collect = (sym: Sym): void => {
+      fqns.add(sym.fqn);
+      shorts.add(sym.name);
       if (sym.deprecated) {
         const next = (this.deprecatedCounts.get(sym.name) ?? 0) - 1;
         if (next > 0) {
@@ -150,23 +142,60 @@ export class Index {
       }
       if (sym.members) {
         for (const m of sym.members) {
-          removeSym(m);
+          collect(m);
         }
       }
     };
 
+    const fixtures = new Set<string>();
     for (const sym of info.symbols) {
-      removeSym(sym);
+      collect(sym);
       if (sym.isFixture) {
-        const rest = this.fixtureTable.get(sym.name)?.filter((s) => s.uri !== uri);
-        if (rest?.length) this.fixtureTable.set(sym.name, rest);
-        else this.fixtureTable.delete(sym.name);
+        fixtures.add(sym.name);
       }
+    }
+    for (const fqn of fqns) {
+      const fqnRest = this.byFqn.get(fqn)?.filter((s) => s.uri !== uri);
+      if (fqnRest?.length) this.byFqn.set(fqn, fqnRest);
+      else this.byFqn.delete(fqn);
+    }
+    for (const name of shorts) {
+      const shortRest = this.byShort.get(name)?.filter((s) => s.uri !== uri);
+      if (shortRest?.length) this.byShort.set(name, shortRest);
+      else this.byShort.delete(name);
+    }
+    for (const name of fixtures) {
+      const rest = this.fixtureTable.get(name)?.filter((s) => s.uri !== uri);
+      if (rest?.length) this.fixtureTable.set(name, rest);
+      else this.fixtureTable.delete(name);
     }
     for (const k of new Set(info.keys.map((u) => `${u.kind}:${u.name}`))) {
       const rest = this.keyTable.get(k)?.filter((e) => e.uri !== uri);
       if (rest?.length) this.keyTable.set(k, rest);
       else this.keyTable.delete(k);
+    }
+  }
+
+  /** Bulk-clears all indexed files except those in `keepUris` in O(N) instead of per-file filtering. */
+  clearNonOpen(keepUris: ReadonlySet<string>): void {
+    const kept: FileInfo[] = [];
+    for (const uri of keepUris) {
+      const info = this.files.get(uri);
+      if (info) {
+        kept.push(info);
+      }
+    }
+    this.files.clear();
+    this.modules.clear();
+    this.byFqn.clear();
+    this.byShort.clear();
+    this.keyTable.clear();
+    this.fixtureTable.clear();
+    this.deprecatedCounts.clear();
+    this.memberCache.clear();
+    this.children = undefined;
+    for (const info of kept) {
+      this.set(info);
     }
   }
 
@@ -203,11 +232,11 @@ export class Index {
     visited.add(key);
 
     for (const file of this.moduleFiles(moduleName)) {
-      const direct = file.symbols.find((s) => s.name === name);
+      const direct = file.symbolsByName.get(name);
       if (direct) {
         return direct;
       }
-      const imp = file.imports.find((i) => i.local === name);
+      const imp = file.importsByLocal.get(name);
       if (imp) {
         const targetMod = this.resolveImportModule(file, imp.module, imp.level);
         if (imp.importedName) {
@@ -281,9 +310,9 @@ export class Index {
       }
       // Imported name
       const [first, ...rest] = name.split('.');
-      const imp = file.imports.find((i) => i.local === first);
+      const imp = file.importsByLocal.get(first);
       if (imp) {
-        const targetMod = this.resolveImportModule(file, imp.module, imp.level);
+        const targetMod = this.resolveImportModule(file, imp.importedName ? imp.module : (imp.boundModule ?? imp.module), imp.level);
         if (imp.importedName) {
           const candidate = rest.length > 0 ? `${targetMod}.${imp.importedName}.${rest.join('.')}` : `${targetMod}.${imp.importedName}`;
           if (this.byFqn.has(candidate)) {

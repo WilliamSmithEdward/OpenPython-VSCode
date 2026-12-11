@@ -51,10 +51,25 @@ export function format(src: string): Edit[] | undefined {
   // Track parenthesis/bracket depth to tell keyword-arg `=` inside calls/defs from assignments.
   let parenDepth = 0;
   let prev: Token | undefined;
+  let prevOnSameLine = false;
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
-    const next = tokens[i + 1];
+    const depthBefore = parenDepth;
+    let sameLineWithPrev = false;
+
+    if (prev && prev.end <= tok.start) {
+      const gap = src.slice(prev.end, tok.start);
+      sameLineWithPrev = !gap.includes('\n') && !gap.includes('\r');
+      // Only adjust single-line horizontal gaps with no comments.
+      if (sameLineWithPrev && !gap.includes('#') && !gap.includes('\\')) {
+        const prevPrev = prevOnSameLine ? tokens[i - 2] : undefined;
+        const wanted = spaceBetween(prev, tok, prevPrev, depthBefore);
+        if (wanted !== undefined && gap !== wanted) {
+          edits.push({ start: prev.end, end: tok.start, text: wanted });
+        }
+      }
+    }
 
     if (tok.kind === 'OP' && (tok.value === '(' || tok.value === '[' || tok.value === '{')) {
       parenDepth++;
@@ -62,22 +77,8 @@ export function format(src: string): Edit[] | undefined {
       parenDepth = Math.max(0, parenDepth - 1);
     }
 
-    if (prev && prev.end <= tok.start) {
-      const gap = src.slice(prev.end, tok.start);
-      // Only adjust single-line horizontal gaps with no comments.
-      if (!gap.includes('\n') && !gap.includes('\r') && !gap.includes('#') && !gap.includes('\\')) {
-        const wanted = spaceBetween(prev, tok, tokens[i - 2], parenDepth);
-        if (wanted !== undefined && gap !== wanted) {
-          edits.push({ start: prev.end, end: tok.start, text: wanted });
-        }
-      }
-    }
-
-    // Inline comment spacing: at least 2 spaces before `#` when preceded by code on the same line.
-    if (next && tok.end < next.start) {
-      // Handled per-comment below.
-    }
     prev = tok;
+    prevOnSameLine = sameLineWithPrev;
   }
 
   // Apply gap edits first to produce candidate text, then normalize trailing spaces & final newline.
@@ -87,11 +88,49 @@ export function format(src: string): Edit[] | undefined {
     out = out.slice(0, e.start) + e.text + out.slice(e.end);
   }
 
-  // Strip trailing horizontal whitespace on each line (outside multiline strings: proven by token check!).
+  // Track which lines fall inside multiline string literals so we never strip spaces or blank lines inside them.
+  const outLex = lex(out);
+  const protectedLines = new Set<number>();
+  if (outLex.errors.length === 0) {
+    const lineStarts: number[] = [0];
+    for (let idx = out.indexOf('\n'); idx >= 0; idx = out.indexOf('\n', idx + 1)) {
+      lineStarts.push(idx + 1);
+    }
+    const lineOf = (offset: number): number => {
+      let lo = 0;
+      let hi = lineStarts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStarts[mid] <= offset) {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return lo;
+    };
+    for (const t of outLex.tokens) {
+      if (t.kind === 'STRING' && (t.value.includes('\n') || t.value.includes('\r'))) {
+        const startLine = lineOf(t.start);
+        const endLine = lineOf(Math.max(t.start, t.end - 1));
+        for (let ln = startLine; ln <= endLine; ln++) {
+          protectedLines.add(ln);
+        }
+      }
+    }
+  }
+
+  // Strip trailing horizontal whitespace on each line (outside multiline strings).
   const lines = out.split(/\r\n|\n/);
   const cleanedLines: string[] = [];
   let blankRun = 0;
-  for (const line of lines) {
+  for (let ln = 0; ln < lines.length; ln++) {
+    const line = lines[ln];
+    if (protectedLines.has(ln)) {
+      blankRun = 0;
+      cleanedLines.push(line);
+      continue;
+    }
     const trimmed = line.replace(/[ \t]+$/, '');
     if (trimmed === '') {
       blankRun++;
@@ -103,7 +142,7 @@ export function format(src: string): Edit[] | undefined {
       cleanedLines.push(trimmed);
     }
   }
-  while (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] === '') {
+  while (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] === '' && !protectedLines.has(cleanedLines.length - 1)) {
     cleanedLines.pop();
   }
   const finalSrc = cleanedLines.length > 0 ? cleanedLines.join(eol) + eol : '';
@@ -144,9 +183,12 @@ function spaceBetween(prev: Token, curr: Token, prevPrev: Token | undefined, par
     return ' ';
   }
 
-  // Binary operators (skip unary `+`/`-` right after an operator/keyword/opener).
-  const isUnaryCurr = (curr.value === '+' || curr.value === '-') && (prev.kind === 'OP' || prev.kind === 'KEYWORD') && UNARY_PREFIX_PREV.has(prev.value);
-  const isUnaryPrev = (prev.value === '+' || prev.value === '-') && (!prevPrev || ((prevPrev.kind === 'OP' || prevPrev.kind === 'KEYWORD') && UNARY_PREFIX_PREV.has(prevPrev.value)));
+  // Binary operators: skip unary `+`/`-`/`*` (unpacking/varargs) and decorator `@` at line start.
+  const isUnaryOp = (v: string): boolean => v === '+' || v === '-' || v === '*';
+  const isUnaryCurr = (isUnaryOp(curr.value) && (prev.kind === 'OP' || prev.kind === 'KEYWORD') && UNARY_PREFIX_PREV.has(prev.value))
+    || (curr.value === '*' && prev.kind === 'OP' && (prev.value === '(' || prev.value === '[' || prev.value === '{' || prev.value === ','));
+  const isUnaryPrev = (isUnaryOp(prev.value) && (!prevPrev || ((prevPrev.kind === 'OP' || prevPrev.kind === 'KEYWORD') && UNARY_PREFIX_PREV.has(prevPrev.value))))
+    || (prev.value === '@' && !prevPrev);
 
   if (!isUnaryCurr && curr.kind === 'OP' && BINARY_SPACED.has(curr.value)) {
     return ' ';

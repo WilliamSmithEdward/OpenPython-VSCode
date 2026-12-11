@@ -312,11 +312,15 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
 
   const selectInterpreter = async (): Promise<void> => {
     const folder = activeFolder();
-    const picks = discoverInterpreters(folder).map((item) => ({
-      label: item.label,
-      description: item.executable,
-      executable: item.executable,
-    }));
+    const enterCustom = '$(folder-opened) ' + vscode.l10n.t('Enter interpreter path...');
+    const picks: { label: string; description?: string; executable?: string }[] = [
+      ...discoverInterpreters(folder).map((item) => ({
+        label: item.label,
+        description: item.executable,
+        executable: item.executable,
+      })),
+      { label: enterCustom, description: vscode.l10n.t('Browse or enter a custom Python executable') },
+    ];
     const chosen = await vscode.window.showQuickPick(picks, {
       title: vscode.l10n.t('Select Python Interpreter'),
       placeHolder: vscode.l10n.t('Choose a Python executable'),
@@ -324,9 +328,22 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     if (!chosen) {
       return;
     }
+    let executable = chosen.executable;
+    if (!executable) {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectMany: false,
+        openLabel: vscode.l10n.t('Select Python Interpreter'),
+        filters: process.platform === 'win32' ? { Python: ['exe'] } : undefined,
+      });
+      executable = picked?.[0]?.fsPath;
+      if (!executable) {
+        return;
+      }
+    }
+    resolvedInterpreters.clear();
     await vscode.workspace.getConfiguration('openpython.python', folder?.uri).update(
       'executable',
-      chosen.executable,
+      executable,
       folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global,
     );
     await refreshStatus();
@@ -352,7 +369,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     const base = uri.path.split('/').pop() ?? '';
     const { isTest, candidates } = counterpartBaseName(base);
     for (const name of candidates) {
-      const matches = await vscode.workspace.findFiles(`**/${name}`, '**/node_modules/**', 10);
+      const matches = await vscode.workspace.findFiles(`**/${name}`, '**/{node_modules,.venv,venv,env}/**', 10);
       if (matches.length > 0) {
         const doc = await vscode.workspace.openTextDocument(matches[0]);
         await vscode.window.showTextDocument(doc);
@@ -398,11 +415,15 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       lastFolderPath = activeFolder()?.uri.fsPath;
       void refreshStatus();
     }),
+    vscode.tasks.onDidEndTaskProcess((e) => {
+      if (e.execution.task.definition.type === 'openpython' && e.execution.task.definition.task === vscode.l10n.t('Create .venv') && e.exitCode === 0) {
+        resolvedInterpreters.clear();
+        void refreshStatus();
+        void workspace.scan();
+      }
+    }),
     workspace.onDidChange(() => {
       renderStatusBar();
-      if (!detectedVersion && vscode.workspace.isTrusted) {
-        void refreshStatus();
-      }
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('openpython.python')) {
