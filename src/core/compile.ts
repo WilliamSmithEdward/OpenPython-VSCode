@@ -13,8 +13,7 @@ interface Scope {
   inTry: boolean;
   allowAwait: boolean;
   paramNames: Set<string>;
-  hasYield?: boolean;
-  returnValues?: Return[];
+  asyncGenState?: { hasYield: boolean; returnValues: Return[] };
 }
 
 function checkParams(params: readonly Param[], errors: SyntaxError[]): void {
@@ -142,20 +141,20 @@ export function compileErrors(module: Module): SyntaxError[] {
         if (fn.returns) {
           visit(fn.returns, scope);
         }
+        const asyncGenState = fn.isAsync ? { hasYield: false, returnValues: [] as Return[] } : undefined;
         const inner: Scope = {
           kind: fn.isAsync ? 'async_function' : 'function',
           inLoop: false,
           inTry: false,
           allowAwait: fn.isAsync,
           paramNames: new Set(fn.params.map((p) => p.name.name).filter(Boolean)),
-          hasYield: false,
-          returnValues: fn.isAsync ? [] : undefined,
+          asyncGenState,
         };
         for (const stmt of fn.body) {
           visit(stmt, inner);
         }
-        if (fn.isAsync && inner.hasYield && inner.returnValues) {
-          for (const ret of inner.returnValues) {
+        if (asyncGenState?.hasYield) {
+          for (const ret of asyncGenState.returnValues) {
             errors.push({ message: "'return' with value in async generator", start: ret.start, end: ret.end });
           }
         }
@@ -231,8 +230,8 @@ export function compileErrors(module: Module): SyntaxError[] {
       case 'Return': {
         if (scope.kind !== 'function' && scope.kind !== 'async_function') {
           errors.push({ message: "'return' outside function", start: node.start, end: node.end });
-        } else if (scope.kind === 'async_function' && node.value && scope.returnValues) {
-          scope.returnValues.push(node);
+        } else if (scope.kind === 'async_function' && node.value && scope.asyncGenState) {
+          scope.asyncGenState.returnValues.push(node);
         }
         eachChild(node, (child) => visit(child, scope));
         return;
@@ -243,8 +242,8 @@ export function compileErrors(module: Module): SyntaxError[] {
         } else if (node.from && scope.kind === 'async_function') {
           errors.push({ message: "'yield from' inside async function", start: node.start, end: node.end });
         }
-        if (scope.kind === 'async_function') {
-          scope.hasYield = true;
+        if (scope.kind === 'async_function' && scope.asyncGenState) {
+          scope.asyncGenState.hasYield = true;
         }
         eachChild(node, (child) => visit(child, scope));
         return;

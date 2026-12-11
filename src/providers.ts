@@ -530,10 +530,11 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
   };
 
   const codeLensEmitter = new vscode.EventEmitter<void>();
+  const inlayHintsEmitter = new vscode.EventEmitter<void>();
   let lensIndexGen = 0;
   let lensRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let lensCts: vscode.CancellationTokenSource | undefined;
-  const lensRefCache = new Map<string, { key: string; promise: Promise<Map<string, vscode.Location[]>> }>();
+  const lensRefCache = new Map<string, { key: string; promise: Promise<Map<string, vscode.Location[]> | undefined> }>();
 
   const invalidateLenses = (): void => {
     lensIndexGen++;
@@ -556,7 +557,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
   const lensReferencesForDoc = (
     document: vscode.TextDocument,
     doc: Doc,
-  ): Promise<Map<string, vscode.Location[]>> => {
+  ): Promise<Map<string, vscode.Location[]> | undefined> => {
     const uriKey = document.uri.toString();
     const key = `${lensIndexGen}:${document.version}`;
     const cached = lensRefCache.get(uriKey);
@@ -573,7 +574,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       sym.members?.forEach(collect);
     };
     doc.info.symbols.forEach(collect);
-    const pending = (async (): Promise<Map<string, vscode.Location[]>> => {
+    const pending = (async (): Promise<Map<string, vscode.Location[]> | undefined> => {
       const byFqn = new Map<string, vscode.Location[]>();
       if (syms.length === 0) {
         return byFqn;
@@ -582,30 +583,27 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       if (!lensCts) {
         lensCts = new vscode.CancellationTokenSource();
       }
-      const token = lensCts.token;
+      const scanToken = lensCts.token;
       // Use the shared invalidation token so typing cancels stale workspace scans
       // without letting one off-screen lens cancel its visible siblings.
-      await workspace.eachMentioning(names, token, (other) => {
-        for (const sym of syms) {
-          if (!other.src.includes(sym.name)) {
-            continue;
-          }
-          const spans = service.references(other, { syms: [sym] });
-          if (spans.length === 0) {
-            continue;
-          }
-          const otherUri = vscode.Uri.parse(other.uri);
-          let list = byFqn.get(sym.fqn);
+      await workspace.eachMentioning(names, scanToken, (other) => {
+        const matched = service.referencesBatch(other, syms);
+        if (matched.size === 0) {
+          return;
+        }
+        const otherUri = vscode.Uri.parse(other.uri);
+        for (const [fqn, spans] of matched) {
+          let list = byFqn.get(fqn);
           if (!list) {
             list = [];
-            byFqn.set(sym.fqn, list);
+            byFqn.set(fqn, list);
           }
           for (const span of spans) {
             list.push(new vscode.Location(otherUri, rangeOf(other, span)));
           }
         }
       });
-      return byFqn;
+      return scanToken.isCancellationRequested ? undefined : byFqn;
     })();
     lensRefCache.set(uriKey, { key, promise: pending });
     return pending;
@@ -615,10 +613,12 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     diagnostics,
     pyVersionWatcher,
     codeLensEmitter,
+    inlayHintsEmitter,
     { dispose: () => { timers.forEach((t) => clearTimeout(t)); clearTimeout(wsCheckTimer); clearTimeout(lensRefreshTimer); wsCheckGen++; lensCts?.cancel(); lensCts?.dispose(); lensCts = undefined; lensRefCache.clear(); } },
     workspace.onDidChange(() => {
       if (!workspace.indexing) {
         invalidateLenses();
+        inlayHintsEmitter.fire();
       } else {
         lensIndexGen++;
         lensRefCache.clear();
@@ -626,14 +626,12 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       scheduleWorkspaceCheck();
     }),
     workspace.onDidChangeDeclarations((changedUri) => {
-      lensIndexGen++;
-      lensRefCache.clear();
+      invalidateLenses();
       for (const doc of vscode.workspace.textDocuments) {
         if (doc.languageId === 'python' && doc.uri.toString() !== changedUri) {
           scheduleCheck(doc);
         }
       }
-      codeLensEmitter.fire();
       scheduleWorkspaceCheck();
     }),
     vscode.workspace.onDidDeleteFiles((event) => {
@@ -676,6 +674,9 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       }
       if (e.affectsConfiguration('openpython.codeLens')) {
         codeLensEmitter.fire();
+      }
+      if (e.affectsConfiguration('openpython.inlayHints')) {
+        inlayHintsEmitter.fire();
       }
     }),
     vscode.workspace.onDidOpenTextDocument((doc) => void checkDocument(doc)),
@@ -1010,6 +1011,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     }, LEGEND),
 
     vscode.languages.registerInlayHintsProvider(SELECTOR, {
+      onDidChangeInlayHints: inlayHintsEmitter.event,
       provideInlayHints(document, range) {
         const cfg = vscode.workspace.getConfiguration('openpython.inlayHints', document.uri);
         const parameterNames = cfg.get<'none' | 'literals' | 'all'>('parameterNames', 'literals');
@@ -1165,7 +1167,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
           return lens;
         }
         const refMap = await lensReferencesForDoc(lens.document, doc);
-        if (token.isCancellationRequested) {
+        if (!refMap || token.isCancellationRequested) {
           return lens;
         }
         const locs = (refMap.get(lens.sym.fqn) ?? []).filter(

@@ -218,6 +218,10 @@ class PythonDebugSession implements vscode.DebugAdapter {
       }
 
       case 'variables': {
+        if (!this.paused) {
+          this.sendResponse(req, { variables: [] });
+          return;
+        }
         const ref = Number(req.arguments?.variablesReference ?? 1);
         const frameId = ref < 1000 ? Math.floor((ref - 1) / 2) : 0;
         const scope = ref % 2 === 1 ? 'locals' : 'globals';
@@ -233,6 +237,10 @@ class PythonDebugSession implements vscode.DebugAdapter {
       }
 
       case 'setVariable': {
+        if (!this.paused) {
+          this.sendResponse(req, undefined, false, 'Target is running.');
+          return;
+        }
         const ref = Number(req.arguments?.variablesReference ?? 1);
         if (ref >= 1000) {
           this.sendResponse(req, undefined, false, 'Setting nested container elements is not supported.');
@@ -252,6 +260,10 @@ class PythonDebugSession implements vscode.DebugAdapter {
       }
 
       case 'evaluate': {
+        if (!this.paused) {
+          this.sendResponse(req, undefined, false, 'Target is running.');
+          return;
+        }
         const frameId = Number(req.arguments?.frameId ?? 0);
         const expression = String(req.arguments?.expression ?? '');
         const reply = await this.askPy({ cmd: 'evaluate', frameId, expression });
