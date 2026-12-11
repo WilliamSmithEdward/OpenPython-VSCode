@@ -5,13 +5,16 @@
  * and reports only errors CPython's compiler unconditionally refuses (never
  * guessing about runtime behavior or other files).
  */
-import { eachChild, type Call, type FunctionDef, type Lambda, type Module, type Node, type Param, type SyntaxError, type Try } from './ast';
+import { eachChild, type Call, type Comprehension, type FunctionDef, type Lambda, type Module, type Node, type Param, type Return, type SyntaxError, type Try } from './ast';
 
 interface Scope {
   kind: 'module' | 'class' | 'function' | 'async_function';
   inLoop: boolean;
   inTry: boolean;
+  allowAwait: boolean;
   paramNames: Set<string>;
+  hasYield?: boolean;
+  returnValues?: Return[];
 }
 
 function checkParams(params: readonly Param[], errors: SyntaxError[]): void {
@@ -69,13 +72,24 @@ function checkParams(params: readonly Param[], errors: SyntaxError[]): void {
 }
 
 function checkCallArgs(call: Call, errors: SyntaxError[]): void {
-  const seenKw = new Set<string>();
+  const seenKwNames = new Set<string>();
+  let seenKw = false;
+  let seenKwStar = false;
   for (const arg of call.args) {
-    if (arg.name && arg.name.name) {
-      if (seenKw.has(arg.name.name)) {
+    if (arg.star === '**') {
+      seenKwStar = true;
+    } else if (arg.star === '*') {
+      if (seenKwStar) {
+        errors.push({ message: 'Iterable argument unpacking follows keyword argument unpacking', start: arg.start, end: arg.end });
+      }
+    } else if (arg.name && arg.name.name) {
+      seenKw = true;
+      if (seenKwNames.has(arg.name.name)) {
         errors.push({ message: `Keyword argument repeated: '${arg.name.name}'`, start: arg.name.start, end: arg.name.end });
       }
-      seenKw.add(arg.name.name);
+      seenKwNames.add(arg.name.name);
+    } else if (seenKw || seenKwStar) {
+      errors.push({ message: 'Positional argument follows keyword argument', start: arg.start, end: arg.end });
     }
   }
 }
@@ -132,10 +146,18 @@ export function compileErrors(module: Module): SyntaxError[] {
           kind: fn.isAsync ? 'async_function' : 'function',
           inLoop: false,
           inTry: false,
+          allowAwait: fn.isAsync,
           paramNames: new Set(fn.params.map((p) => p.name.name).filter(Boolean)),
+          hasYield: false,
+          returnValues: fn.isAsync ? [] : undefined,
         };
         for (const stmt of fn.body) {
           visit(stmt, inner);
+        }
+        if (fn.isAsync && inner.hasYield && inner.returnValues) {
+          for (const ret of inner.returnValues) {
+            errors.push({ message: "'return' with value in async generator", start: ret.start, end: ret.end });
+          }
         }
         return;
       }
@@ -151,6 +173,7 @@ export function compileErrors(module: Module): SyntaxError[] {
           kind: 'function',
           inLoop: false,
           inTry: false,
+          allowAwait: false,
           paramNames: new Set(lam.params.map((p) => p.name.name).filter(Boolean)),
         };
         visit(lam.body, inner);
@@ -166,7 +189,7 @@ export function compileErrors(module: Module): SyntaxError[] {
         for (const base of node.bases) {
           visit(base, scope);
         }
-        const inner: Scope = { kind: 'class', inLoop: false, inTry: false, paramNames: new Set() };
+        const inner: Scope = { kind: 'class', inLoop: false, inTry: false, allowAwait: false, paramNames: new Set() };
         for (const stmt of node.body) {
           visit(stmt, inner);
         }
@@ -208,6 +231,8 @@ export function compileErrors(module: Module): SyntaxError[] {
       case 'Return': {
         if (scope.kind !== 'function' && scope.kind !== 'async_function') {
           errors.push({ message: "'return' outside function", start: node.start, end: node.end });
+        } else if (scope.kind === 'async_function' && node.value && scope.returnValues) {
+          scope.returnValues.push(node);
         }
         eachChild(node, (child) => visit(child, scope));
         return;
@@ -218,14 +243,35 @@ export function compileErrors(module: Module): SyntaxError[] {
         } else if (node.from && scope.kind === 'async_function') {
           errors.push({ message: "'yield from' inside async function", start: node.start, end: node.end });
         }
+        if (scope.kind === 'async_function') {
+          scope.hasYield = true;
+        }
         eachChild(node, (child) => visit(child, scope));
         return;
       }
       case 'Await': {
-        if (scope.kind !== 'async_function') {
+        if (!scope.allowAwait) {
           errors.push({ message: "'await' outside async function", start: node.start, end: node.end });
         }
         eachChild(node, (child) => visit(child, scope));
+        return;
+      }
+      case 'Comprehension': {
+        const comp = node as Comprehension;
+        const innerScope: Scope = comp.compKind === 'gen' ? { ...scope, allowAwait: true } : scope;
+        for (let i = 0; i < comp.clauses.length; i++) {
+          const cl = comp.clauses[i];
+          if (cl.isAsync && !innerScope.allowAwait) {
+            errors.push({ message: "'async for' outside async function", start: cl.start, end: cl.start + 9 });
+          }
+          visit(cl.iter, i === 0 ? scope : innerScope);
+          visit(cl.target, innerScope);
+          for (const cond of cl.ifs) {
+            visit(cond, innerScope);
+          }
+        }
+        if (comp.element) visit(comp.element, innerScope);
+        if (comp.value) visit(comp.value, innerScope);
         return;
       }
       case 'Break': {
@@ -304,6 +350,23 @@ export function compileErrors(module: Module): SyntaxError[] {
     }
   };
 
-  visit(module, { kind: 'module', inLoop: false, inTry: false, paramNames: new Set() });
+  // `from __future__ import ...` must appear before any non-docstring, non-__future__ statement.
+  let futureAllowed = true;
+  for (let i = 0; i < module.body.length; i++) {
+    const s = module.body[i];
+    if (i === 0 && s.kind === 'ExprStmt' && s.value.kind === 'Literal' && s.value.type === 'str' && !s.value.parts) {
+      continue;
+    }
+    const isFuture = s.kind === 'ImportFrom' && !s.lazy && s.level === 0 && s.module.length === 1 && s.module[0].name === '__future__';
+    if (isFuture) {
+      if (!futureAllowed) {
+        errors.push({ message: 'from __future__ imports must occur at the beginning of the file', start: s.start, end: s.end });
+      }
+    } else {
+      futureAllowed = false;
+    }
+  }
+
+  visit(module, { kind: 'module', inLoop: false, inTry: false, allowAwait: false, paramNames: new Set() });
   return errors;
 }

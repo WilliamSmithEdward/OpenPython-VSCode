@@ -65,6 +65,7 @@ try:
     if mode == "pytest":
         runpy.run_module("pytest", run_name="__main__")
     else:
+        sys.path[0] = os.path.dirname(os.path.abspath(target))
         runpy.run_path(target, run_name="__main__")
 except SystemExit:
     pass

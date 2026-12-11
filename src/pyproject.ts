@@ -3,7 +3,7 @@
  * shows Run lenses above `[project.scripts]` and installed package versions from `.venv`.
  */
 import { access, readdir, readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { dependencyRefs, parseDistInfoMetadata, pyprojectScripts } from './core/pyproject';
 import { pythonExecutable } from './launchpad';
@@ -27,7 +27,8 @@ async function readInstalledPackages(folder: vscode.WorkspaceFolder): Promise<Ma
   const roots: string[] = [];
   const configured = vscode.workspace.getConfiguration('openpython.python', folder.uri).get<string>('executable', '').trim();
   if (configured && (configured.includes('/') || configured.includes('\\'))) {
-    roots.push(dirname(dirname(configured)));
+    const exePath = resolve(folder.uri.fsPath, configured);
+    roots.push(dirname(exePath), dirname(dirname(exePath)));
   }
   for (const venv of ['.venv', 'venv', 'env']) {
     roots.push(join(folder.uri.fsPath, venv));
@@ -105,6 +106,11 @@ const DEPS_SELECTOR: vscode.DocumentSelector = [{ pattern: '**/pyproject.toml' }
 
 export function registerPyproject(): vscode.Disposable[] {
   return [
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('openpython.python')) {
+        pkgCache.clear();
+      }
+    }),
     vscode.commands.registerCommand('openpython.runScript', async (target: string, folderUri?: vscode.Uri) => {
       if (!vscode.workspace.isTrusted) return;
       const folder = folderUri ? vscode.workspace.getWorkspaceFolder(folderUri) : vscode.workspace.workspaceFolders?.[0];
@@ -118,7 +124,7 @@ export function registerPyproject(): vscode.Disposable[] {
         folder ?? vscode.TaskScope.Workspace,
         `Run ${target}`,
         'OpenPython',
-        new vscode.ShellExecution(pythonExecutable(folder?.uri), ['-c', code], { cwd }),
+        new vscode.ProcessExecution(pythonExecutable(folder?.uri), ['-c', code], { cwd }),
       );
       await vscode.tasks.executeTask(task);
     }),

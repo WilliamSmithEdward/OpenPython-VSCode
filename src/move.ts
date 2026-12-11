@@ -34,51 +34,61 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
         return;
       }
 
-      const edit = new vscode.WorkspaceEdit();
-      let editCount = 0;
-      const visitedUris = new Set<string>();
-      const rewriteDoc = (doc: Parameters<typeof rewriteModuleImports>[0]): void => {
-        if (visitedUris.has(doc.uri)) return;
-        visitedUris.add(doc.uri);
-        for (const { oldMod, newMod } of moved) {
-          const edits = rewriteModuleImports(doc, oldMod, newMod);
-          for (const e of edits) {
-            edit.replace(vscode.Uri.parse(doc.uri), rangeOf(doc, e), e.text);
-            editCount++;
+      const buildEdit = async (): Promise<{ edit: vscode.WorkspaceEdit; editCount: number }> => {
+        const edit = new vscode.WorkspaceEdit();
+        let editCount = 0;
+        const visitedUris = new Set<string>();
+        const rewriteDoc = (doc: Parameters<typeof rewriteModuleImports>[0]): void => {
+          if (visitedUris.has(doc.uri)) return;
+          visitedUris.add(doc.uri);
+          for (const { oldMod, newMod } of moved) {
+            const edits = rewriteModuleImports(doc, oldMod, newMod);
+            for (const e of edits) {
+              edit.replace(vscode.Uri.parse(doc.uri), rangeOf(doc, e), e.text);
+              editCount++;
+            }
           }
-        }
-      };
+        };
 
-      const names = moved.map((m) => m.oldMod.split('.').pop()!);
-      await workspace.eachMentioning(names, undefined, rewriteDoc);
-      // Also rewrite imports inside moved files and renamed directories (which may not be re-indexed yet).
-      for (const m of moved) {
-        if (m.isDir) {
-          const innerFiles = await vscode.workspace.findFiles(new vscode.RelativePattern(m.newUri, '**/*.py'));
-          for (const uri of innerFiles) {
-            const doc = await workspace.docAt(uri.toString());
+        const names = moved.map((m) => m.oldMod.split('.').pop()!);
+        await workspace.eachMentioning(names, undefined, rewriteDoc);
+        // Also rewrite imports inside moved files and renamed directories (which may not be re-indexed yet).
+        const dirExclude = '**/{.git,node_modules,__pycache__,.venv,venv,env,build,dist}/**';
+        for (const m of moved) {
+          if (m.isDir) {
+            const innerFiles = await vscode.workspace.findFiles(new vscode.RelativePattern(m.newUri, '**/*.py'), dirExclude);
+            for (const uri of innerFiles) {
+              const doc = await workspace.docAt(uri.toString());
+              if (doc) rewriteDoc(doc);
+            }
+          } else {
+            const doc = await workspace.docAt(m.newUri.toString());
             if (doc) rewriteDoc(doc);
           }
-        } else {
-          const doc = await workspace.docAt(m.newUri.toString());
-          if (doc) rewriteDoc(doc);
         }
-      }
+        return { edit, editCount };
+      };
 
-      if (editCount === 0) {
+      const initial = await buildEdit();
+      if (initial.editCount === 0) {
         return;
       }
       if (mode === 'prompt') {
+        const openVersions = new Map(vscode.workspace.textDocuments.map((d) => [d.uri.toString(), d.version]));
         const update = vscode.l10n.t('Update Imports');
         const choice = await vscode.window.showInformationMessage(
-          vscode.l10n.t('Update {0} import(s) for moved Python module(s)?', editCount),
+          vscode.l10n.t('Update {0} import(s) for moved Python module(s)?', initial.editCount),
           update,
         );
         if (choice !== update) {
           return;
         }
+        const changedWhilePrompted = vscode.workspace.textDocuments.some((d) => openVersions.get(d.uri.toString()) !== d.version);
+        const finalEdit = changedWhilePrompted ? (await buildEdit()).edit : initial.edit;
+        await vscode.workspace.applyEdit(finalEdit);
+        return;
       }
-      await vscode.workspace.applyEdit(edit);
+      await vscode.workspace.applyEdit(initial.edit);
     }),
   ];
 }

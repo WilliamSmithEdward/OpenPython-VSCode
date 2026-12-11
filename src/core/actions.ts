@@ -34,8 +34,11 @@ function lineBounds(src: string, start: number, end: number): { lineStart: numbe
   const lineStart = nlBefore < 0 ? 0 : nlBefore + 1;
   const nlAfter = src.indexOf('\n', end);
   const lineEnd = nlAfter < 0 ? src.length : nlAfter + 1;
-  const indentMatch = /^[ \t]*/.exec(src.slice(lineStart));
-  return { lineStart, lineEnd, indent: indentMatch ? indentMatch[0] : '' };
+  let indentEnd = lineStart;
+  while (indentEnd < lineEnd && (src[indentEnd] === ' ' || src[indentEnd] === '\t')) {
+    indentEnd++;
+  }
+  return { lineStart, lineEnd, indent: src.slice(lineStart, indentEnd) };
 }
 
 /** Collects all identifier names referenced in `doc` outside import statements (including string annotations). */
@@ -267,14 +270,19 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
   const out: CodeActionInfo[] = [];
 
   // 1. Quick fixes for overlapping problems.
+  let orgEdits: Edit[] | undefined;
+  let addedRemoveUnusedImports = false;
   for (const p of problems) {
     if (p.end < range.start || p.start > range.end) {
       continue;
     }
     if (p.code === 'unused-import') {
-      const org = organizeImports(doc);
-      if (org.length > 0) {
-        out.push({ title: 'Remove unused imports', kind: 'quickfix', edits: org, preferred: true });
+      orgEdits ??= organizeImports(doc);
+      if (orgEdits.length > 0) {
+        if (!addedRemoveUnusedImports) {
+          addedRemoveUnusedImports = true;
+          out.push({ title: 'Remove unused imports', kind: 'quickfix', edits: orgEdits, preferred: true });
+        }
       } else {
         // Fallback for unused imports outside the top block or inside commented import blocks.
         let matchedImp: { kind: 'Import' | 'ImportFrom'; start: number; end: number; names: readonly { start: number; end: number }[] } | undefined;
@@ -410,25 +418,28 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
       || (enclosingStmt.kind === 'AnnAssign' && expr.start >= enclosingStmt.target.start && expr.end <= enclosingStmt.target.end)
     );
     if (expr && enclosingStmt && !isAssignTarget) {
-      const { lineStart, indent } = lineBounds(doc.src, enclosingStmt.start, enclosingStmt.end);
-      const rawExpr = doc.src.slice(expr.start, expr.end);
-      const exprText = rawExpr.includes('\n') && !rawExpr.startsWith('(') ? `(${rawExpr})` : rawExpr;
-      const usedInScope = new Set<string>();
-      walk(fn ?? doc.module, (n) => {
-        if (n.kind === 'Name') usedInScope.add(n.name);
-      });
-      let varName = 'value';
-      for (let i = 2; usedInScope.has(varName); i++) {
-        varName = `value_${i}`;
+      const stmtBounds = lineBounds(doc.src, enclosingStmt.start, enclosingStmt.end);
+      if (isSoleStmtOnLine(doc.src, enclosingStmt.start, enclosingStmt.end, stmtBounds)) {
+        const { lineStart, indent } = stmtBounds;
+        const rawExpr = doc.src.slice(expr.start, expr.end);
+        const exprText = rawExpr.includes('\n') && !rawExpr.startsWith('(') ? `(${rawExpr})` : rawExpr;
+        const usedInScope = new Set<string>();
+        walk(fn ?? doc.module, (n) => {
+          if (n.kind === 'Name') usedInScope.add(n.name);
+        });
+        let varName = 'value';
+        for (let i = 2; usedInScope.has(varName); i++) {
+          varName = `value_${i}`;
+        }
+        out.push({
+          title: 'Extract to variable',
+          kind: 'refactor.extract',
+          edits: [
+            { start: lineStart, end: lineStart, text: `${indent}${varName} = ${exprText}\n` },
+            { start: expr.start, end: expr.end, text: varName },
+          ],
+        });
       }
-      out.push({
-        title: 'Extract to variable',
-        kind: 'refactor.extract',
-        edits: [
-          { start: lineStart, end: lineStart, text: `${indent}${varName} = ${exprText}\n` },
-          { start: expr.start, end: expr.end, text: varName },
-        ],
-      });
     } else if (fn && !cls) {
       const selected = fn.body.filter((s) => s.start >= range.start && s.end <= range.end);
       if (selected.length > 0 && selected.length < fn.body.length) {
@@ -521,25 +532,42 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
           });
         };
         const emptyShadow = new Set<string>();
+        let hasControlFlow = false;
+        let usesAsync = false;
         for (const s of selected) {
           visitFree(s, emptyShadow);
+          walk(s, (n) => {
+            if (n.kind === 'FunctionDef' || n.kind === 'ClassDef' || n.kind === 'Lambda') {
+              return false;
+            }
+            if (n.kind === 'Return' || n.kind === 'Break' || n.kind === 'Continue' || n.kind === 'Yield') {
+              hasControlFlow = true;
+            }
+            if (n.kind === 'Await' || ((n.kind === 'For' || n.kind === 'With') && n.isAsync)) {
+              usesAsync = true;
+            }
+          });
         }
-        let fnName = 'extracted';
-        for (let i = 2; doc.info.symbolsByName.has(fnName); i++) {
-          fnName = `extracted_${i}`;
+        if (!hasControlFlow) {
+          let fnName = 'extracted';
+          for (let i = 2; doc.info.symbolsByName.has(fnName); i++) {
+            fnName = `extracted_${i}`;
+          }
+          const paramList = freeParams.join(', ');
+          const bodyLines = doc.src.slice(lineStart, lineEnd).replace(/\r?\n$/, '').split(/\r?\n/)
+            .map((l) => `${fnBounds.indent}    ${l.startsWith(indent) ? l.slice(indent.length) : l.trimStart()}`);
+          const defKw = usesAsync ? 'async def' : 'def';
+          const callPrefix = usesAsync ? 'await ' : '';
+          const newFn = `${fnBounds.indent}${defKw} ${fnName}(${paramList}) -> None:\n${bodyLines.join('\n')}\n\n\n`;
+          out.push({
+            title: 'Extract to function',
+            kind: 'refactor.extract',
+            edits: [
+              { start: fnBounds.lineStart, end: fnBounds.lineStart, text: newFn },
+              { start: lineStart, end: lineEnd, text: `${indent}${callPrefix}${fnName}(${paramList})\n` },
+            ],
+          });
         }
-        const paramList = freeParams.join(', ');
-        const bodyLines = doc.src.slice(lineStart, lineEnd).replace(/\r?\n$/, '').split(/\r?\n/)
-          .map((l) => `${fnBounds.indent}    ${l.startsWith(indent) ? l.slice(indent.length) : l.trimStart()}`);
-        const newFn = `${fnBounds.indent}def ${fnName}(${paramList}) -> None:\n${bodyLines.join('\n')}\n\n\n`;
-        out.push({
-          title: 'Extract to function',
-          kind: 'refactor.extract',
-          edits: [
-            { start: fnBounds.lineStart, end: fnBounds.lineStart, text: newFn },
-            { start: lineStart, end: lineEnd, text: `${indent}${fnName}(${paramList})\n` },
-          ],
-        });
       }
     }
   }
@@ -559,7 +587,8 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
         || assign.value.kind === 'NamedExpr'
         || (assign.value.kind === 'Tuple' && !assign.value.paren);
       const rhs = needsParens ? `(${rhsRaw})` : rhsRaw;
-      const uses: Span[] = [];
+      const isIntLiteral = assign.value.kind === 'Literal' && assign.value.type === 'int';
+      const uses: { start: number; end: number; parens: boolean }[] = [];
       let mutatedOrReassigned = false;
       const targetContains = (target: Expr): boolean => {
         if (target.kind === 'Name') return target.name === leaf.name;
@@ -577,15 +606,17 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
       });
       const collectOuterReads = (expr: Expr | undefined): void => {
         if (!expr) return;
-        walk(expr, (it) => {
+        walk(expr, (it, anc) => {
           if (it.kind === 'Name' && it.name === leaf.name) {
-            uses.push({ start: it.start, end: it.end });
+            const parent = anc[anc.length - 1];
+            const parens = isIntLiteral && parent?.kind === 'Attribute' && parent.object === it;
+            uses.push({ start: it.start, end: it.end, parens });
           }
         });
       };
       if (!selfReferenced) {
         for (const bodyStmt of fn.body) {
-          walk(bodyStmt, (n) => {
+          walk(bodyStmt, (n, anc) => {
             if (n === assign) {
               return false;
             }
@@ -620,10 +651,27 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
               return false;
             }
             if (n.kind === 'Comprehension' && n.clauses.some((c) => targetContains(c.target))) {
-              if (n.clauses[0]) {
-                collectOuterReads(n.clauses[0].iter);
+              for (const cl of n.clauses) {
+                collectOuterReads(cl.iter);
+                if (targetContains(cl.target)) {
+                  break;
+                }
+                for (const cond of cl.ifs) collectOuterReads(cond);
               }
               return false;
+            }
+            if (n.kind === 'MatchCase') {
+              let patternBinds = false;
+              walk(n.pattern, (pn, pAnc) => {
+                if (pn.kind === 'Name' && pn.name === leaf.name && pAnc[pAnc.length - 1]?.kind !== 'Attribute') {
+                  patternBinds = true;
+                  return false;
+                }
+              });
+              if (patternBinds) {
+                mutatedOrReassigned = true;
+                return false;
+              }
             }
             if (n.kind === 'AugAssign' && targetContains(n.target)) {
               mutatedOrReassigned = true;
@@ -654,7 +702,9 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
               return false;
             }
             if (n.kind === 'Name' && n.name === leaf.name) {
-              uses.push({ start: n.start, end: n.end });
+              const parent = anc[anc.length - 1];
+              const parens = isIntLiteral && parent?.kind === 'Attribute' && parent.object === n;
+              uses.push({ start: n.start, end: n.end, parens });
             }
           });
         }
@@ -664,7 +714,7 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
         if (isSoleStmtOnLine(doc.src, assign.start, assign.end, assignBounds)) {
           const edits: Edit[] = [
             { start: assignBounds.lineStart, end: assignBounds.lineEnd, text: '' },
-            ...uses.map((u) => ({ start: u.start, end: u.end, text: rhs })),
+            ...uses.map((u) => ({ start: u.start, end: u.end, text: u.parens ? `(${rhs})` : rhs })),
           ];
           out.push({ title: `Inline variable '${leaf.name}'`, kind: 'refactor.rewrite', edits });
         }

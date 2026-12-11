@@ -334,19 +334,36 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
   let wsCheckTimer: ReturnType<typeof setTimeout> | undefined;
   let wsCheckGen = 0;
   const runWorkspaceDiagnostics = async (): Promise<void> => {
-    const cfg = vscode.workspace.getConfiguration('openpython.diagnostics');
-    if (!cfg.get<boolean>('enable', true) || cfg.get<string>('scope', 'open') !== 'workspace') {
-      return;
-    }
     const gen = ++wsCheckGen;
-    const exclude = cfg.get<string[]>('exclude', []).map(globToRegExp);
     const openUris = new Set(vscode.workspace.textDocuments.map((d) => d.uri.toString()));
     const uris = [...index.files.keys()].filter((u) => !workspace.isExternal(u) && !openUris.has(u));
+    const folderCfgCache = new Map<string, { enabled: boolean; exclude: RegExp[]; problems: boolean; overrides: Record<string, string> }>();
+    const cfgForUri = (uri: vscode.Uri) => {
+      const folderKey = vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() ?? '';
+      let entry = folderCfgCache.get(folderKey);
+      if (!entry) {
+        const cfg = vscode.workspace.getConfiguration('openpython.diagnostics', uri);
+        entry = {
+          enabled: cfg.get<boolean>('enable', true) && cfg.get<string>('scope', 'open') === 'workspace',
+          exclude: cfg.get<string[]>('exclude', []).map(globToRegExp),
+          problems: cfg.get<boolean>('problems', true),
+          overrides: cfg.get<Record<string, string>>('severity', {}),
+        };
+        folderCfgCache.set(folderKey, entry);
+      }
+      return entry;
+    };
+    let anyWorkspaceScope = false;
     let sliceStart = performance.now();
     for (const uriStr of uris) {
       if (gen !== wsCheckGen) return;
       const uri = vscode.Uri.parse(uriStr);
-      if (isTemplatePath(uri) || matchesAny(vscode.workspace.asRelativePath(uri, false), exclude)) {
+      const cfg = cfgForUri(uri);
+      if (!cfg.enabled) {
+        continue;
+      }
+      anyWorkspaceScope = true;
+      if (isTemplatePath(uri) || matchesAny(vscode.workspace.asRelativePath(uri, false), cfg.exclude)) {
         diagnostics.delete(uri);
         continue;
       }
@@ -376,10 +393,9 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
             items.push(d);
           }
         }
-        if (cfg.get<boolean>('problems', true)) {
-          const overrides = cfg.get<Record<string, string>>('severity', {});
+        if (cfg.problems) {
           for (const p of runChecks(doc, service)) {
-            const sevSetting = overrides[p.code];
+            const sevSetting = cfg.overrides[p.code];
             if (sevSetting === 'off') continue;
             const severity = sevSetting && sevSetting in SEVERITIES
               ? SEVERITIES[sevSetting as keyof typeof SEVERITIES]
@@ -392,13 +408,16 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
           }
         }
       }
-      diagnostics.set(uri, items);
+      // Do not overwrite diagnostics if the file was opened in an editor during the async loop.
+      if (!vscode.workspace.textDocuments.some((d) => d.uri.toString() === uriStr)) {
+        diagnostics.set(uri, items);
+      }
       if (performance.now() - sliceStart >= WORKSPACE_CHECK_SLICE_MS) {
         await new Promise((r) => setTimeout(r, 0));
         sliceStart = performance.now();
       }
     }
-    if (gen === wsCheckGen) {
+    if (gen === wsCheckGen && anyWorkspaceScope) {
       const liveOpen = new Set(vscode.workspace.textDocuments.map((d) => d.uri.toString()));
       const stale: vscode.Uri[] = [];
       diagnostics.forEach((uri) => {
@@ -523,6 +542,14 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     lensCts?.dispose();
     lensCts = undefined;
     clearTimeout(lensRefreshTimer);
+    const lensCfg = vscode.workspace.getConfiguration('openpython.codeLens');
+    if (
+      !lensCfg.get<boolean>('references', true)
+      && !lensCfg.get<boolean>('implementations', true)
+      && !lensCfg.get<boolean>('overrides', true)
+    ) {
+      return;
+    }
     lensRefreshTimer = setTimeout(() => codeLensEmitter.fire(), LENS_REFRESH_DELAY_MS);
   };
 
@@ -1028,12 +1055,14 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     }),
 
     vscode.languages.registerCallHierarchyProvider(SELECTOR, {
-      prepareCallHierarchy(document, position) {
+      async prepareCallHierarchy(document, position) {
         const doc = workspace.doc(document);
         const sym = service.resolve(doc, document.offsetAt(position))?.syms.find(
           (s) => s.kind === 'function' || s.kind === 'method' || s.kind === 'class',
         );
-        return sym ? callItem(doc, sym) : undefined;
+        if (!sym) return undefined;
+        const targetText = sym.uri === doc.uri ? doc : await workspace.textAt(sym.uri);
+        return targetText ? callItemForSym(targetText, sym) : undefined;
       },
       async provideCallHierarchyOutgoingCalls(item) {
         const sym = callables.get(item);

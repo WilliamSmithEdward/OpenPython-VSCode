@@ -559,12 +559,24 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
             });
           }
           break;
-        case 'Import':
+        case 'Import': {
+          const before = info.imports.length;
           analyzeImport(stmt);
+          for (let i = before; i < info.imports.length; i++) {
+            const existing = info.symbolsByName.get(info.imports[i].local);
+            if (existing) existing.isRedefined = true;
+          }
           break;
-        case 'ImportFrom':
+        }
+        case 'ImportFrom': {
+          const before = info.imports.length;
           analyzeImportFrom(stmt);
+          for (let i = before; i < info.imports.length; i++) {
+            const existing = info.symbolsByName.get(info.imports[i].local);
+            if (existing) existing.isRedefined = true;
+          }
           break;
+        }
         case 'If': {
           let cur: Stmt | undefined = stmt;
           while (cur?.kind === 'If') {
@@ -585,14 +597,26 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
           analyzeTopLevel(stmt.finalbody, true);
           break;
         case 'AnnAssign':
-          if (stmt.target.kind === 'Name' && (!conditional || !info.symbolsByName.has(stmt.target.name))) {
-            addTopVar(stmt.target, stmt.start, stmt.end, stmt.annotation, stmt.value);
+          if (stmt.target.kind === 'Name') {
+            const existing = info.symbolsByName.get(stmt.target.name);
+            if (existing) {
+              existing.isRedefined = true;
+            }
+            if (!conditional || !existing) {
+              addTopVar(stmt.target, stmt.start, stmt.end, stmt.annotation, stmt.value);
+            }
           }
           break;
         case 'Assign':
           for (const t of stmt.targets) {
-            if (t.kind === 'Name' && (!conditional || !info.symbolsByName.has(t.name))) {
-              addTopVar(t, stmt.start, stmt.end, undefined, stmt.value);
+            if (t.kind === 'Name') {
+              const existing = info.symbolsByName.get(t.name);
+              if (existing) {
+                existing.isRedefined = true;
+              }
+              if (!conditional || !existing) {
+                addTopVar(t, stmt.start, stmt.end, undefined, stmt.value);
+              }
             }
           }
           break;

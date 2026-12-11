@@ -730,3 +730,148 @@ describe('pass-5 bug & perf regressions', () => {
     ]);
   });
 });
+
+describe('pass-7 bug & perf regressions', () => {
+  it('preserves parameter and local identity in references when reassigned', () => {
+    const src = [
+      'def f(x: int):',
+      '    y = x + 1',
+      '    x = 2',
+      '    return x',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const fromParam = service.resolve(doc, src.indexOf('x: int'))!;
+    const fromReturn = service.resolve(doc, src.lastIndexOf('x'))!;
+    expect(service.references(doc, fromParam).length).toBe(4);
+    expect(service.references(doc, fromReturn).length).toBe(4);
+  });
+
+  it('Inline variable parenthesizes int attribute targets, skips match captures, and handles multi-clause comprehensions', () => {
+    const { docs, index, service } = makeEnv({
+      'file:///int.py': 'def f():\n    x = 1\n    return x.bit_length()\n',
+      'file:///match.py': 'def f(v):\n    x = 1\n    match v:\n        case x:\n            return x\n',
+      'file:///comp.py': 'def f(items):\n    x = [1, 2]\n    return [x for a in items for x in x]\n',
+    });
+
+    const intDoc = docs.get('file:///int.py')!;
+    const intAct = codeActions(intDoc, { start: intDoc.src.indexOf('x = 1'), end: intDoc.src.indexOf('x = 1') + 1 }, check(intDoc, service), index)
+      .find((a) => a.title.startsWith('Inline variable'));
+    expect(intAct).toBeDefined();
+    expect(intAct!.edits.some((e) => e.text === '(1)')).toBe(true);
+
+    const matchDoc = docs.get('file:///match.py')!;
+    const matchAct = codeActions(matchDoc, { start: matchDoc.src.indexOf('x = 1'), end: matchDoc.src.indexOf('x = 1') + 1 }, check(matchDoc, service), index)
+      .find((a) => a.title.startsWith('Inline variable'));
+    expect(matchAct).toBeUndefined();
+
+    const compDoc = docs.get('file:///comp.py')!;
+    const compAct = codeActions(compDoc, { start: compDoc.src.indexOf('x = [1, 2]'), end: compDoc.src.indexOf('x = [1, 2]') + 1 }, check(compDoc, service), index)
+      .find((a) => a.title.startsWith('Inline variable'));
+    expect(compAct).toBeDefined();
+    // Should replace the second clause's `in x` iterable without touching the shadowed element `x`.
+    expect(compAct!.edits.filter((e) => e.text === '[1, 2]').length).toBe(1);
+  });
+
+  it('Extract to variable rejects inline compound statements, and Extract to function handles async and rejects return', () => {
+    const { docs, index, service } = makeEnv({
+      'file:///inline.py': 'def f(cond, a, b):\n    if cond: return a + b\n',
+      'file:///async.py': 'async def f(x):\n    await work(x)\n    print(x)\n    return x\n',
+      'file:///ret.py': 'def f(flag):\n    if flag:\n        return 1\n    return 2\n',
+    });
+
+    const inlineDoc = docs.get('file:///inline.py')!;
+    const exprStart = inlineDoc.src.indexOf('a + b');
+    expect(codeActions(inlineDoc, { start: exprStart, end: exprStart + 5 }, check(inlineDoc, service), index)
+      .some((a) => a.title === 'Extract to variable')).toBe(false);
+
+    const asyncDoc = docs.get('file:///async.py')!;
+    const awaitStart = asyncDoc.src.indexOf('await work(x)');
+    const printEnd = asyncDoc.src.indexOf('print(x)') + 'print(x)'.length;
+    const asyncAct = codeActions(asyncDoc, { start: awaitStart, end: printEnd }, check(asyncDoc, service), index)
+      .find((a) => a.title === 'Extract to function');
+    expect(asyncAct).toBeDefined();
+    expect(asyncAct!.edits[0].text).toContain('async def extracted');
+    expect(asyncAct!.edits[1].text).toContain('await extracted');
+
+    const retDoc = docs.get('file:///ret.py')!;
+    const ifStart = retDoc.src.indexOf('if flag:');
+    const ifEnd = retDoc.src.indexOf('return 1') + 'return 1'.length;
+    expect(codeActions(retDoc, { start: ifStart, end: ifEnd }, check(retDoc, service), index)
+      .some((a) => a.title === 'Extract to function')).toBe(false);
+  });
+
+  it('marks top-level functions reassigned via Assign/partial as redefined to avoid false arity errors', () => {
+    const src = [
+      'from functools import partial',
+      'def add(a, b):',
+      '    return a + b',
+      'add = partial(add, 1)',
+      'add(2)',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const problems = check(docs.get('file:///a.py')!, service);
+    expect(problems.filter((p) => p.code === 'too-few-arguments' || p.code === 'too-many-arguments')).toEqual([]);
+  });
+
+  it('preserves generic arguments on is-not-None narrowing and does not leak assert narrowing out of if blocks', () => {
+    const src = [
+      'class User:',
+      '    def greet(self) -> str: ...',
+      'def f(users: list[User] | None, x: int | str, flag: bool):',
+      '    if users is not None:',
+      '        u = users[0]',
+      '        u.greet()',
+      '    if flag:',
+      '        assert isinstance(x, str)',
+      '    return x',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const greetOff = src.indexOf('greet()');
+    expect(service.resolve(doc, greetOff)?.syms[0]?.name).toBe('greet');
+
+    const retXOff = src.indexOf('return x') + 'return '.length;
+    expect(service.resolve(doc, retXOff)?.local?.type).toBe('int | str');
+  });
+
+  it('does not flag duplicate-key on PEP 750 t-strings or implicitly concatenated string keys', () => {
+    const src = 'd1 = {t"a": 1, "a": 2}\nd2 = {t"a": 1, t"a": 2}\nd3 = {\'a""b\': 1, "a" "b": 2}\n';
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    expect(check(docs.get('file:///a.py')!, service).filter((p) => p.code === 'duplicate-key')).toEqual([]);
+  });
+
+  it('compileErrors allows await in generator expressions and flags async-for outside async, async-gen return value, bad call arg order, and late __future__', () => {
+    expect(compileErrors(openDoc('file:///g.py', 'def f(xs):\n    return (await x for x in xs)\n', 'g', false).module)).toEqual([]);
+    expect(compileErrors(openDoc('file:///af.py', 'def f(xs):\n    return [x async for x in xs]\n', 'af', false).module).length).toBeGreaterThan(0);
+    expect(compileErrors(openDoc('file:///ag.py', 'async def f():\n    yield 1\n    return 2\n', 'ag', false).module).length).toBeGreaterThan(0);
+    expect(compileErrors(openDoc('file:///ca.py', 'f(a=1, 2)\nf(**d, *xs)\n', 'ca', false).module).length).toBe(2);
+    expect(compileErrors(openDoc('file:///fu.py', 'x = 1\nfrom __future__ import annotations\n', 'fu', false).module).length).toBe(1);
+  });
+
+  it('format keeps unary sign tight after match subject', () => {
+    const src = 'match -1:\n    case -1:\n        pass\n';
+    expect(format(src)).toEqual([]);
+  });
+
+  it('codeActions emits a single Remove unused imports quick fix and inlayHints skips non-exhaustive return types', () => {
+    const { docs, index, service } = makeEnv({
+      'file:///imp.py': 'import os\nimport sys\nprint(1)\n',
+      'file:///ret.py': 'def find(flag: bool):\n    if flag:\n        return 42\n',
+    });
+    const impDoc = docs.get('file:///imp.py')!;
+    const acts = codeActions(impDoc, { start: 0, end: impDoc.src.length }, check(impDoc, service), index);
+    expect(acts.filter((a) => a.title === 'Remove unused imports').length).toBe(1);
+
+    const retDoc = docs.get('file:///ret.py')!;
+    const hints = service.inlayHints(retDoc, { start: 0, end: retDoc.src.length }, {
+      parameterNames: 'none',
+      variableTypes: false,
+      returnTypes: true,
+    });
+    expect(hints).toEqual([]);
+  });
+});

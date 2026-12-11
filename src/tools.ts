@@ -158,6 +158,9 @@ interface Ran {
 }
 
 function run(command: string[], args: string[], cwd: string, input: string | undefined, token?: vscode.CancellationToken): Promise<Ran> {
+  if (token?.isCancellationRequested) {
+    return Promise.resolve({ stdout: '', stderr: '', code: null });
+  }
   return new Promise((resolve) => {
     const child = spawn(command[0], [...command.slice(1), ...args], { cwd, windowsHide: true });
     const out: Buffer[] = [];
@@ -286,6 +289,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
       return undefined;
     }
     const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+    const version = document.version;
     const src = document.getText();
     if (!folder) {
       return undefined; // Fall back to built-in formatter for untitled/standalone files.
@@ -303,6 +307,9 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
       args.splice(args.length - 1, 0, '--range', rangeSpec);
     }
     const ran = await run(cmd, args, folder.uri.fsPath, src, token);
+    if (token?.isCancellationRequested || document.version !== version) {
+      return [];
+    }
     if (ran.failed || ran.code !== 0) {
       log.warn(`${tool.name} format failed: ${ran.failed ?? ran.stderr.trim()}`);
       return [];

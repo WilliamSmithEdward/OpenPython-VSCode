@@ -90,9 +90,14 @@ export class Workspace implements vscode.Disposable {
 
   constructor(private readonly stubsFolder: vscode.Uri, private readonly log: vscode.LogOutputChannel) {
     const watcher = vscode.workspace.createFileSystemWatcher('**/*.{py,pyi}');
+    let changeTimer: ReturnType<typeof setTimeout> | undefined;
+    const fireChangedSoon = (): void => {
+      clearTimeout(changeTimer);
+      changeTimer = setTimeout(() => this.changed.fire(), 150);
+    };
     const fromDisk = (uri: vscode.Uri): void => {
       if (!this.open.has(uri.toString()) && this.isIndexable(uri) && !this.excluded(uri)) {
-        void this.indexFile(uri, this.moduleNameFor(uri), this.maxFileSize(uri)).then(() => this.changed.fire());
+        void this.indexFile(uri, this.moduleNameFor(uri), this.maxFileSize(uri)).then(fireChangedSoon);
       }
     };
 
@@ -130,7 +135,7 @@ export class Workspace implements vscode.Disposable {
           if (stat && stat.type & vscode.FileType.Directory) {
             const maxSize = this.maxFileSize(uri);
             const files = (await vscode.workspace.findFiles(new vscode.RelativePattern(uri, '**/*.{py,pyi}'), this.excludeGlob()))
-              .filter((file) => !this.open.has(file.toString()));
+              .filter((file) => !this.open.has(file.toString()) && !this.index.files.has(file.toString()));
             for (let i = 0; i < files.length; i += BATCH) {
               await Promise.all(files.slice(i, i + BATCH).map((f) => this.indexFile(f, this.moduleNameFor(f), maxSize)));
             }
@@ -151,23 +156,24 @@ export class Workspace implements vscode.Disposable {
     };
 
     const isNoisePath = (p: string): boolean => /\/(?:\.git|node_modules|__pycache__|\.venv|venv|\.pytest_cache|\.mypy_cache|\.ruff_cache)(?:\/|$)/i.test(p);
+    const isNonDirFile = (p: string): boolean => /\.(?:pyi?|json|js|ts|tsx|jsx|md|txt|log|map|css|html|xml|yml|yaml|toml|lock|png|jpg|jpeg|gif|svg|ico|pyc|pyo|whl|zip|tar|gz)$/i.test(p);
 
     const anyWatcher = vscode.workspace.createFileSystemWatcher('**', false, true, false);
     this.disposables.push(
       anyWatcher,
       anyWatcher.onDidCreate((uri) => {
-        if (!/\.pyi?$/i.test(uri.path) && !isNoisePath(uri.path) && !this.excluded(uri)) {
+        if (!isNonDirFile(uri.path) && !isNoisePath(uri.path) && !this.excluded(uri)) {
           created.add(uri.toString());
           later();
         }
       }),
       anyWatcher.onDidDelete((uri) => {
-        if (!/\.pyi?$/i.test(uri.path) && !isNoisePath(uri.path)) {
+        if (!isNonDirFile(uri.path) && !isNoisePath(uri.path)) {
           deleted.add(uri.toString());
           later();
         }
       }),
-      { dispose: () => clearTimeout(settle) },
+      { dispose: () => { clearTimeout(settle); clearTimeout(changeTimer); } },
       watcher,
       watcher.onDidCreate(fromDisk),
       watcher.onDidChange(fromDisk),
@@ -348,13 +354,18 @@ export class Workspace implements vscode.Disposable {
 
     for (let i = 0; i < uris.length && !token?.isCancellationRequested; i += BATCH) {
       await Promise.all(uris.slice(i, i + BATCH).map(async (uri) => {
+        if (token?.isCancellationRequested) return;
         const document = open.get(uri);
         try {
           const src = document ? document.getText() : decoder.decode(await this.bytes(vscode.Uri.parse(uri)));
+          if (token?.isCancellationRequested) return;
           const lower = src.toLowerCase();
           if (wanted.some((name) => lower.includes(name))) {
             const parsedUri = vscode.Uri.parse(uri);
-            visit(document && !document.isClosed ? this.doc(document) : openDoc(uri, src, this.moduleNameFor(parsedUri), uri.endsWith('.pyi')));
+            const doc = document && !document.isClosed ? this.doc(document) : openDoc(uri, src, this.moduleNameFor(parsedUri), uri.endsWith('.pyi'));
+            if (!token?.isCancellationRequested) {
+              visit(doc);
+            }
           }
         } catch (error) {
           this.log.debug(`Not searched: ${uri}: ${String(error)}`);
