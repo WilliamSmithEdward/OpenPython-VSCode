@@ -228,6 +228,14 @@ export function lex(src: string): LexResult {
             i += 3;
             continue;
           }
+          // Skip `\N{UNICODE NAME}` escapes in non-raw formatted strings so `{` does not open a field.
+          if (formatted && !prefix.toLowerCase().includes('r') && next === 'N' && src[i + 2] === '{') {
+            const closeBrace = src.indexOf('}', i + 3);
+            if (closeBrace >= 0) {
+              i = closeBrace + 1;
+              continue;
+            }
+          }
           // Only quotes, backslashes, and newlines are escaped; `\{` in an f-string still starts `{` / `{{`.
           if (next === '\\' || next === quote || next === '\n' || next === '\r') {
             i += 2;

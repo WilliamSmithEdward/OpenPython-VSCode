@@ -689,6 +689,27 @@ export class Service {
     return [];
   }
 
+  private pathForNode(ancestors: readonly Node[], node: Node): readonly Node[] {
+    return ancestors.some((n) => n.kind === 'Comprehension' || n.kind === 'Lambda')
+      ? [...ancestors, node]
+      : ancestors;
+  }
+
+  /** Qualifies class names in a cross-module symbol's type string against its defining file. */
+  private qualifySymType(doc: Doc, sym: Sym): string | undefined {
+    if (!sym.type) return undefined;
+    if (sym.uri === doc.uri) return sym.type;
+    const defFile = this.index.files.get(sym.uri);
+    if (!defFile) return sym.type;
+    return sym.type.replace(/(?<![.\w])([A-Za-z_]\w*)(?!\s*=)/g, (tok) => {
+      if (tok === 'None' || tok === 'Any' || tok === 'Self' || tok === 'Optional' || tok === 'Union') {
+        return tok;
+      }
+      const fqn = this.index.resolveClassName(defFile, tok);
+      return fqn && !fqn.startsWith('builtins.') ? fqn : tok;
+    });
+  }
+
   /** Infers the type string (e.g. `str`, `User`, `list[int]`) of an expression. */
   inferExprType(doc: Doc, expr: Expr, path: readonly Node[], locals?: Map<string, LocalBinding>): string | undefined {
     switch (expr.kind) {
@@ -723,7 +744,7 @@ export class Service {
         if (sym.kind === 'class') {
           return sym.fqn;
         }
-        return sym.type;
+        return this.qualifySymType(doc, sym);
       }
       case 'Subscript': {
         const containerType = this.inferExprType(doc, expr.object, path, locals);
@@ -755,7 +776,7 @@ export class Service {
           }
           if (sym.container) return sym.container;
         }
-        return sym.type;
+        return this.qualifySymType(doc, sym);
       }
       case 'Attribute': {
         const resolved = this.resolveAttribute(doc, expr, path, locals);
@@ -763,7 +784,7 @@ export class Service {
         if (!sym) {
           return undefined;
         }
-        return sym.kind === 'class' ? sym.fqn : sym.type;
+        return sym.kind === 'class' ? sym.fqn : this.qualifySymType(doc, sym);
       }
       default:
         return undefined;
@@ -864,7 +885,7 @@ export class Service {
     if (!classFqn) {
       return undefined;
     }
-    const member = this.index.members(classFqn).find((m) => m.name === attr.name.name);
+    const member = this.index.member(classFqn, attr.name.name);
     return member ? { syms: [member] } : undefined;
   }
 
@@ -889,9 +910,7 @@ export class Service {
     if (declared) {
       return { syms: [declared] };
     }
-    const lookupPath = ancestors.some((n) => n.kind === 'Comprehension' || n.kind === 'Lambda')
-      ? [...ancestors, node]
-      : ancestors;
+    const lookupPath = this.pathForNode(ancestors, node);
     const { fn, locals } = this.cachedLocals(doc, lookupPath, localsCache);
     if (node.kind === 'Name') {
       const local = locals?.get(node.name);
@@ -1056,7 +1075,7 @@ export class Service {
     // 0. Override method completion right after `def ` inside a class body.
     if (cls) {
       const lineBefore = doc.src.slice(doc.src.lastIndexOf('\n', offset - 1) + 1, offset);
-      if (/^[ \t]+def\s+\w*$/.test(lineBefore)) {
+      if (/^[ \t]+(?:async\s+)?def\s+\w*$/.test(lineBefore)) {
         const clsSym = doc.info.byStart.get(cls.name.start);
         if (clsSym) {
           const ownMethods = new Set((clsSym.members ?? []).map((m) => m.name));
@@ -1068,13 +1087,18 @@ export class Service {
                 seenOv.add(m.name);
                 const params = formatParams(m.params);
                 const ret = m.type ? ` -> ${m.type}` : '';
-                const callArgs = (m.params ?? []).slice(1).filter((p) => !p.star).map((p) => p.name).join(', ');
+                const callArgs = (m.params ?? [])
+                  .slice(m.isStatic ? 0 : 1)
+                  .filter((p) => p.name)
+                  .map((p) => (p.star ? `${p.star}${p.name}` : p.kwOnly ? `${p.name}=${p.name}` : p.name))
+                  .join(', ');
+                const awaitPrefix = m.isAsync ? 'await ' : '';
                 overrides.push({
                   label: m.name,
                   kind: 'method',
                   detail: `override ${base.name}.${m.name}`,
                   sym: m,
-                  insertText: `${m.name}(${params})${ret}:\n    return super().${m.name}(${callArgs})`,
+                  insertText: `${m.name}(${params})${ret}:\n    return ${awaitPrefix}super().${m.name}(${callArgs})`,
                 });
               }
             }
@@ -1157,7 +1181,7 @@ export class Service {
     if (callNode) {
       const calleeSym = this.resolveExpr(doc, callNode.callee, path, locals)?.syms[0];
       const targetSym = calleeSym?.kind === 'class'
-        ? this.index.members(calleeSym.fqn).find((m) => m.name === '__init__')
+        ? this.index.member(calleeSym.fqn, '__init__')
         : calleeSym;
       if (targetSym?.params) {
         const used = new Set(callNode.args.map((a) => a.name?.name).filter(Boolean));
@@ -1232,7 +1256,7 @@ export class Service {
       return undefined;
     }
     const targetSym = calleeSym.kind === 'class'
-      ? this.index.members(calleeSym.fqn).find((m) => m.name === '__init__') ?? calleeSym
+      ? this.index.member(calleeSym.fqn, '__init__') ?? calleeSym
       : calleeSym;
     if (!targetSym.params) {
       return undefined;
@@ -1634,7 +1658,7 @@ export class Service {
           emit(node.start, node.end - node.start, tokenTypeOf(declared), modsOf(declared, false));
           return;
         }
-        const { fn, locals } = this.cachedLocals(doc, ancestors, localsCache);
+        const { fn, locals } = this.cachedLocals(doc, this.pathForNode(ancestors, node), localsCache);
         const local = locals?.get(node.name);
         if (local?.isParam && fn?.name.name.startsWith('test') && !local.type) {
           const fix = this.index.fixture(node.name);
@@ -1655,7 +1679,7 @@ export class Service {
       } else if (node.kind === 'Attribute' && node.name.name) {
         const parent = ancestors[ancestors.length - 1];
         if (parent?.kind !== 'Decorator') {
-          const { locals } = this.cachedLocals(doc, ancestors, localsCache);
+          const { locals } = this.cachedLocals(doc, this.pathForNode(ancestors, node), localsCache);
           const res = this.resolveAttribute(doc, node, ancestors, locals);
           if (res?.syms[0]) {
             emit(node.name.start, node.name.end - node.name.start, tokenTypeOf(res.syms[0]), modsOf(res.syms[0], false));
@@ -1680,10 +1704,10 @@ export class Service {
 
       // 1. Parameter name hints at call sites.
       if (options.parameterNames !== 'none' && node.kind === 'Call' && node.args.length > 0) {
-        const { locals } = this.cachedLocals(doc, ancestors, localsCache);
+        const { locals } = this.cachedLocals(doc, this.pathForNode(ancestors, node), localsCache);
         const calleeSym = this.resolveExpr(doc, node.callee, ancestors, locals)?.syms[0];
         const targetSym = calleeSym?.kind === 'class'
-          ? this.index.members(calleeSym.fqn).find((m) => m.name === '__init__')
+          ? this.index.member(calleeSym.fqn, '__init__')
           : calleeSym;
         if (targetSym?.params) {
           const skipFirst = calleeSym?.kind === 'class' || (targetSym.kind === 'method' && !targetSym.isStatic);
@@ -1830,8 +1854,14 @@ export class Service {
       if (node.end < fnSym.start || node.start > fnSym.end) {
         return false;
       }
+      if ((node.kind === 'FunctionDef' || node.kind === 'ClassDef') && node.name.start !== fnSym.nameStart) {
+        return false;
+      }
+      if (node.kind === 'Decorator') {
+        return false;
+      }
       if (node.kind === 'Call') {
-        const { locals } = this.cachedLocals(doc, ancestors, localsCache);
+        const { locals } = this.cachedLocals(doc, this.pathForNode(ancestors, node), localsCache);
         const callee = this.resolveExpr(doc, node.callee, ancestors, locals)?.syms[0];
         if (callee && (callee.kind === 'function' || callee.kind === 'method' || callee.kind === 'class')) {
           out.push({ caller: fnSym, callee, span: { start: node.callee.start, end: node.callee.end } });
@@ -1858,7 +1888,7 @@ export class Service {
         if (!calleeName || !candidateNames.has(calleeName)) {
           return;
         }
-        const { fn, locals } = this.cachedLocals(doc, ancestors, localsCache);
+        const { fn, locals } = this.cachedLocals(doc, this.pathForNode(ancestors, node), localsCache);
         const callee = this.resolveExpr(doc, node.callee, ancestors, locals)?.syms[0];
         if (callee?.fqn === targetSym.fqn) {
           const caller = fn ? doc.info.byStart.get(fn.name.start) : undefined;

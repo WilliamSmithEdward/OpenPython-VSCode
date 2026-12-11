@@ -18,6 +18,8 @@ export class Index {
   private readonly byShort = new Map<string, Sym[]>();
   /** Cached inherited member list per class FQN. */
   private readonly memberCache = new Map<string, Sym[]>();
+  /** Cached inherited member lookup map per class FQN for O(1) attribute resolution. */
+  private readonly memberMapCache = new Map<string, Map<string, Sym>>();
   /** Cached subtype list per parent class FQN. */
   private children?: Map<string, Sym[]>;
   /** Cached top-level symbols with pre-lowercased names for fast completion search. */
@@ -58,6 +60,7 @@ export class Index {
   set(info: FileInfo): void {
     this.delete(info.uri);
     this.memberCache.clear();
+    this.memberMapCache.clear();
     this.children = undefined;
     this.topLevelCache = undefined;
     this.files.set(info.uri, info);
@@ -129,6 +132,7 @@ export class Index {
     }
     this.files.delete(uri);
     this.memberCache.clear();
+    this.memberMapCache.clear();
     this.children = undefined;
     this.topLevelCache = undefined;
 
@@ -209,6 +213,7 @@ export class Index {
     this.fixtureTable.clear();
     this.deprecatedCounts.clear();
     this.memberCache.clear();
+    this.memberMapCache.clear();
     this.children = undefined;
     this.topLevelCache = undefined;
     for (const info of kept) {
@@ -422,6 +427,19 @@ export class Index {
     }
     this.memberCache.set(fqn, out);
     return out;
+  }
+
+  /** O(1) cached lookup of a single inherited or own member on class `fqn`. */
+  member(fqn: string, name: string): Sym | undefined {
+    let map = this.memberMapCache.get(fqn);
+    if (!map) {
+      map = new Map<string, Sym>();
+      for (const m of this.members(fqn)) {
+        map.set(m.name, m);
+      }
+      this.memberMapCache.set(fqn, map);
+    }
+    return map.get(name);
   }
 
   /** Direct subclasses of `fqn`. */

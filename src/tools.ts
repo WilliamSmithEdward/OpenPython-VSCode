@@ -220,9 +220,12 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
       const args = tool.args((files ?? []).map(fromFolder));
       log.info(`> ${[...cmd, ...args].join(' ')}`);
       const ran = await run(cmd, args, folder.uri.fsPath, undefined);
-      const report = ran.failed ? undefined : tool.read(ran.stdout);
+      const abnormal = ran.failed !== undefined
+        || (ran.code !== 0 && ran.code !== 1 && !ran.stdout.trim())
+        || (ran.code !== 0 && !ran.stdout.trim() && ran.stderr.trim().length > 0);
+      const report = abnormal ? undefined : tool.read(ran.stdout);
       if (!report) {
-        log.warn(`${tool.name} gave no report${ran.failed ? `: ${ran.failed}` : ''}. ${ran.stderr.trim()}`);
+        log.warn(`${tool.name} gave no report${ran.failed ? `: ${ran.failed}` : ran.code !== null ? ` (exit ${ran.code})` : ''}. ${ran.stderr.trim()}`);
         return;
       }
       const found = new Map<string, vscode.Diagnostic[]>();

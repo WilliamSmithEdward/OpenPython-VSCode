@@ -527,8 +527,13 @@ export class Workspace implements vscode.Disposable {
       try {
         const openKeys = new Set(this.open.keys());
         this.index.clearNonOpen(openKeys);
-        this.stubs.clear();
-        this.sitePackages.clear();
+        // Preserve external markers for already-open stubs/site-packages files across async discovery.
+        for (const key of [...this.stubs]) {
+          if (!openKeys.has(key)) this.stubs.delete(key);
+        }
+        for (const key of [...this.sitePackages]) {
+          if (!openKeys.has(key)) this.sitePackages.delete(key);
+        }
         for (const key of [...this.words.keys()]) {
           if (!openKeys.has(key)) {
             this.words.delete(key);
