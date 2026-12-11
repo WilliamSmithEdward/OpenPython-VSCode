@@ -29,6 +29,9 @@ function checkParams(params: readonly Param[], errors: SyntaxError[]): void {
       seen.add(param.name.name);
     }
     if (param.star === '*') {
+      if (seenKwArgs) {
+        errors.push({ message: 'Parameter cannot follow **kwargs', start: param.start, end: param.end });
+      }
       if (seenVarArgs) {
         errors.push({ message: 'Duplicate *args parameter in function definition', start: param.start, end: param.end });
       }

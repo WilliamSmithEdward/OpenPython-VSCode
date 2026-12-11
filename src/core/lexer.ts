@@ -50,7 +50,7 @@ export const KEYWORDS = new Set([
 ]);
 
 /** Soft keywords: lexed as NAME, recognized contextually by the parser. */
-export const SOFT_KEYWORDS = new Set(['match', 'case', 'type', '_']);
+export const SOFT_KEYWORDS = new Set(['match', 'case', 'type', 'lazy', '_']);
 
 const THREE_CHAR_OPS = new Set(['...', '//=', '**=', '>>=', '<<=']);
 const TWO_CHAR_OPS = new Set([
@@ -107,7 +107,6 @@ export function lex(src: string): LexResult {
   const scanString = (start: number, quoteStart: number, prefix: string): number => {
     const quote = src[quoteStart];
     const triple = src[quoteStart + 1] === quote && src[quoteStart + 2] === quote;
-    const raw = prefix.toLowerCase().includes('r');
     const formatted = prefix.toLowerCase().includes('f') || prefix.toLowerCase().includes('t');
     let i = quoteStart + (triple ? 3 : 1);
     const braceKinds: ('field' | 'spec' | 'dict')[] = [];
@@ -178,7 +177,7 @@ export function lex(src: string): LexResult {
           i++;
           continue;
         }
-        if (topKind === 'field' && innerParenDepth === 0 && ch === ':' && src[i + 1] !== '=') {
+        if (topKind === 'field' && innerParenDepth === 0 && ch === ':') {
           braceKinds[braceKinds.length - 1] = 'spec';
           i++;
           continue;
@@ -244,10 +243,6 @@ export function lex(src: string): LexResult {
         } else {
           return i + 1;
         }
-      }
-      if (raw && ch === '\\' && i + 1 < len) {
-        i += 2;
-        continue;
       }
       i++;
     }
@@ -469,26 +464,42 @@ export function lex(src: string): LexResult {
 
     // Operators & delimiters.
     const start = pos;
-    if (pos + 2 < len && THREE_CHAR_OPS.has(src.slice(pos, pos + 3))) {
-      const value = src.slice(pos, pos + 3);
-      pos += 3;
-      tokens.push({ kind: 'OP', value, start, end: pos });
+    if (ch === '(' || ch === '[' || ch === '{') {
+      parenLevel++;
+      pos++;
+      tokens.push({ kind: 'OP', value: ch, start, end: pos });
       continue;
     }
-    if (pos + 1 < len && TWO_CHAR_OPS.has(src.slice(pos, pos + 2))) {
-      const value = src.slice(pos, pos + 2);
-      pos += 2;
-      tokens.push({ kind: 'OP', value, start, end: pos });
-      continue;
-    }
-    if ('()[]{}:,.;@=+-*/%&|^~<>!'.includes(ch)) {
-      if (ch === '(' || ch === '[' || ch === '{') {
-        parenLevel++;
-      } else if (ch === ')' || ch === ']' || ch === '}') {
-        if (parenLevel > 0) {
-          parenLevel--;
-        }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (parenLevel > 0) {
+        parenLevel--;
       }
+      pos++;
+      tokens.push({ kind: 'OP', value: ch, start, end: pos });
+      continue;
+    }
+    if (ch === ',' || ch === ';' || ch === '~') {
+      pos++;
+      tokens.push({ kind: 'OP', value: ch, start, end: pos });
+      continue;
+    }
+    if (pos + 2 < len) {
+      const three = src.slice(pos, pos + 3);
+      if (THREE_CHAR_OPS.has(three)) {
+        pos += 3;
+        tokens.push({ kind: 'OP', value: three, start, end: pos });
+        continue;
+      }
+    }
+    if (pos + 1 < len) {
+      const two = src.slice(pos, pos + 2);
+      if (TWO_CHAR_OPS.has(two)) {
+        pos += 2;
+        tokens.push({ kind: 'OP', value: two, start, end: pos });
+        continue;
+      }
+    }
+    if (':.@=+-*/%&|^<>!'.includes(ch)) {
       pos++;
       tokens.push({ kind: 'OP', value: ch, start, end: pos });
       continue;

@@ -176,10 +176,18 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
         child.on('close', () => {
           cancel.dispose();
           if (token.isCancellationRequested) {
+            void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
             resolve();
             return;
           }
-          void loadProfile(vscode.Uri.file(outFile)).then(resolve, () => resolve());
+          const outUri = vscode.Uri.file(outFile);
+          void loadProfile(outUri)
+            .then(() => vscode.commands.executeCommand('openpython.profile.focus'))
+            .then(() => undefined, () => undefined)
+            .finally(() => {
+              void Promise.resolve(vscode.workspace.fs.delete(outUri)).catch(() => undefined);
+              resolve();
+            });
         });
         child.on('error', () => {
           cancel.dispose();
@@ -197,6 +205,9 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
       hot,
       vscode.window.registerTreeDataProvider('openpython.profile', provider),
       vscode.window.onDidChangeVisibleTextEditors(markAll),
+      vscode.workspace.onDidCloseTextDocument((doc) => {
+        shown.delete(doc.uri.toString());
+      }),
       vscode.commands.registerCommand('openpython.profileFile', profileFile),
       vscode.commands.registerCommand('openpython.openProfile', async (uri?: vscode.Uri) => {
         const target = uri ?? (await vscode.window.showOpenDialog({ filters: { 'OpenPython Profile': ['json'] } }))?.[0];

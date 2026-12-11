@@ -327,7 +327,9 @@ function readState(scope: 'workspace' | 'user'): { values: Record<string, unknow
         ? (inspected?.workspaceFolderValue ?? inspected?.workspaceValue ?? inspected?.globalValue ?? item.defaultValue)
         : (inspected?.globalValue ?? item.defaultValue);
       values[item.key] = val;
-      modified[item.key] = JSON.stringify(val) !== JSON.stringify(item.defaultValue);
+      modified[item.key] = scope === 'workspace'
+        ? (inspected?.workspaceFolderValue !== undefined || inspected?.workspaceValue !== undefined)
+        : (inspected?.globalValue !== undefined);
     }
   }
   return { values, modified };
@@ -766,6 +768,7 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
           } else if (item.type === 'string' || item.type === 'number') {
             const input = document.createElement('input');
             input.className = 'text-input';
+            input.dataset.settingKey = item.key;
             input.type = item.type === 'number' ? 'number' : 'text';
             if (item.min !== undefined) input.min = String(item.min);
             if (item.placeholder) input.placeholder = item.placeholder;
@@ -934,8 +937,27 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
 
     window.addEventListener('message', (event) => {
       if (event.data?.type === 'state') {
+        const active = document.activeElement;
+        const activeKey = active instanceof HTMLInputElement ? active.dataset.settingKey : undefined;
+        const selStart = active instanceof HTMLInputElement ? active.selectionStart : null;
+        const selEnd = active instanceof HTMLInputElement ? active.selectionEnd : null;
+        const activeVal = active instanceof HTMLInputElement ? active.value : undefined;
         state = event.data.state;
+        // Skip full DOM rebuild while the user is actively typing in a text/number input.
+        if (activeKey && active instanceof HTMLInputElement && document.contains(active)) {
+          return;
+        }
         render();
+        if (activeKey) {
+          const restored = document.querySelector('input[data-setting-key="' + activeKey + '"]');
+          if (restored instanceof HTMLInputElement) {
+            if (activeVal !== undefined) restored.value = activeVal;
+            restored.focus();
+            if (selStart !== null && selEnd !== null && restored.type === 'text') {
+              restored.setSelectionRange(selStart, selEnd);
+            }
+          }
+        }
       }
     });
 
@@ -971,32 +993,50 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
     panel.webview.html = buildHtml(nonce, hasWorkspace);
 
     panel.webview.onDidReceiveMessage(async (msg: { type: string; scope?: 'workspace' | 'user'; key?: string; value?: unknown }) => {
-      if (msg.scope) {
-        currentScope = msg.scope;
-      }
-      if (msg.type === 'load') {
+      try {
+        if (msg.scope) {
+          currentScope = msg.scope;
+        }
+        if (msg.type === 'load') {
+          postState();
+        } else if (msg.type === 'update' && msg.key) {
+          const folder = currentScope === 'workspace' ? activeFolder() : undefined;
+          const target = folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global;
+          const cfg = vscode.workspace.getConfiguration('openpython', folder?.uri);
+          try {
+            await cfg.update(msg.key, msg.value, target);
+          } catch {
+            if (folder) {
+              await cfg.update(msg.key, msg.value, vscode.ConfigurationTarget.Workspace);
+            }
+          }
+        } else if (msg.type === 'reset' && msg.key) {
+          const folder = currentScope === 'workspace' ? activeFolder() : undefined;
+          const target = folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global;
+          const cfg = vscode.workspace.getConfiguration('openpython', folder?.uri);
+          try {
+            await cfg.update(msg.key, undefined, target);
+          } catch {
+            if (folder) {
+              await cfg.update(msg.key, undefined, vscode.ConfigurationTarget.Workspace);
+            }
+          }
+          postState();
+        } else if (msg.type === 'openJson') {
+          await vscode.commands.executeCommand(
+            currentScope === 'workspace' && activeFolder()
+              ? 'workbench.action.openWorkspaceSettingsFile'
+              : 'workbench.action.openSettingsJson',
+          );
+        } else if (msg.type === 'selectInterpreter') {
+          await vscode.commands.executeCommand('openpython.selectInterpreter');
+          postState();
+        } else if (msg.type === 'copyKey' && msg.key) {
+          await vscode.env.clipboard.writeText(msg.key);
+        }
+      } catch (err) {
+        void vscode.window.showErrorMessage(vscode.l10n.t('Failed to update setting: {0}', String(err)));
         postState();
-      } else if (msg.type === 'update' && msg.key) {
-        const folder = currentScope === 'workspace' ? activeFolder() : undefined;
-        const target = folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global;
-        await vscode.workspace.getConfiguration('openpython', folder?.uri).update(msg.key, msg.value, target);
-        postState();
-      } else if (msg.type === 'reset' && msg.key) {
-        const folder = currentScope === 'workspace' ? activeFolder() : undefined;
-        const target = folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global;
-        await vscode.workspace.getConfiguration('openpython', folder?.uri).update(msg.key, undefined, target);
-        postState();
-      } else if (msg.type === 'openJson') {
-        await vscode.commands.executeCommand(
-          currentScope === 'workspace' && activeFolder()
-            ? 'workbench.action.openWorkspaceSettingsFile'
-            : 'workbench.action.openSettingsJson',
-        );
-      } else if (msg.type === 'selectInterpreter') {
-        await vscode.commands.executeCommand('openpython.selectInterpreter');
-        postState();
-      } else if (msg.type === 'copyKey' && msg.key) {
-        await vscode.env.clipboard.writeText(msg.key);
       }
     });
 
@@ -1008,6 +1048,7 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
   return {
     isOpen: () => panel !== undefined,
     disposables: [
+      { dispose: () => { panel?.dispose(); panel = undefined; } },
       vscode.commands.registerCommand('openpython.openSettings', open),
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (panel && e.affectsConfiguration('openpython')) {

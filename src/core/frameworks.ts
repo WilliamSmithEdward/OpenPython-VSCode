@@ -57,7 +57,11 @@ function stringLiteralValue(expr: Expr | undefined): string | undefined {
   if (q < 0) return undefined;
   const quote = expr.raw[q];
   const triple = expr.raw[q + 1] === quote && expr.raw[q + 2] === quote;
-  return triple ? expr.raw.slice(q + 3, -3) : expr.raw.slice(q + 1, -1);
+  const delim = triple ? quote.repeat(3) : quote;
+  if (expr.raw.length < q + delim.length * 2 || !expr.raw.endsWith(delim)) {
+    return undefined;
+  }
+  return expr.raw.slice(q + delim.length, -delim.length);
 }
 
 /** Infers the Python attribute type of a Django `models.<Field>(...)` assignment RHS. */
@@ -71,7 +75,8 @@ export function djangoFieldType(value: Expr | undefined, src: string): string | 
     return undefined;
   }
   if (fieldName === 'ForeignKey' || fieldName === 'OneToOneField') {
-    const firstArg = value.args[0]?.value;
+    const firstArg = value.args.find((a) => a.name?.name === 'to')?.value
+      ?? value.args.find((a) => !a.name)?.value;
     if (!firstArg) return 'object';
     if (firstArg.kind === 'Name' || firstArg.kind === 'Attribute') {
       return src.slice(firstArg.start, firstArg.end).trim();
@@ -109,7 +114,8 @@ export function extractFrameworkKeys(mod: Module): FrameworkKeyUse[] {
         if (dec.expr.kind === 'Call' && dec.expr.callee.kind === 'Attribute') {
           const method = dec.expr.callee.name.name;
           if (HTTP_METHODS.has(method)) {
-            const pathArg = dec.expr.args[0]?.value;
+            const pathArg = dec.expr.args.find((a) => a.name?.name === 'path' || a.name?.name === 'rule')?.value
+              ?? dec.expr.args.find((a) => !a.name)?.value;
             const pathVal = stringLiteralValue(pathArg);
             if (pathArg && pathVal !== undefined) {
               out.push({
@@ -164,12 +170,24 @@ function collectCallKeys(call: Call, out: FrameworkKeyUse[]): void {
   }
 
   // Flask / FastAPI / Django template renders: `render_template("index.html")`, `render(request, "home.html")`
-  if (calleeName === 'render_template' || calleeName === 'get_template' || calleeName === 'TemplateResponse') {
-    const argIdx = calleeName === 'TemplateResponse' ? 1 : 0;
-    const arg = call.args[argIdx]?.value;
+  if (calleeName === 'render_template' || calleeName === 'get_template') {
+    const arg = call.args.find((a) => !a.name)?.value;
     const tpl = stringLiteralValue(arg);
     if (arg && tpl && /\.(?:html|htm|j2|jinja2?|txt)$/i.test(tpl)) {
       out.push({ kind: 'template', name: tpl, declares: false, start: arg.start, end: arg.end });
+    }
+  } else if (calleeName === 'TemplateResponse') {
+    const candidates = [
+      call.args.find((a) => a.name?.name === 'name')?.value,
+      call.args[1]?.value,
+      call.args[0]?.value,
+    ];
+    for (const arg of candidates) {
+      const tpl = stringLiteralValue(arg);
+      if (arg && tpl && /\.(?:html|htm|j2|jinja2?|txt)$/i.test(tpl)) {
+        out.push({ kind: 'template', name: tpl, declares: false, start: arg.start, end: arg.end });
+        break;
+      }
     }
   } else if (calleeName === 'render' && call.args.length >= 2) {
     const arg1 = call.args[1]?.value;

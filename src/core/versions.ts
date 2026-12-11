@@ -71,6 +71,9 @@ export function versionErrors(module: Module, target: string): SyntaxError[] {
         if (node.star) {
           requireVer(3, 11, "Exception groups ('except*')", node.start, node.start + 7);
         }
+        if (node.type?.kind === 'Tuple' && !node.type.paren) {
+          requireVer(3, 14, 'Unparenthesized except types (PEP 758)', node.type.start, node.type.end);
+        }
         break;
       case 'TypeAlias':
         requireVer(3, 12, 'type alias statements (PEP 695)', node.start, node.name.end);

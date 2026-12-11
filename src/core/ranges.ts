@@ -24,19 +24,27 @@ export function folds(doc: Doc): FoldRange[] {
       case 'While':
       case 'With':
       case 'Try':
+      case 'ExceptHandler':
       case 'Match':
+      case 'MatchCase':
       case 'List':
       case 'Dict':
       case 'Set':
       case 'Tuple':
-      case 'Call':
-        if (src.slice(node.start, node.end).includes('\n')) {
+      case 'Comprehension':
+      case 'Call': {
+        const nl = src.indexOf('\n', node.start);
+        if (nl !== -1 && nl < node.end) {
           out.push({ start: node.start, end: node.end });
         }
         break;
+      }
       case 'Literal':
-        if (node.type === 'str' && src.slice(node.start, node.end).includes('\n')) {
-          out.push({ start: node.start, end: node.end, kind: 'comment' });
+        if (node.type === 'str') {
+          const nl = src.indexOf('\n', node.start);
+          if (nl !== -1 && nl < node.end) {
+            out.push({ start: node.start, end: node.end, kind: 'comment' });
+          }
         }
         break;
     }
@@ -73,14 +81,45 @@ export function folds(doc: Doc): FoldRange[] {
   let blockCount = 0;
   let prevEnd = -1;
 
+  const isFullLineComment = (start: number): boolean => {
+    const prevNl = src.lastIndexOf('\n', start - 1);
+    for (let i = prevNl + 1; i < start; i++) {
+      const ch = src[i];
+      if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const flushBlock = (): void => {
+    if (blockCount >= 2) {
+      out.push({ start: blockStart, end: blockEnd, kind: 'comment' });
+    }
+    blockStart = -1;
+    blockEnd = -1;
+    blockCount = 0;
+    prevEnd = -1;
+  };
+
   for (const c of doc.comments) {
     if (/^#\s*region\b/i.test(c.text)) {
+      flushBlock();
       regionStack.push(c.start);
-    } else if (/^#\s*endregion\b/i.test(c.text)) {
+      continue;
+    }
+    if (/^#\s*endregion\b/i.test(c.text)) {
+      flushBlock();
       const start = regionStack.pop();
       if (start !== undefined) {
         out.push({ start, end: c.end, kind: 'region' });
       }
+      continue;
+    }
+
+    if (!isFullLineComment(c.start)) {
+      flushBlock();
+      continue;
     }
 
     const between = prevEnd >= 0 ? src.slice(prevEnd, c.start) : '';
@@ -89,18 +128,14 @@ export function folds(doc: Doc): FoldRange[] {
       blockEnd = c.end;
       blockCount++;
     } else {
-      if (blockCount >= 2) {
-        out.push({ start: blockStart, end: blockEnd, kind: 'comment' });
-      }
+      flushBlock();
       blockStart = c.start;
       blockEnd = c.end;
       blockCount = 1;
     }
     prevEnd = c.end;
   }
-  if (blockCount >= 2) {
-    out.push({ start: blockStart, end: blockEnd, kind: 'comment' });
-  }
+  flushBlock();
 
   return out;
 }
@@ -121,10 +156,11 @@ export function selections(doc: Doc, offset: number): Span[] {
 
 /** Finds uppercase TODO/FIXME/HACK/XXX/BUG markers inside comments. */
 export function todos(doc: Doc, keywords: readonly string[]): Span[] {
-  if (keywords.length === 0 || doc.comments.length === 0) {
+  const clean = keywords.map((k) => k.trim()).filter(Boolean);
+  if (clean.length === 0 || doc.comments.length === 0) {
     return [];
   }
-  const escaped = keywords.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const escaped = clean.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
   const re = new RegExp(`\\b(?:${escaped})\\b`, 'g');
   const out: Span[] = [];
   for (const comment of doc.comments) {

@@ -48,11 +48,11 @@ export function registerJinja(): vscode.Disposable[] {
 
     vscode.languages.registerCompletionItemProvider(JINJA_SELECTOR, {
       provideCompletionItems(document, position) {
-        if (!isJinjaDocument(document)) return [];
         const lineBefore = document.lineAt(position.line).text.slice(0, position.character);
         if (!/\{%-?\s*\w*$/.test(lineBefore)) {
           return [];
         }
+        if (!isJinjaDocument(document)) return [];
         return JINJA_DIRECTIVES.map((d) => {
           const item = new vscode.CompletionItem(d.name, vscode.CompletionItemKind.Keyword);
           item.insertText = new vscode.SnippetString(d.snippet);

@@ -3,6 +3,7 @@
  * Activity Bar Launchpad view + commands.
  */
 import { execFile } from 'node:child_process';
+import { dirname } from 'node:path';
 import * as vscode from 'vscode';
 import { discoverInterpreterCandidates, parsePythonVersionOutput, type InterpreterCandidate } from './core/interpreters';
 import { counterpartBaseName, starterTestSource } from './core/pytest';
@@ -150,13 +151,13 @@ async function resolveWorkingInterpreter(
   return { executable: fallback, version: undefined };
 }
 
-function runTask(name: string, executable: string, args: string[], folder?: vscode.WorkspaceFolder): Thenable<vscode.TaskExecution> {
+function runTask(name: string, executable: string, args: string[], folder?: vscode.WorkspaceFolder, cwdOverride?: string): Thenable<vscode.TaskExecution> {
   const task = new vscode.Task(
     { type: 'openpython', task: name },
     folder ?? vscode.TaskScope.Workspace,
     name,
     'OpenPython',
-    new vscode.ShellExecution(executable, args, { cwd: folder?.uri.fsPath }),
+    new vscode.ShellExecution(executable, args, { cwd: cwdOverride ?? folder?.uri.fsPath }),
   );
   task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, clear: true };
   return vscode.tasks.executeTask(task);
@@ -299,7 +300,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     const rel = vscode.workspace.asRelativePath(uri, false);
     const exe = pythonExecutable(uri);
     log.info(`Running ${rel} with ${exe}`);
-    await runTask(vscode.l10n.t('Run {0}', rel), exe, [folder ? rel : uri.fsPath], folder);
+    await runTask(vscode.l10n.t('Run {0}', rel), exe, [folder ? rel : uri.fsPath], folder, folder ? undefined : dirname(uri.fsPath));
   };
 
   const startRepl = async (): Promise<void> => {
@@ -307,19 +308,29 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       return;
     }
     const folder = activeFolder();
-    await runTask('Python REPL', pythonExecutable(folder?.uri), [], folder);
+    const exe = pythonExecutable(folder?.uri);
+    const term = vscode.window.createTerminal({
+      name: 'Python REPL',
+      shellPath: exe,
+      cwd: folder?.uri.fsPath,
+    });
+    term.show();
   };
 
   const selectInterpreter = async (): Promise<void> => {
     const folder = activeFolder();
+    const currentExe = pythonExecutable(folder?.uri);
+    const configuredExe = vscode.workspace.getConfiguration('openpython.python', folder?.uri).get<string>('executable', '').trim();
     const enterCustom = '$(folder-opened) ' + vscode.l10n.t('Enter interpreter path...');
-    const picks: { label: string; description?: string; executable?: string }[] = [
+    const resetAuto = '$(refresh) ' + vscode.l10n.t('Auto-detect interpreter');
+    const picks: { label: string; description?: string; executable?: string; action?: 'custom' | 'reset' }[] = [
       ...discoverInterpreters(folder).map((item) => ({
-        label: item.label,
+        label: item.executable === currentExe ? `$(check) ${item.label}` : item.label,
         description: item.executable,
         executable: item.executable,
       })),
-      { label: enterCustom, description: vscode.l10n.t('Browse or enter a custom Python executable') },
+      ...(configuredExe ? [{ label: resetAuto, description: vscode.l10n.t('Clear manual override and auto-detect'), action: 'reset' as const }] : []),
+      { label: enterCustom, description: vscode.l10n.t('Browse or enter a custom Python executable'), action: 'custom' as const },
     ];
     const chosen = await vscode.window.showQuickPick(picks, {
       title: vscode.l10n.t('Select Python Interpreter'),
@@ -328,8 +339,18 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     if (!chosen) {
       return;
     }
+    if (chosen.action === 'reset') {
+      resolvedInterpreters.clear();
+      await vscode.workspace.getConfiguration('openpython.python', folder?.uri).update(
+        'executable',
+        undefined,
+        folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global,
+      );
+      await refreshStatus();
+      return;
+    }
     let executable = chosen.executable;
-    if (!executable) {
+    if (chosen.action === 'custom' || !executable) {
       const picked = await vscode.window.showOpenDialog({
         canSelectMany: false,
         openLabel: vscode.l10n.t('Select Python Interpreter'),
@@ -366,18 +387,32 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     if (!uri) {
       return;
     }
+    const folder = vscode.workspace.getWorkspaceFolder(uri);
     const base = uri.path.split('/').pop() ?? '';
     const { isTest, candidates } = counterpartBaseName(base);
+    const matches: vscode.Uri[] = [];
     for (const name of candidates) {
-      const matches = await vscode.workspace.findFiles(`**/${name}`, '**/{node_modules,.venv,venv,env}/**', 10);
-      if (matches.length > 0) {
-        const doc = await vscode.workspace.openTextDocument(matches[0]);
+      const pattern = folder ? new vscode.RelativePattern(folder, `**/${name}`) : `**/${name}`;
+      const found = await vscode.workspace.findFiles(pattern, '**/{node_modules,.venv,venv,env}/**', 10);
+      matches.push(...found);
+    }
+    if (matches.length === 1) {
+      const doc = await vscode.workspace.openTextDocument(matches[0]);
+      await vscode.window.showTextDocument(doc);
+      return;
+    }
+    if (matches.length > 1) {
+      const picked = await vscode.window.showQuickPick(
+        matches.map((u) => ({ label: vscode.workspace.asRelativePath(u, false), uri: u })),
+        { title: vscode.l10n.t('Select counterpart file') },
+      );
+      if (picked) {
+        const doc = await vscode.workspace.openTextDocument(picked.uri);
         await vscode.window.showTextDocument(doc);
-        return;
       }
+      return;
     }
     if (!isTest) {
-      const folder = vscode.workspace.getWorkspaceFolder(uri);
       if (!folder) return;
       const testFile = vscode.Uri.joinPath(folder.uri, 'tests', candidates[0]);
       const create = vscode.l10n.t('Create Test File');
@@ -392,6 +427,8 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
         const doc = await vscode.workspace.openTextDocument(testFile);
         await vscode.window.showTextDocument(doc);
       }
+    } else {
+      void vscode.window.showInformationMessage(vscode.l10n.t('No source file found for {0}.', base));
     }
   };
 

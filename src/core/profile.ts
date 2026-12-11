@@ -58,7 +58,7 @@ target = os.environ["OPENPYTHON_PROFILE_TARGET"]
 out_file = os.environ["OPENPYTHON_PROFILE_OUT"]
 mode = os.environ.get("OPENPYTHON_PROFILE_MODE", "script")
 extra_args = json.loads(os.environ.get("OPENPYTHON_PROFILE_ARGS", "[]"))
-sys.argv = [target] + extra_args
+sys.argv = (["pytest"] + (extra_args if extra_args else [target])) if mode == "pytest" else ([target] + extra_args)
 pr = cProfile.Profile()
 pr.enable()
 try:
@@ -80,7 +80,7 @@ finally:
             caller_list.append({"name": cn, "calls": c_nc, "inclusiveUs": round(c_ct * 1_000_000, 2)})
         funcs.append({
             "name": funcname,
-            "file": os.path.abspath(filename) if filename and filename != "~" else None,
+            "file": os.path.abspath(filename) if filename and filename != "~" and not (filename.startswith("<") and filename.endswith(">")) else None,
             "line": lineno if lineno > 0 else None,
             "calls": nc,
             "selfUs": round(tt * 1_000_000, 2),

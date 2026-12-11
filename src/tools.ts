@@ -6,7 +6,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import type { Edit } from './core/actions';
 import { openDoc } from './core/service';
@@ -113,6 +113,20 @@ const FORMATTERS: Record<string, Formatter> = {
   },
 };
 
+const pathBinCache = new Map<string, boolean>();
+
+function isOnPath(exe: string): boolean {
+  const cached = pathBinCache.get(exe);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const dirs = (process.env.PATH ?? '').split(sep).filter(Boolean);
+  const found = dirs.some((d) => existsSync(join(d, exe)));
+  pathBinCache.set(exe, found);
+  return found;
+}
+
 function hasAnalyzer(folder: vscode.WorkspaceFolder, tool: Analyzer): boolean {
   const configured = vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('command', '').trim();
   if (configured) {
@@ -120,8 +134,12 @@ function hasAnalyzer(folder: vscode.WorkspaceFolder, tool: Analyzer): boolean {
   }
   const isWin = process.platform === 'win32';
   const exe = isWin ? `${tool.bin}.exe` : tool.bin;
-  const inVenv = ['.venv', 'venv'].some((v) => existsSync(join(folder.uri.fsPath, v, isWin ? 'Scripts' : 'bin', exe)));
-  return inVenv && tool.configs.some((c) => existsSync(join(folder.uri.fsPath, c)));
+  const binDir = isWin ? 'Scripts' : 'bin';
+  const pyExe = vscode.workspace.getConfiguration('openpython.python', folder).get<string>('executable', '').trim();
+  const inCustomVenv = Boolean(pyExe && existsSync(join(resolve(folder.uri.fsPath, pyExe), '..', exe)));
+  const inVenv = inCustomVenv || ['.venv', 'venv', 'env'].some((v) => existsSync(join(folder.uri.fsPath, v, binDir, exe)));
+  const hasConfig = tool.configs.some((c) => existsSync(join(folder.uri.fsPath, c)));
+  return hasConfig && (inVenv || isOnPath(exe));
 }
 
 interface Ran {
@@ -264,8 +282,22 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
   };
 
   const analyseWorkspace = async (): Promise<void> => {
-    for (const folder of vscode.workspace.workspaceFolders ?? []) {
-      await Promise.all(ANALYZERS.map((tool) => analyse(tool, folder)));
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    let ranAny = false;
+    for (const folder of folders) {
+      const active = ANALYZERS.filter((tool) => {
+        const mode = vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('run', 'onSave');
+        return mode !== 'off' && hasAnalyzer(folder, tool);
+      });
+      if (active.length > 0) {
+        ranAny = true;
+        await Promise.all(active.map((tool) => analyse(tool, folder)));
+      }
+    }
+    if (!ranAny) {
+      void vscode.window.showInformationMessage(
+        vscode.l10n.t('No external Python analyzers (Ruff, Mypy, Flake8) were found for this workspace.'),
+      );
     }
   };
 
@@ -284,10 +316,25 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
   });
 
+  const clearPrefix = (col: vscode.DiagnosticCollection, uri: vscode.Uri): void => {
+    const prefix = uri.toString();
+    const slash = prefix.endsWith('/') ? prefix : `${prefix}/`;
+    const stale: vscode.Uri[] = [uri];
+    col.forEach((existing) => {
+      const s = existing.toString();
+      if (s === prefix || s.startsWith(slash)) {
+        stale.push(existing);
+      }
+    });
+    for (const u of stale) {
+      col.delete(u);
+    }
+  };
+
   const deleteSub = vscode.workspace.onDidDeleteFiles((event) => {
     for (const col of collections.values()) {
       for (const uri of event.files) {
-        col.delete(uri);
+        clearPrefix(col, uri);
       }
     }
   });
@@ -295,7 +342,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
   const renameSub = vscode.workspace.onDidRenameFiles((event) => {
     for (const col of collections.values()) {
       for (const { oldUri } of event.files) {
-        col.delete(oldUri);
+        clearPrefix(col, oldUri);
       }
     }
   });

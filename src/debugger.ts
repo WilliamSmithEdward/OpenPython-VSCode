@@ -319,7 +319,7 @@ class PythonDebugSession implements vscode.DebugAdapter {
       OPENPYTHON_SKIP_FILES: JSON.stringify(cfg.skipFiles ?? []),
     };
 
-    this.child = spawn(exe, ['-u', '-c', DEBUGGER_SCRIPT], { cwd, env });
+    this.child = spawn(exe, ['-u', '-c', DEBUGGER_SCRIPT], { cwd, env, windowsHide: true });
     this.child.stdout?.on('data', (d: Buffer) => this.sendEvent('output', { category: 'stdout', output: d.toString('utf8') }));
     this.child.stderr?.on('data', (d: Buffer) => this.sendEvent('output', { category: 'stderr', output: d.toString('utf8') }));
     this.child.on('error', (err) => {
@@ -358,7 +358,13 @@ class PythonDebugSession implements vscode.DebugAdapter {
   }
 
   private onConnect(sock: net.Socket): void {
+    if (this.socket) {
+      sock.destroy();
+      return;
+    }
     this.socket = sock;
+    this.server?.close();
+    this.server = undefined;
     this.buf = '';
     sock.on('error', () => this.cleanup());
     sock.on('close', () => {
@@ -434,18 +440,67 @@ export function registerDebugger(): vscode.Disposable[] {
         const out: vscode.InlineValue[] = [];
         const seen = new Set<string>();
         const endLine = Math.min(viewport.end.line, context.stoppedLocation.end.line);
-        for (let line = viewport.start.line; line <= endLine; line++) {
-          // Strip quoted strings and `# ...` comments so inline values don't pollute comments or literals.
-          const text = document.lineAt(line).text
-            .replace(/(["'])(?:\\.|(?!\1).)*\1/g, (s) => ' '.repeat(s.length))
-            .replace(/#.*$/, '');
-          for (const m of text.matchAll(/\b([a-zA-Z_]\w*)\b/g)) {
+        let inTriple = '';
+        for (let line = 0; line <= endLine; line++) {
+          const raw = document.lineAt(line).text;
+          let sanitized = '';
+          let inQuote = '';
+          for (let i = 0; i < raw.length; i++) {
+            const ch = raw[i];
+            if (inTriple) {
+              if (ch === '\\') {
+                sanitized += '  ';
+                i++;
+              } else if (raw.startsWith(inTriple, i)) {
+                inTriple = '';
+                sanitized += '   ';
+                i += 2;
+              } else {
+                sanitized += ' ';
+              }
+              continue;
+            }
+            if (inQuote) {
+              if (ch === '\\') {
+                sanitized += '  ';
+                i++;
+              } else if (ch === inQuote) {
+                inQuote = '';
+                sanitized += ' ';
+              } else {
+                sanitized += ' ';
+              }
+              continue;
+            }
+            if (ch === '#') {
+              break;
+            }
+            if ((ch === '"' || ch === "'") && raw[i + 1] === ch && raw[i + 2] === ch) {
+              inTriple = ch.repeat(3);
+              sanitized += '   ';
+              i += 2;
+              continue;
+            }
+            if (ch === '"' || ch === "'") {
+              inQuote = ch;
+              sanitized += ' ';
+              continue;
+            }
+            sanitized += ch;
+          }
+          if (line < viewport.start.line) {
+            continue;
+          }
+          for (const m of sanitized.matchAll(/\b([a-zA-Z_]\w*)\b/g)) {
             const name = m[1];
+            const col = m.index ?? 0;
+            if (col > 0 && sanitized[col - 1] === '.') {
+              continue;
+            }
             if (seen.has(name) || KEYWORDS.has(name) || name === 'self' || name === 'cls') {
               continue;
             }
             seen.add(name);
-            const col = m.index ?? 0;
             out.push(new vscode.InlineValueVariableLookup(new vscode.Range(line, col, line, col + name.length), name, false));
           }
         }

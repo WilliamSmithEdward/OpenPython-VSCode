@@ -61,28 +61,70 @@ export interface HoverInfo {
   range: Span;
 }
 
+/** Splits `s` on `sep` only at bracket depth 0 (`[...]`, `(...)`). */
+function splitTopLevel(s: string, sep: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '[' || ch === '(') {
+      depth++;
+    } else if (ch === ']' || ch === ')') {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === sep && depth === 0) {
+      parts.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+
 /**
- * Unwraps common type wrappers (`Optional[T]`, `Annotated[T, ...]`, `Final[T]`,
- * `ClassVar[T]`) and skips `None` in unions (`None | T`) to find the primary class name.
+ * Unwraps common type wrappers (`Optional[T]`, `Union[T, None]`, `Annotated[T, ...]`,
+ * `Final[T]`, `ClassVar[T]`) and skips `None` in unions (`None | T`) to find the primary class name.
  */
 export function unwrapTypeName(raw: string): string {
   let s = raw.trim();
-  for (let depth = 0; depth < 4; depth++) {
-    const wrapped = /^(?:typing\.)?(?:Optional|Annotated|Final|ClassVar)\[(.+)\]$/.exec(s);
+  for (let depth = 0; depth < 6; depth++) {
+    const wrapped = /^(?:typing\.)?(?:Optional|Union|Annotated|Final|ClassVar)\[(.+)\]$/.exec(s);
     if (wrapped) {
-      s = wrapped[1].split(',')[0].trim();
-      continue;
-    }
-    if (s.includes('|')) {
-      const parts = s.split('|').map((p) => p.trim()).filter((p) => p && p !== 'None');
-      if (parts.length > 0) {
-        s = parts[0];
+      const args = splitTopLevel(wrapped[1], ',').map((p) => p.trim()).filter((p) => p && p !== 'None');
+      if (args.length > 0) {
+        s = args[0];
         continue;
       }
     }
+    const unionParts = splitTopLevel(s, '|').map((p) => p.trim()).filter((p) => p && p !== 'None');
+    if (unionParts.length > 0 && unionParts[0] !== s) {
+      s = unionParts[0];
+      continue;
+    }
     break;
   }
-  return s.replace(/\[.*\]$/, '').trim();
+  const bracket = s.indexOf('[');
+  return (bracket >= 0 ? s.slice(0, bracket) : s).trim();
+}
+
+/** Shortens module-qualified class names inside a type string without breaking generics. */
+function shortenType(raw: string): string {
+  return raw.replace(/\b(?:[a-z_]\w*\.)+([A-Za-z_]\w*)/g, '$1');
+}
+
+/** Extracts element/value type argument from generic container types like `list[T]` or `dict[K, V]`. */
+function containerElementType(rawType: string | undefined, forSubscript: boolean): string | undefined {
+  if (!rawType) return undefined;
+  const s = rawType.trim();
+  const m = /^(?:typing\.|collections\.abc\.)?(list|List|set|Set|frozenset|FrozenSet|tuple|Tuple|Sequence|MutableSequence|Iterable|Iterator|Collection|dict|Dict|Mapping|MutableMapping)\[(.+)\]$/.exec(s);
+  if (!m) return undefined;
+  const base = m[1].toLowerCase();
+  const args = splitTopLevel(m[2], ',').map((a) => a.trim()).filter(Boolean);
+  if (args.length === 0) return undefined;
+  if (base === 'dict' || base === 'mapping' || base === 'mutablemapping') {
+    return forSubscript ? args[1] : args[0];
+  }
+  return args[0];
 }
 
 export interface CompletionItemInfo {
@@ -244,20 +286,19 @@ export class Service {
     return this.index.hasDeprecatedName(name);
   }
 
-  /** Enclosing function and class nodes along an AST path. */
-  private enclosing(path: readonly Node[]): { fn?: FunctionDef; cls?: ClassDef } {
-    let fn: FunctionDef | undefined;
+  /** Enclosing function chain (outer-to-inner) and nearest class along an AST path. */
+  private enclosing(path: readonly Node[]): { fn?: FunctionDef; fns: FunctionDef[]; cls?: ClassDef } {
+    const fns: FunctionDef[] = [];
     let cls: ClassDef | undefined;
-    for (let i = path.length - 1; i >= 0; i--) {
+    for (let i = 0; i < path.length; i++) {
       const n = path[i];
-      if (!fn && n.kind === 'FunctionDef') {
-        fn = n;
-      } else if (!cls && n.kind === 'ClassDef') {
+      if (n.kind === 'FunctionDef') {
+        fns.push(n);
+      } else if (n.kind === 'ClassDef') {
         cls = n;
-        break;
       }
     }
-    return { fn, cls };
+    return { fn: fns[fns.length - 1], fns, cls };
   }
 
   /** Computes and caches full-function locals once per `FunctionDef` for file-wide walks. */
@@ -266,21 +307,71 @@ export class Service {
     path: readonly Node[],
     cache: Map<FunctionDef, Map<string, LocalBinding>>,
   ): { fn?: FunctionDef; cls?: ClassDef; locals?: Map<string, LocalBinding> } {
-    const { fn, cls } = this.enclosing(path);
+    const { fn, fns, cls } = this.enclosing(path);
     if (!fn) {
       return { cls };
     }
     let locals = cache.get(fn);
     if (!locals) {
-      locals = this.localsIn(doc, fn, cls, fn.end);
+      locals = this.localsForPath(doc, fns, cls, path, fn.end);
       cache.set(fn, locals);
     }
     return { fn, cls, locals };
   }
 
-  /** Collects local variable bindings visible in `fn` up to `offset`. */
-  private localsIn(doc: Doc, fn: FunctionDef, cls: ClassDef | undefined, offset: number): Map<string, LocalBinding> {
+  /** Collects locals across enclosing functions (for closures) plus lambda/comprehension targets on `path`. */
+  private localsForPath(
+    doc: Doc,
+    fns: readonly FunctionDef[],
+    cls: ClassDef | undefined,
+    path: readonly Node[],
+    offset: number,
+  ): Map<string, LocalBinding> {
     const locals = new Map<string, LocalBinding>();
+    for (let fi = 0; fi < fns.length; fi++) {
+      const fn = fns[fi];
+      const isInnermost = fi === fns.length - 1;
+      const fnCls = fi === 0 ? cls : undefined;
+      const scoped = this.localsIn(doc, fn, fnCls, isInnermost ? offset : fn.end, locals);
+      for (const [k, v] of scoped) {
+        locals.set(k, v);
+      }
+    }
+    for (const n of path) {
+      if (n.kind === 'Lambda') {
+        for (const p of n.params) {
+          if (p.name.name) {
+            locals.set(p.name.name, { name: p.name.name, start: p.name.start, end: p.name.end, isParam: true });
+          }
+        }
+      } else if (n.kind === 'Comprehension') {
+        const addCompTarget = (target: Expr, elemType?: string): void => {
+          if (target.kind === 'Name') {
+            locals.set(target.name, { name: target.name, type: elemType, start: target.start, end: target.end });
+          } else if (target.kind === 'Tuple' || target.kind === 'List') {
+            target.items.forEach((it) => addCompTarget(it));
+          } else if (target.kind === 'Starred') {
+            addCompTarget(target.value);
+          }
+        };
+        for (const cl of n.clauses) {
+          const iterType = this.inferExprType(doc, cl.iter, path, locals);
+          addCompTarget(cl.target, containerElementType(iterType, false));
+        }
+      }
+    }
+    return locals;
+  }
+
+  /** Collects local variable bindings visible in `fn` up to `offset`. */
+  private localsIn(
+    doc: Doc,
+    fn: FunctionDef,
+    cls: ClassDef | undefined,
+    offset: number,
+    outerLocals?: Map<string, LocalBinding>,
+  ): Map<string, LocalBinding> {
+    const locals = new Map<string, LocalBinding>(outerLocals);
     for (let i = 0; i < fn.params.length; i++) {
       const p = fn.params[i];
       if (!p.name.name) {
@@ -309,6 +400,31 @@ export class Service {
 
     const fnPath: Node[] = cls ? [doc.module, cls, fn] : [doc.module, fn];
 
+    const collectWalrus = (expr: Expr): void => {
+      walk(expr, (n) => {
+        if (n.kind === 'Lambda' || n.kind === 'Comprehension') {
+          return false;
+        }
+        if (n.kind === 'NamedExpr') {
+          const t = this.inferExprType(doc, n.value, fnPath, locals);
+          collectTarget(n.target, t);
+        }
+      });
+    };
+
+    const applyNarrowing = (narrowed: readonly { name: string; type: string }[], fallbackStart: number, fallbackEnd: number): void => {
+      for (const n of narrowed) {
+        const prev = locals.get(n.name);
+        locals.set(n.name, {
+          name: n.name,
+          type: n.type,
+          start: prev?.start ?? fallbackStart,
+          end: prev?.end ?? fallbackEnd,
+          isParam: prev?.isParam,
+        });
+      }
+    };
+
     const visitStmts = (stmts: readonly Stmt[]): void => {
       for (const stmt of stmts) {
         if (stmt.start > offset) {
@@ -317,13 +433,20 @@ export class Service {
         if (stmt.kind === 'AnnAssign') {
           const ann = doc.src.slice(stmt.annotation.start, stmt.annotation.end).trim();
           collectTarget(stmt.target, ann);
+          if (stmt.value) collectWalrus(stmt.value);
         } else if (stmt.kind === 'Assign') {
+          collectWalrus(stmt.value);
           const inferred = this.inferExprType(doc, stmt.value, fnPath, locals);
           for (const t of stmt.targets) {
             collectTarget(t, inferred);
           }
+        } else if (stmt.kind === 'ExprStmt') {
+          collectWalrus(stmt.value);
+        } else if (stmt.kind === 'Assert') {
+          applyNarrowing(this.extractNarrowings(doc, stmt.test, locals), stmt.test.start, stmt.test.end);
         } else if (stmt.kind === 'For') {
-          collectTarget(stmt.target, undefined);
+          const iterType = this.inferExprType(doc, stmt.iter, fnPath, locals);
+          collectTarget(stmt.target, containerElementType(iterType, false));
           visitStmts(stmt.body);
           visitStmts(stmt.orelse);
         } else if (stmt.kind === 'With') {
@@ -334,22 +457,14 @@ export class Service {
           }
           visitStmts(stmt.body);
         } else if (stmt.kind === 'If') {
-          // Simple isinstance(x, T) narrowing inside the `if` body when offset is inside it.
-          if (offset >= stmt.start && offset <= stmt.end) {
-            const narrowed = this.extractIsInstanceNarrowing(doc, stmt.test);
-            if (narrowed && stmt.body.length > 0 && offset >= stmt.body[0].start && offset <= stmt.body[stmt.body.length - 1].end) {
-              const prev = locals.get(narrowed.name);
-              locals.set(narrowed.name, {
-                name: narrowed.name,
-                type: narrowed.type,
-                start: prev?.start ?? stmt.test.start,
-                end: prev?.end ?? stmt.test.end,
-              });
-            }
+          collectWalrus(stmt.test);
+          if (offset >= stmt.start && offset <= stmt.end && stmt.body.length > 0 && offset >= stmt.body[0].start && offset <= stmt.body[stmt.body.length - 1].end) {
+            applyNarrowing(this.extractNarrowings(doc, stmt.test, locals), stmt.test.start, stmt.test.end);
           }
           visitStmts(stmt.body);
           visitStmts(stmt.orelse);
         } else if (stmt.kind === 'While') {
+          collectWalrus(stmt.test);
           visitStmts(stmt.body);
           visitStmts(stmt.orelse);
         } else if (stmt.kind === 'Match') {
@@ -379,15 +494,33 @@ export class Service {
     return locals;
   }
 
-  private extractIsInstanceNarrowing(doc: Doc, test: Expr): { name: string; type: string } | undefined {
+  private extractNarrowings(doc: Doc, test: Expr, locals: Map<string, LocalBinding>): { name: string; type: string }[] {
+    if (test.kind === 'BoolOp' && test.op === 'and') {
+      return test.values.flatMap((v) => this.extractNarrowings(doc, v, locals));
+    }
     if (test.kind === 'Call' && test.callee.kind === 'Name' && test.callee.name === 'isinstance' && test.args.length === 2) {
       const target = test.args[0].value;
       const typeArg = test.args[1].value;
       if (target.kind === 'Name' && (typeArg.kind === 'Name' || typeArg.kind === 'Attribute')) {
-        return { name: target.name, type: doc.src.slice(typeArg.start, typeArg.end).trim() };
+        return [{ name: target.name, type: doc.src.slice(typeArg.start, typeArg.end).trim() }];
       }
     }
-    return undefined;
+    if (test.kind === 'Compare' && test.ops.length === 1 && test.ops[0] === 'is not' && test.comparators.length === 1) {
+      const left = test.left;
+      const right = test.comparators[0];
+      const nameNode = left.kind === 'Name' && right.kind === 'Literal' && right.type === 'none' ? left
+        : right.kind === 'Name' && left.kind === 'Literal' && left.type === 'none' ? right : undefined;
+      if (nameNode) {
+        const curType = locals.get(nameNode.name)?.type;
+        if (curType) {
+          const unwrapped = unwrapTypeName(curType);
+          if (unwrapped && unwrapped !== curType) {
+            return [{ name: nameNode.name, type: unwrapped }];
+          }
+        }
+      }
+    }
+    return [];
   }
 
   /** Infers the type string (e.g. `str`, `User`, `list[int]`) of an expression. */
@@ -426,7 +559,21 @@ export class Service {
         }
         return sym.type;
       }
+      case 'Subscript': {
+        const containerType = this.inferExprType(doc, expr.object, path, locals);
+        return containerElementType(containerType, true);
+      }
       case 'Call': {
+        if (expr.callee.kind === 'Name' && expr.callee.name === 'super') {
+          const { cls } = this.enclosing(path);
+          if (cls) {
+            const clsSym = doc.info.byStart.get(cls.name.start);
+            if (clsSym) {
+              const parent = this.index.hierarchy(clsSym.fqn)[1];
+              if (parent) return parent.fqn;
+            }
+          }
+        }
         const calleeResolved = this.resolveExpr(doc, expr.callee, path, locals);
         const sym = calleeResolved?.syms[0];
         if (!sym) {
@@ -435,8 +582,12 @@ export class Service {
         if (sym.kind === 'class') {
           return sym.fqn;
         }
-        if (sym.type === 'Self' && sym.container) {
-          return sym.container;
+        if (sym.type === 'Self') {
+          if (expr.callee.kind === 'Attribute') {
+            const recvType = this.inferExprType(doc, expr.callee.object, path, locals);
+            if (recvType) return recvType;
+          }
+          if (sym.container) return sym.container;
         }
         return sym.type;
       }
@@ -481,6 +632,10 @@ export class Service {
         const sym = this.index.moduleMember(targetMod, imp.importedName);
         if (sym) {
           return { syms: [sym] };
+        }
+        const subMod = targetMod ? `${targetMod}.${imp.importedName}` : imp.importedName;
+        if (this.index.moduleFiles(subMod).length > 0) {
+          return { syms: [], moduleName: subMod };
         }
       } else {
         return { syms: [], moduleName: targetMod };
@@ -587,7 +742,10 @@ export class Service {
 
   /** Resolves whatever symbol or local variable is at `offset`. */
   resolve(doc: Doc, offset: number): Resolved | undefined {
-    const path = pathAt(doc.module, offset);
+    return this.resolveAtPath(doc, pathAt(doc.module, offset), offset);
+  }
+
+  private resolveAtPath(doc: Doc, path: readonly Node[], offset: number): Resolved | undefined {
     const leaf = path[path.length - 1];
     if (!leaf) {
       return undefined;
@@ -599,8 +757,10 @@ export class Service {
       return { syms: [declared] };
     }
 
-    const { fn, cls } = this.enclosing(path);
-    const locals = fn ? this.localsIn(doc, fn, cls, offset) : undefined;
+    const { fn, fns, cls } = this.enclosing(path);
+    const locals = fns.length > 0 || path.some((n) => n.kind === 'Lambda' || n.kind === 'Comprehension')
+      ? this.localsForPath(doc, fns, cls, path, offset)
+      : undefined;
 
     if (leaf.kind === 'Name') {
       const local = locals?.get(leaf.name);
@@ -641,9 +801,14 @@ export class Service {
         if (impStmt?.kind === 'ImportFrom') {
           const modPath = impStmt.module.map((id) => id.name).join('.');
           const targetMod = this.index.resolveImportModule(doc.info, modPath, impStmt.level);
-          const sym = this.index.moduleMember(targetMod, parent.name[0]?.name ?? leaf.name);
+          const importedName = parent.name[0]?.name ?? leaf.name;
+          const sym = this.index.moduleMember(targetMod, importedName);
           if (sym) {
             return { syms: [sym] };
+          }
+          const subMod = targetMod ? `${targetMod}.${importedName}` : importedName;
+          if (this.index.moduleFiles(subMod).length > 0) {
+            return { syms: [], moduleName: subMod };
           }
         }
       }
@@ -668,7 +833,7 @@ export class Service {
     if (leaf.kind !== 'Name' && leaf.kind !== 'Ident') {
       return undefined;
     }
-    const resolved = this.resolve(doc, offset);
+    const resolved = this.resolveAtPath(doc, path, offset);
     if (!resolved) {
       return undefined;
     }
@@ -705,8 +870,10 @@ export class Service {
 
   complete(doc: Doc, offset: number): CompletionItemInfo[] {
     const path = pathAt(doc.module, offset);
-    const { fn, cls } = this.enclosing(path);
-    const locals = fn ? this.localsIn(doc, fn, cls, offset) : undefined;
+    const { fns, cls } = this.enclosing(path);
+    const locals = fns.length > 0 || path.some((n) => n.kind === 'Lambda' || n.kind === 'Comprehension')
+      ? this.localsForPath(doc, fns, cls, path, offset)
+      : undefined;
 
     // 0. Override method completion right after `def ` inside a class body.
     if (cls) {
@@ -746,13 +913,35 @@ export class Service {
     if (attrNode) {
       const objResolved = this.resolveExpr(doc, attrNode.object, path, locals);
       if (objResolved?.moduleName) {
+        const modName = objResolved.moduleName;
         const items: CompletionItemInfo[] = [];
         const seen = new Set<string>();
-        for (const file of this.index.moduleFiles(objResolved.moduleName)) {
+        for (const file of this.index.moduleFiles(modName)) {
           for (const sym of file.symbols) {
             if (!seen.has(sym.name)) {
               seen.add(sym.name);
               items.push({ label: sym.name, kind: sym.kind, detail: formatSignature(sym), sym, deprecated: sym.deprecated });
+            }
+          }
+          for (const [localName, imp] of file.importsByLocal) {
+            if (seen.has(localName) || imp.star) continue;
+            seen.add(localName);
+            const targetMod = this.index.resolveImportModule(file, imp.importedName ? imp.module : (imp.boundModule ?? imp.module), imp.level);
+            const reSym = imp.importedName ? this.index.moduleMember(targetMod, imp.importedName) : undefined;
+            if (reSym) {
+              items.push({ label: localName, kind: reSym.kind, detail: formatSignature(reSym), sym: reSym, deprecated: reSym.deprecated });
+            } else {
+              items.push({ label: localName, kind: 'module', detail: `module ${targetMod}` });
+            }
+          }
+        }
+        const prefix = `${modName}.`;
+        for (const candidate of this.index.allModules()) {
+          if (candidate.startsWith(prefix)) {
+            const child = candidate.slice(prefix.length).split('.')[0];
+            if (child && !seen.has(child)) {
+              seen.add(child);
+              items.push({ label: child, kind: 'module', detail: `module ${modName}.${child}` });
             }
           }
         }
@@ -876,6 +1065,7 @@ export class Service {
     let activeParam = 0;
     let depth = 0;
     let inQuote = '';
+    let inTriple = false;
     const slice = doc.src.slice(call.argsStart, Math.min(offset, doc.src.length));
     for (let i = 0; i < slice.length; i++) {
       const ch = slice[i];
@@ -883,12 +1073,28 @@ export class Service {
         if (ch === '\\') {
           i++;
         } else if (ch === inQuote) {
-          inQuote = '';
+          if (inTriple) {
+            if (slice[i + 1] === inQuote && slice[i + 2] === inQuote) {
+              inQuote = '';
+              inTriple = false;
+              i += 2;
+            }
+          } else {
+            inQuote = '';
+          }
         }
+        continue;
+      }
+      if (ch === '#') {
+        const nl = slice.indexOf('\n', i);
+        if (nl < 0) break;
+        i = nl;
         continue;
       }
       if (ch === "'" || ch === '"') {
         inQuote = ch;
+        inTriple = slice[i + 1] === ch && slice[i + 2] === ch;
+        if (inTriple) i += 2;
       } else if (ch === '(' || ch === '[' || ch === '{') {
         depth++;
       } else if (ch === ')' || ch === ']' || ch === '}') {
@@ -980,6 +1186,9 @@ export class Service {
       return [];
     }
     const spans = this.references(doc, resolved);
+    if (spans.length === 0) {
+      return [];
+    }
     const writeStarts = new Set<number>();
     const markTarget = (expr: Expr): void => {
       if (expr.kind === 'Name') {
@@ -995,11 +1204,19 @@ export class Service {
     walk(doc.module, (node) => {
       if (node.kind === 'Assign') {
         node.targets.forEach(markTarget);
-      } else if (node.kind === 'AnnAssign' || node.kind === 'AugAssign') {
+      } else if (node.kind === 'AnnAssign' || node.kind === 'AugAssign' || node.kind === 'NamedExpr') {
         markTarget(node.target);
       } else if (node.kind === 'For') {
         markTarget(node.target);
-      } else if (node.kind === 'FunctionDef' || node.kind === 'ClassDef') {
+      } else if (node.kind === 'With') {
+        for (const item of node.items) {
+          if (item.optionalVars) markTarget(item.optionalVars);
+        }
+      } else if (node.kind === 'ExceptHandler' && node.name) {
+        writeStarts.add(node.name.start);
+      } else if (node.kind === 'Param' && node.name.name) {
+        writeStarts.add(node.name.start);
+      } else if (node.kind === 'FunctionDef' || node.kind === 'ClassDef' || node.kind === 'TypeAlias') {
         writeStarts.add(node.name.start);
       }
     });
@@ -1013,8 +1230,8 @@ export class Service {
     if (!leaf) {
       return [];
     }
-    const { fn, cls } = this.enclosing(path);
-    const locals = fn ? this.localsIn(doc, fn, cls, offset) : undefined;
+    const { fns, cls } = this.enclosing(path);
+    const locals = fns.length > 0 ? this.localsForPath(doc, fns, cls, path, offset) : undefined;
     let rawType: string | undefined;
     if (leaf.kind === 'Name') {
       rawType = this.inferExprType(doc, leaf, path, locals);
@@ -1029,7 +1246,7 @@ export class Service {
     if (!rawType) {
       return [];
     }
-    const base = rawType.replace(/\[.*\]$/, '').split('|')[0].trim();
+    const base = unwrapTypeName(rawType);
     const classFqn = this.index.resolveClassName(doc.info, base);
     return classFqn ? [...this.index.lookup(classFqn).filter((s) => s.kind === 'class')] : [];
   }
@@ -1234,7 +1451,7 @@ export class Service {
           const { locals } = this.cachedLocals(doc, ancestors, localsCache);
           const inferred = this.inferExprType(doc, node.value, ancestors, locals);
           if (inferred) {
-            const short = inferred.includes('.') ? inferred.split('.').pop()! : inferred;
+            const short = shortenType(inferred);
             hints.push({ offset: target.end, label: `: ${short}`, kind: 'type' });
           }
         }
@@ -1243,6 +1460,7 @@ export class Service {
       // 3. Return type hints for unannotated functions with a single obvious return literal/call type.
       if (options.returnTypes && node.kind === 'FunctionDef' && !node.returns && node.name.name !== '__init__') {
         const returnTypes = new Set<string>();
+        let hasUnknownReturn = false;
         const path = [...ancestors, node];
         const { locals } = this.cachedLocals(doc, path, localsCache);
         walk(node, (inner) => {
@@ -1252,20 +1470,50 @@ export class Service {
           if (inner.kind === 'Return') {
             const t = inner.value ? this.inferExprType(doc, inner.value, path, locals) : 'None';
             if (t) {
-              returnTypes.add(t.includes('.') ? t.split('.').pop()! : t);
+              returnTypes.add(shortenType(t));
+            } else {
+              hasUnknownReturn = true;
             }
           }
         });
-        if (returnTypes.size === 1) {
+        if (!hasUnknownReturn && returnTypes.size === 1) {
           const only = [...returnTypes][0];
           // Place hint right before `:` after the closing `)` of the `def` parameter list.
           const header = doc.src.slice(node.name.end, node.body[0]?.start ?? node.end);
           let depth = 0;
           let seenParen = false;
           let colonIdx = -1;
+          let inQ = '';
+          let inTri = false;
           for (let i = 0; i < header.length; i++) {
             const ch = header[i];
-            if (ch === '(' || ch === '[' || ch === '{') {
+            if (inQ) {
+              if (ch === '\\') {
+                i++;
+              } else if (ch === inQ) {
+                if (inTri) {
+                  if (header[i + 1] === inQ && header[i + 2] === inQ) {
+                    inQ = '';
+                    inTri = false;
+                    i += 2;
+                  }
+                } else {
+                  inQ = '';
+                }
+              }
+              continue;
+            }
+            if (ch === '#') {
+              const nl = header.indexOf('\n', i);
+              if (nl < 0) break;
+              i = nl;
+              continue;
+            }
+            if (ch === "'" || ch === '"') {
+              inQ = ch;
+              inTri = header[i + 1] === ch && header[i + 2] === ch;
+              if (inTri) i += 2;
+            } else if (ch === '(' || ch === '[' || ch === '{') {
               if (ch === '(') seenParen = true;
               depth++;
             } else if (ch === ')' || ch === ']' || ch === '}') {
@@ -1313,9 +1561,20 @@ export class Service {
   /** Incoming calls to `targetSym` found inside `doc`. */
   incomingCalls(doc: Doc, targetSym: Sym): CallSiteInfo[] {
     const out: CallSiteInfo[] = [];
+    const candidateNames = new Set<string>([targetSym.name]);
+    for (const imp of doc.info.imports) {
+      if (imp.importedName === targetSym.name) {
+        candidateNames.add(imp.local);
+      }
+    }
     const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
     walk(doc.module, (node, ancestors) => {
       if (node.kind === 'Call') {
+        const calleeName = node.callee.kind === 'Name' ? node.callee.name
+          : node.callee.kind === 'Attribute' ? node.callee.name.name : undefined;
+        if (!calleeName || !candidateNames.has(calleeName)) {
+          return;
+        }
         const { fn, locals } = this.cachedLocals(doc, ancestors, localsCache);
         const callee = this.resolveExpr(doc, node.callee, ancestors, locals)?.syms[0];
         if (callee?.fqn === targetSym.fqn) {
@@ -1332,7 +1591,11 @@ export class Service {
     const links: { start: number; end: number; targetUri: string }[] = [];
     for (const imp of doc.info.imports) {
       const mod = this.index.resolveImportModule(doc.info, imp.module, imp.level);
-      const file = this.index.moduleFiles(mod)[0];
+      let file = this.index.moduleFiles(mod)[0];
+      if (!file && imp.importedName) {
+        const sub = mod ? `${mod}.${imp.importedName}` : imp.importedName;
+        file = this.index.moduleFiles(sub)[0];
+      }
       if (file) {
         links.push({ start: imp.start, end: imp.end, targetUri: file.uri });
       }
