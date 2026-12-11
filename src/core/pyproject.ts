@@ -62,21 +62,51 @@ export function dependencyRefs(text: string, isToml: boolean): DependencyRef[] {
   }
 
   let inDeps = false;
+  const scanLine = (line: string, lineIdx: number, startCol: number): boolean => {
+    let i = startCol;
+    let closed = false;
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === '#') {
+        break;
+      }
+      if (ch === ']') {
+        closed = true;
+        break;
+      }
+      if (ch === '"' || ch === "'") {
+        const endQ = line.indexOf(ch, i + 1);
+        if (endQ < 0) break;
+        const inner = line.slice(i + 1, endQ).trim();
+        const m = /^([A-Za-z0-9_.-]+)/.exec(inner);
+        if (m) {
+          out.push({ name: m[1], normalized: normalizePkgName(m[1]), line: lineIdx, endCol: endQ + 1 });
+        }
+        i = endQ + 1;
+        continue;
+      }
+      i++;
+    }
+    return closed;
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
-    if (/^dependencies\s*=\s*\[/.test(trimmed)) {
-      inDeps = !trimmed.includes(']');
+    if (!trimmed || trimmed.startsWith('#')) {
+      continue;
+    }
+    const header = /^dependencies\s*=\s*\[/.exec(trimmed);
+    if (header) {
+      const bracketIdx = line.indexOf('[');
+      const closed = scanLine(line, i, bracketIdx + 1);
+      inDeps = !closed;
       continue;
     }
     if (inDeps) {
-      if (trimmed.startsWith(']')) {
+      const closed = scanLine(line, i, 0);
+      if (closed) {
         inDeps = false;
-        continue;
-      }
-      const m = /["']([A-Za-z0-9_.-]+)/.exec(line);
-      if (m) {
-        out.push({ name: m[1], normalized: normalizePkgName(m[1]), line: i, endCol: line.trimEnd().length });
       }
     }
   }

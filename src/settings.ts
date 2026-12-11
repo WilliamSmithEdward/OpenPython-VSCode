@@ -664,6 +664,8 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
     }
 
     function resetSetting(key) {
+      clearTimeout(inputTimers.get(key));
+      inputTimers.delete(key);
       vscode.postMessage({ type: 'reset', scope, key });
       showToast('Reset to default');
     }
@@ -777,11 +779,19 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
             input.value = val ?? '';
             input.oninput = () => {
               clearTimeout(inputTimers.get(item.key));
+              const targetScope = scope;
               inputTimers.set(item.key, setTimeout(() => {
                 inputTimers.delete(item.key);
-                const next = item.type === 'number' ? Number(input.value) : input.value;
-                if (item.type === 'number' && Number.isNaN(next)) return;
-                updateSetting(item.key, next);
+                if (scope !== targetScope) return;
+                if (item.type === 'number') {
+                  const trimmedVal = input.value.trim();
+                  if (trimmedVal === '') return;
+                  const next = Number(trimmedVal);
+                  if (Number.isNaN(next) || (item.min !== undefined && next < item.min)) return;
+                  updateSetting(item.key, next);
+                } else {
+                  updateSetting(item.key, input.value);
+                }
               }, 350));
             };
             ctrl.appendChild(input);
@@ -823,7 +833,8 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
                 sel.appendChild(o);
               }
               sel.onchange = () => {
-                const next = { ...map };
+                const cur = state.values[item.key];
+                const next = (cur && typeof cur === 'object' && !Array.isArray(cur)) ? { ...cur } : {};
                 if (sel.value) next[code] = sel.value;
                 else delete next[code];
                 updateSetting(item.key, next);
@@ -848,7 +859,8 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
               del.textContent = '×';
               del.title = 'Remove';
               del.onclick = () => {
-                const next = arr.filter((_, i) => i !== idx);
+                const cur = Array.isArray(state.values[item.key]) ? state.values[item.key] : arr;
+                const next = cur.filter((x) => x !== entry);
                 updateSetting(item.key, next);
               };
               chip.appendChild(del);
@@ -864,8 +876,9 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
             addBtn.textContent = 'Add';
             const commit = () => {
               const v = addInput.value.trim();
-              if (!v || arr.includes(v)) return;
-              updateSetting(item.key, [...arr, v]);
+              const cur = Array.isArray(state.values[item.key]) ? state.values[item.key] : arr;
+              if (!v || cur.includes(v)) return;
+              updateSetting(item.key, [...cur, v]);
               addInput.value = '';
             };
             addBtn.onclick = commit;
@@ -921,13 +934,19 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
         render();
       }
     });
+    const clearInputTimers = () => {
+      inputTimers.forEach((t) => clearTimeout(t));
+      inputTimers.clear();
+    };
     document.getElementById('scopeWorkspace').addEventListener('click', () => {
+      clearInputTimers();
       scope = 'workspace';
       document.getElementById('scopeWorkspace').classList.add('active');
       document.getElementById('scopeUser').classList.remove('active');
       vscode.postMessage({ type: 'load', scope });
     });
     document.getElementById('scopeUser').addEventListener('click', () => {
+      clearInputTimers();
       scope = 'user';
       document.getElementById('scopeUser').classList.add('active');
       document.getElementById('scopeWorkspace').classList.remove('active');

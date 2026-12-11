@@ -555,8 +555,12 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     codeLensEmitter,
     { dispose: () => { timers.forEach((t) => clearTimeout(t)); clearTimeout(wsCheckTimer); clearTimeout(lensRefreshTimer); wsCheckGen++; lensRefCache.clear(); } },
     workspace.onDidChange(() => {
-      lensIndexGen++;
-      lensRefCache.clear();
+      if (!workspace.indexing) {
+        invalidateLenses();
+      } else {
+        lensIndexGen++;
+        lensRefCache.clear();
+      }
       scheduleWorkspaceCheck();
     }),
     workspace.onDidChangeDeclarations((changedUri) => {
@@ -1216,6 +1220,9 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
           return undefined;
         }
         const locs = await referencesTo(doc, resolved, token);
+        if (token.isCancellationRequested) {
+          return undefined;
+        }
         const edit = new vscode.WorkspaceEdit();
         for (const loc of locs) {
           if (!workspace.isExternal(loc.uri.toString())) {
@@ -1336,7 +1343,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
           const origTrimmed = origLines[oi].replace(/[ \t]+$/, '');
           let mapped: string;
           if (origTrimmed === '') {
-            if (fi < fmtLines.length && fmtLines[fi] === '') {
+            if (fi < fmtLines.length && fmtLines[fi].replace(/[ \t]+$/, '') === '') {
               mapped = fmtLines[fi++];
             } else {
               mapped = '';

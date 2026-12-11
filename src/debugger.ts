@@ -498,13 +498,17 @@ export function registerDebugger(): vscode.Disposable[] {
             }
             if ((ch === '"' || ch === "'") && raw[i + 1] === ch && raw[i + 2] === ch) {
               inTriple = ch.repeat(3);
-              if (inViewport) sanitized += '   ';
+              if (inViewport) {
+                sanitized = sanitized.replace(/(^|[^\w])([rRuUbBfFtT]{1,2})$/, (_, pre: string, pfx: string) => pre + ' '.repeat(pfx.length)) + '   ';
+              }
               i += 2;
               continue;
             }
             if (ch === '"' || ch === "'") {
               inQuote = ch;
-              if (inViewport) sanitized += ' ';
+              if (inViewport) {
+                sanitized = sanitized.replace(/(^|[^\w])([rRuUbBfFtT]{1,2})$/, (_, pre: string, pfx: string) => pre + ' '.repeat(pfx.length)) + ' ';
+              }
               continue;
             }
             if (inViewport) sanitized += ch;

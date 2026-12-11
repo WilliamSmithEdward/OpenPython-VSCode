@@ -1,15 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { codeActions, organizeImports } from './actions';
+import { codeActions, importInsertOffset, organizeImports } from './actions';
 import { check } from './checks';
 import { compileErrors } from './compile';
 import { parseDocstring } from './docstrings';
 import { format } from './format';
 import { globToRegExp } from './glob';
 import { Index } from './index';
+import { rewriteModuleImports } from './move';
 import { pasteImportEditsFromSnapshot, snapshotCopiedImports } from './paste';
+import { dependencyRefs } from './pyproject';
 import { parseCoberturaXml, parsePytestOutput } from './pytest';
 import { todos } from './ranges';
 import { openDoc, Service, unwrapTypeName } from './service';
+import { flake8Report } from './tools';
 import { versionErrors } from './versions';
 
 function moduleNameFor(uri: string): string {
@@ -533,5 +536,76 @@ describe('pass-4 bug & perf regressions', () => {
 
     const doc = parseDocstring('"""Doc.\n\nArgs:\n    x: val.\n"""');
     expect(doc.notes.params?.constructor).toBeUndefined();
+  });
+});
+
+describe('pass-5 bug & perf regressions', () => {
+  it('dependencyRefs handles single-line arrays, closing bracket on item line, and comments', () => {
+    const toml = [
+      '[project]',
+      'dependencies = ["requests>=2.0", "flask"]',
+      'name = "not-a-dep"',
+      '',
+    ].join('\n');
+    expect(dependencyRefs(toml, true).map((d) => d.name)).toEqual(['requests', 'flask']);
+
+    const multi = [
+      '[project]',
+      'dependencies = [',
+      '  # "commented-pkg",',
+      '  "httpx>=0.27"]',
+      'readme = "README.md"',
+      '',
+    ].join('\n');
+    expect(dependencyRefs(multi, true).map((d) => d.name)).toEqual(['httpx']);
+  });
+
+  it('rewriteModuleImports updates nested imports inside TYPE_CHECKING and functions', () => {
+    const doc = openDoc('file:///a.py', 'if TYPE_CHECKING:\n    from pkg.old import Foo\ndef f():\n    import pkg.old\n', 'a', false);
+    const edits = rewriteModuleImports(doc, 'pkg.old', 'pkg.new');
+    expect(edits.length).toBe(2);
+    expect(edits.every((e) => e.text === 'pkg.new')).toBe(true);
+  });
+
+  it('flake8Report parses multi-letter plugin codes like SIM102 and ANN001', () => {
+    const rep = flake8Report('app.py:10:5:SIM102:Use a single if statement\napp.py:12:1:ANN001:Missing type annotation\n');
+    expect(rep.problems.map((p) => p.code)).toEqual(['SIM102', 'ANN001']);
+  });
+
+  it('importInsertOffset prepends a newline when file ends with an import and no trailing newline', () => {
+    const doc = openDoc('file:///a.py', 'import os', 'a', false);
+    expect(importInsertOffset(doc)).toEqual({ offset: 9, prefix: '\n', suffix: '\n' });
+  });
+
+  it('references includes aliased ImportFrom names and PEP 695 TypeAlias declarations, and inlayHints skips generator -> None', () => {
+    const { docs, service } = makeEnv({
+      'file:///mod.py': 'def foo(): ...\n',
+      'file:///a.py': [
+        'from mod import foo as bar',
+        'type UserId[T] = list[T]',
+        'x: UserId[int] = []',
+        'def gen(flag):',
+        '    if not flag:',
+        '        return',
+        '    yield 1',
+        '',
+      ].join('\n'),
+    });
+    const modDoc = docs.get('file:///mod.py')!;
+    const aDoc = docs.get('file:///a.py')!;
+    const fooRes = service.resolve(modDoc, modDoc.src.indexOf('foo'))!;
+    expect(service.references(aDoc, fooRes).map((s) => aDoc.src.slice(s.start, s.end))).toEqual(['foo']);
+
+    const aliasRes = service.resolve(aDoc, aDoc.src.indexOf('UserId'))!;
+    expect(service.references(aDoc, aliasRes).length).toBe(2);
+    const semTokens = service.semanticTokens(aDoc);
+    expect(semTokens.some((t) => t.start === aDoc.src.indexOf('UserId') && t.type === 'typeParameter')).toBe(true);
+
+    const hints = service.inlayHints(aDoc, { start: 0, end: aDoc.src.length }, {
+      parameterNames: 'none',
+      variableTypes: false,
+      returnTypes: true,
+    });
+    expect(hints).toEqual([]);
   });
 });

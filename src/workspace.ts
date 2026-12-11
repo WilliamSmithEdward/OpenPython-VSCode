@@ -54,10 +54,15 @@ function declarationFingerprint(info: FileInfo): string {
   if (info.exports) {
     parts.push(`all:${info.exports.join(',')}`);
   }
+  const paramSig = (params?: readonly { star?: string; name: string; type?: string; default?: string }[]): string =>
+    params?.map((p) => `${p.star ?? ''}${p.name}:${p.type ?? ''}=${p.default ? '1' : '0'}`).join(',') ?? '';
   for (const s of info.symbols) {
-    const params = s.params?.map((p) => `${p.star ?? ''}${p.name}:${p.type ?? ''}=${p.default ? '1' : '0'}`).join(',') ?? '';
-    const members = s.members?.map((m) => `${m.kind}:${m.name}:${m.type ?? ''}`).join(';') ?? '';
-    parts.push(`${s.kind}:${s.fqn}:${s.type ?? ''}:${s.deprecated ? '1' : '0'}:${s.isDecorated ? '1' : '0'}:(${params}):[${members}]`);
+    const params = paramSig(s.params);
+    const bases = s.bases?.join(',') ?? '';
+    const members = s.members?.map((m) =>
+      `${m.kind}:${m.name}:${m.type ?? ''}:${m.deprecated ? '1' : '0'}:${m.isDecorated ? '1' : '0'}:(${paramSig(m.params)})`,
+    ).join(';') ?? '';
+    parts.push(`${s.kind}:${s.fqn}:${s.type ?? ''}:${bases}:${s.deprecated ? '1' : '0'}:${s.isDecorated ? '1' : '0'}:(${params}):[${members}]`);
   }
   return parts.join('\n');
 }
@@ -177,7 +182,8 @@ export class Workspace implements vscode.Disposable {
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
         this.stale.delete(document);
-        if (this.open.delete(document.uri.toString())) {
+        const key = document.uri.toString();
+        if (this.open.delete(key) && !this.isExternal(key)) {
           fromDisk(document.uri);
         }
       }),
@@ -281,9 +287,11 @@ export class Workspace implements vscode.Disposable {
       return cached.doc;
     }
     const isStub = document.uri.path.endsWith('.pyi');
-    const doc = openDoc(key, document.getText(), this.moduleNameFor(document.uri), isStub);
+    const external = this.isExternal(key);
+    const modName = external ? (this.index.files.get(key)?.moduleName ?? this.moduleNameFor(document.uri)) : this.moduleNameFor(document.uri);
+    const doc = openDoc(key, document.getText(), modName, isStub);
     this.open.set(key, { version: document.version, doc });
-    if (this.isIndexable(document.uri)) {
+    if (!external && this.isIndexable(document.uri)) {
       const prev = this.index.files.get(key);
       const prevSig = prev ? declarationFingerprint(prev) : undefined;
       this.index.set(doc.info);

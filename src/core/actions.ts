@@ -172,7 +172,8 @@ export function importInsertOffset(doc: Doc): { offset: number; prefix: string; 
     }
   }
   if (lastImportEnd >= 0) {
-    return { offset: lastImportEnd, prefix: '', suffix: '\n' };
+    const needsLeadingNl = lastImportEnd === doc.src.length && doc.src.length > 0 && !doc.src.endsWith('\n');
+    return { offset: lastImportEnd, prefix: needsLeadingNl ? '\n' : '', suffix: '\n' };
   }
   const first = doc.module.body[0];
   if (first?.kind === 'ExprStmt' && first.value.kind === 'Literal' && first.value.type === 'str') {
