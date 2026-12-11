@@ -140,10 +140,24 @@ function literalKeyOf(expr: Expr): string | undefined {
     const q = expr.raw.search(/['"]/);
     if (q < 0) return undefined;
     const prefix = expr.raw.slice(0, q).toLowerCase();
+    // PEP 750 template strings (`t"..."`) are Template instances (identity-compared), not str.
+    if (prefix.includes('t')) return undefined;
     const isRaw = prefix.includes('r');
     const quote = expr.raw[q];
     const triple = expr.raw[q + 1] === quote && expr.raw[q + 2] === quote;
-    const inner = triple ? expr.raw.slice(q + 3, -3) : expr.raw.slice(q + 1, -1);
+    const delimLen = triple ? 3 : 1;
+    const endPos = expr.raw.length - delimLen;
+    // Skip implicitly concatenated string literals (`"a" "b"`), where the first quote closes early.
+    for (let i = q + delimLen; i < endPos; i++) {
+      if (expr.raw[i] === '\\') {
+        i++;
+        continue;
+      }
+      if (expr.raw[i] === quote && (!triple || (expr.raw[i + 1] === quote && expr.raw[i + 2] === quote))) {
+        return undefined;
+      }
+    }
+    const inner = expr.raw.slice(q + delimLen, endPos);
     return `${isRaw && inner.includes('\\') ? 'rstr' : 'str'}:${inner}`;
   }
   return undefined;

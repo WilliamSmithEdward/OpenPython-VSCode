@@ -211,7 +211,7 @@ function spaceBetween(prev: Token, curr: Token, prevPrev: Token | undefined, pre
   const isUnaryPrefix = (t: Token | undefined, before: Token | undefined): boolean =>
     Boolean(t && (
       ((t.kind === 'OP' || t.kind === 'KEYWORD') && UNARY_PREFIX_PREV.has(t.value))
-      || (!before && t.kind === 'NAME' && t.value === 'case')
+      || (!before && t.kind === 'NAME' && (t.value === 'case' || t.value === 'match'))
     ));
   const isUnaryCurr = (isUnaryOp(curr.value) && isUnaryPrefix(prev, prevPrev))
     || (curr.value === '*' && prev.kind === 'OP' && (prev.value === '(' || prev.value === '[' || prev.value === '{' || prev.value === ','));

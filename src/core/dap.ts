@@ -174,6 +174,20 @@ class _OpenPythonDebugger(bdb.Bdb):
             return
         self._pause("breakpoint" if is_break else "step", frame)
 
+    def set_continue(self):
+        if self._break_on_exceptions:
+            self._set_stopinfo(self.botframe, None, -1)
+            return
+        super().set_continue()
+
+    def dispatch_exception(self, frame, arg):
+        if self._break_on_exceptions:
+            self.user_exception(frame, arg)
+            if self.quitting:
+                raise bdb.BdbQuit
+            return self.trace_dispatch
+        return super().dispatch_exception(frame, arg)
+
     def user_exception(self, frame, exc_info):
         exc_type, exc_val, _ = exc_info
         if exc_type in (StopIteration, GeneratorExit) or self._is_internal(frame.f_code.co_filename):
@@ -297,6 +311,7 @@ if __name__ == "__main__":
         if mode == "module":
             dbg.runcall(runpy.run_module, target, run_name="__main__")
         else:
+            sys.path[0] = os.path.dirname(os.path.abspath(target))
             dbg.runcall(runpy.run_path, target, run_name="__main__")
     except bdb.BdbQuit:
         pass

@@ -127,6 +127,58 @@ export function unwrapTypeName(raw: string): string {
   return (bracket >= 0 ? s.slice(0, bracket) : s).trim();
 }
 
+/** Strips `None` from `Optional[T]`, `Union[T, None]`, and `T | None` while preserving generic arguments. */
+function stripNoneType(raw: string): string {
+  let s = raw.trim();
+  for (let depth = 0; depth < 6; depth++) {
+    const unionParts = splitTopLevel(s, '|').map((p) => p.trim()).filter((p) => p && p !== 'None');
+    if (unionParts.length > 0) {
+      const joined = unionParts.join(' | ');
+      if (joined !== s) {
+        s = joined;
+        continue;
+      }
+    }
+    const gen = matchGeneric(s);
+    if (gen && /^(?:typing\.)?(?:Optional|Union)$/.test(gen.head)) {
+      const args = splitTopLevel(gen.inner, ',').map((p) => p.trim()).filter((p) => p && p !== 'None');
+      if (args.length > 0) {
+        s = args.join(' | ');
+        continue;
+      }
+    }
+    break;
+  }
+  return s;
+}
+
+/** Returns true if every control-flow path through `stmts` terminates via `return` or `raise`. */
+function definitelyTerminates(stmts: readonly Stmt[]): boolean {
+  for (const s of stmts) {
+    if (s.kind === 'Return' || s.kind === 'Raise') {
+      return true;
+    }
+    if (s.kind === 'If') {
+      if (definitelyTerminates(s.body) && definitelyTerminates(s.orelse)) {
+        return true;
+      }
+    } else if (s.kind === 'Try') {
+      if (definitelyTerminates(s.finalbody)) {
+        return true;
+      }
+      const bodyDone = definitelyTerminates(s.body) || definitelyTerminates(s.orelse);
+      if (bodyDone && s.handlers.every((h) => definitelyTerminates(h.body))) {
+        return true;
+      }
+    } else if (s.kind === 'With') {
+      if (definitelyTerminates(s.body)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Shortens module-qualified class names inside a type string without breaking generics. */
 function shortenType(raw: string): string {
   return raw.replace(/\b(?:[a-z_]\w*\.)+([A-Za-z_]\w*)/g, '$1');
@@ -328,7 +380,7 @@ export class Service {
   private cachedLocals(
     doc: Doc,
     path: readonly Node[],
-    cache: Map<FunctionDef, Map<string, LocalBinding>>,
+    cache: Map<Node, Map<string, LocalBinding>>,
   ): { fn?: FunctionDef; cls?: ClassDef; locals?: Map<string, LocalBinding> } {
     const { fn, cls } = this.enclosing(path);
     let base: Map<string, LocalBinding> | undefined;
@@ -339,12 +391,34 @@ export class Service {
         cache.set(fn, base);
       }
     }
-    const hasExprScope = path.some((n) => n.kind === 'Lambda' || n.kind === 'Comprehension');
-    if (!hasExprScope) {
+    let exprScopeIdx = -1;
+    for (let i = path.length - 1; i >= 0; i--) {
+      if (path[i].kind === 'Lambda' || path[i].kind === 'Comprehension') {
+        exprScopeIdx = i;
+        break;
+      }
+    }
+    if (exprScopeIdx < 0) {
       return { fn, cls, locals: base };
+    }
+    const exprScope = path[exprScopeIdx];
+    const nextNode = path[exprScopeIdx + 1];
+    // Only reuse the cached exprScope overlay when inside its shadowed body (not a lambda default or first-clause iter).
+    const cacheable = exprScope.kind === 'Lambda'
+      ? nextNode === exprScope.body
+      : exprScope.kind === 'Comprehension' && nextNode !== undefined
+        && !(exprScope.clauses[0] && nextNode === exprScope.clauses[0].iter);
+    if (cacheable) {
+      const hit = cache.get(exprScope);
+      if (hit) {
+        return { fn, cls, locals: hit };
+      }
     }
     const overlaid = new Map<string, LocalBinding>(base);
     this.overlayPathExprScopes(doc, path, overlaid);
+    if (cacheable) {
+      cache.set(exprScope, overlaid);
+    }
     return { fn, cls, locals: overlaid };
   }
 
@@ -353,7 +427,7 @@ export class Service {
     doc: Doc,
     path: readonly Node[],
     offset: number,
-    cache?: Map<FunctionDef, Map<string, LocalBinding>>,
+    cache?: Map<Node, Map<string, LocalBinding>>,
   ): Map<string, LocalBinding> {
     let locals = new Map<string, LocalBinding>();
     const fnEntries: { fn: FunctionDef; cls?: ClassDef }[] = [];
@@ -447,6 +521,7 @@ export class Service {
     outerLocals?: Map<string, LocalBinding>,
   ): Map<string, LocalBinding> {
     const locals = new Map<string, LocalBinding>(outerLocals);
+    const ownLocals = new Set<string>();
     for (let i = 0; i < fn.params.length; i++) {
       const p = fn.params[i];
       if (!p.name.name) {
@@ -456,14 +531,25 @@ export class Service {
       if (!type && i === 0 && cls && (p.name.name === 'self' || p.name.name === 'cls')) {
         type = cls.name.name;
       }
+      ownLocals.add(p.name.name);
       locals.set(p.name.name, { name: p.name.name, type, start: p.name.start, end: p.name.end, isParam: true });
     }
 
+    const bindLocal = (name: string, type: string | undefined, start: number, end: number): void => {
+      const prev = locals.get(name);
+      if (ownLocals.has(name) && prev) {
+        if (type) {
+          locals.set(name, { ...prev, type });
+        }
+      } else {
+        ownLocals.add(name);
+        locals.set(name, { name, type, start, end });
+      }
+    };
+
     const collectTarget = (target: Expr, type: string | undefined): void => {
       if (target.kind === 'Name') {
-        if (!locals.has(target.name) || type) {
-          locals.set(target.name, { name: target.name, type, start: target.start, end: target.end });
-        }
+        bindLocal(target.name, type, target.start, target.end);
       } else if (target.kind === 'Starred') {
         collectTarget(target.value, undefined);
       } else if (target.kind === 'Tuple' || target.kind === 'List') {
@@ -500,7 +586,10 @@ export class Service {
       }
     };
 
-    const visitStmts = (stmts: readonly Stmt[]): void => {
+    const branchContainsOffset = (branch: readonly Stmt[]): boolean =>
+      branch.length > 0 && offset >= branch[0].start && offset <= branch[branch.length - 1].end;
+
+    const visitStmts = (stmts: readonly Stmt[], allowAssert = true): void => {
       for (const stmt of stmts) {
         if (stmt.start > offset) {
           break;
@@ -518,48 +607,51 @@ export class Service {
         } else if (stmt.kind === 'ExprStmt') {
           collectWalrus(stmt.value);
         } else if (stmt.kind === 'Assert') {
-          applyNarrowing(this.extractNarrowings(doc, stmt.test, locals), stmt.test.start, stmt.test.end);
+          if (allowAssert) {
+            applyNarrowing(this.extractNarrowings(doc, stmt.test, locals), stmt.test.start, stmt.test.end);
+          }
         } else if (stmt.kind === 'For') {
           const iterType = this.inferExprType(doc, stmt.iter, fnPath, locals);
           collectTarget(stmt.target, containerElementType(iterType, false));
-          visitStmts(stmt.body);
-          visitStmts(stmt.orelse);
+          visitStmts(stmt.body, allowAssert && branchContainsOffset(stmt.body));
+          visitStmts(stmt.orelse, allowAssert && branchContainsOffset(stmt.orelse));
         } else if (stmt.kind === 'With') {
           for (const item of stmt.items) {
             if (item.optionalVars) {
               collectTarget(item.optionalVars, undefined);
             }
           }
-          visitStmts(stmt.body);
+          visitStmts(stmt.body, allowAssert);
         } else if (stmt.kind === 'If') {
           collectWalrus(stmt.test);
-          if (offset >= stmt.start && offset <= stmt.end && stmt.body.length > 0 && offset >= stmt.body[0].start && offset <= stmt.body[stmt.body.length - 1].end) {
+          const inBody = offset >= stmt.start && offset <= stmt.end && branchContainsOffset(stmt.body);
+          if (inBody) {
             applyNarrowing(this.extractNarrowings(doc, stmt.test, locals), stmt.test.start, stmt.test.end);
           }
-          visitStmts(stmt.body);
-          visitStmts(stmt.orelse);
+          visitStmts(stmt.body, allowAssert && inBody);
+          visitStmts(stmt.orelse, allowAssert && branchContainsOffset(stmt.orelse));
         } else if (stmt.kind === 'While') {
           collectWalrus(stmt.test);
-          visitStmts(stmt.body);
-          visitStmts(stmt.orelse);
+          visitStmts(stmt.body, allowAssert && branchContainsOffset(stmt.body));
+          visitStmts(stmt.orelse, allowAssert && branchContainsOffset(stmt.orelse));
         } else if (stmt.kind === 'Match') {
           for (const c of stmt.cases) {
-            visitStmts(c.body);
+            visitStmts(c.body, allowAssert && branchContainsOffset(c.body));
           }
         } else if (stmt.kind === 'Try') {
-          visitStmts(stmt.body);
+          visitStmts(stmt.body, allowAssert && branchContainsOffset(stmt.body));
           for (const h of stmt.handlers) {
             if (h.name) {
               const t = h.type ? doc.src.slice(h.type.start, h.type.end).trim() : undefined;
-              locals.set(h.name.name, { name: h.name.name, type: t, start: h.name.start, end: h.name.end });
+              bindLocal(h.name.name, t, h.name.start, h.name.end);
             }
-            visitStmts(h.body);
+            visitStmts(h.body, allowAssert && branchContainsOffset(h.body));
           }
-          visitStmts(stmt.orelse);
-          visitStmts(stmt.finalbody);
+          visitStmts(stmt.orelse, allowAssert && branchContainsOffset(stmt.orelse));
+          visitStmts(stmt.finalbody, allowAssert && branchContainsOffset(stmt.finalbody));
         } else if (stmt.kind === 'FunctionDef' || stmt.kind === 'ClassDef') {
           if (stmt.name.name) {
-            locals.set(stmt.name.name, { name: stmt.name.name, start: stmt.name.start, end: stmt.name.end });
+            bindLocal(stmt.name.name, undefined, stmt.name.start, stmt.name.end);
           }
         }
       }
@@ -588,7 +680,7 @@ export class Service {
       if (nameNode) {
         const curType = locals.get(nameNode.name)?.type;
         if (curType) {
-          const unwrapped = unwrapTypeName(curType);
+          const unwrapped = stripNoneType(curType);
           if (unwrapped && unwrapped !== curType) {
             return [{ name: nameNode.name, type: unwrapped }];
           }
@@ -792,7 +884,7 @@ export class Service {
     doc: Doc,
     node: Node,
     ancestors: readonly Node[],
-    localsCache: Map<FunctionDef, Map<string, LocalBinding>>,
+    localsCache: Map<Node, Map<string, LocalBinding>>,
   ): Resolved | undefined {
     const declared = doc.info.byStart.get(node.start);
     if (declared) {
@@ -1219,7 +1311,7 @@ export class Service {
       return spans;
     }
 
-    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+    const localsCache = new Map<Node, Map<string, LocalBinding>>();
     // Scope function-local reference searches to the enclosing FunctionDef instead of walking the entire file.
     let root: Node = doc.module;
     let baseAncestors: Node[] = [];
@@ -1427,7 +1519,7 @@ export class Service {
     };
 
     const seen = new Set<number>();
-    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+    const localsCache = new Map<Node, Map<string, LocalBinding>>();
     const emit = (start: number, length: number, type: typeof TOKEN_TYPES[number], modifiers: (typeof TOKEN_MODIFIERS[number])[]): void => {
       if (length <= 0 || seen.has(start) || !inRange(start, start + length)) {
         return;
@@ -1500,7 +1592,7 @@ export class Service {
   /** Inlay hints for parameter names, inferred variable types, and inferred return types. */
   inlayHints(doc: Doc, range: Span, options: InlayHintOptions): InlayHintInfo[] {
     const hints: InlayHintInfo[] = [];
-    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+    const localsCache = new Map<Node, Map<string, LocalBinding>>();
 
     walk(doc.module, (node, ancestors) => {
       if (node.end < range.start || node.start > range.end) {
@@ -1585,6 +1677,9 @@ export class Service {
             }
           }
         });
+        if (!hasYield && !hasUnknownReturn && returnTypes.size > 0 && !definitelyTerminates(node.body)) {
+          returnTypes.add('None');
+        }
         if (!hasYield && !hasUnknownReturn && returnTypes.size === 1) {
           const only = [...returnTypes][0];
           // Place hint right before `:` after the closing `)` of the `def` parameter list.
@@ -1651,7 +1746,7 @@ export class Service {
   /** Outgoing calls made from inside `fnSym` in `doc`. */
   outgoingCalls(doc: Doc, fnSym: Sym): CallSiteInfo[] {
     const out: CallSiteInfo[] = [];
-    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+    const localsCache = new Map<Node, Map<string, LocalBinding>>();
     walk(doc.module, (node, ancestors) => {
       if (node.end < fnSym.start || node.start > fnSym.end) {
         return false;
@@ -1676,7 +1771,7 @@ export class Service {
         candidateNames.add(imp.local);
       }
     }
-    const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+    const localsCache = new Map<Node, Map<string, LocalBinding>>();
     walk(doc.module, (node, ancestors) => {
       if (node.kind === 'Call') {
         const calleeName = node.callee.kind === 'Name' ? node.callee.name

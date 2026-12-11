@@ -165,7 +165,7 @@ function runTask(name: string, executable: string, args: string[], folder?: vsco
     folder ?? vscode.TaskScope.Workspace,
     name,
     'OpenPython',
-    new vscode.ShellExecution(executable, args, { cwd: cwdOverride ?? folder?.uri.fsPath }),
+    new vscode.ProcessExecution(executable, args, { cwd: cwdOverride ?? folder?.uri.fsPath }),
   );
   task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, clear: true };
   return vscode.tasks.executeTask(task);

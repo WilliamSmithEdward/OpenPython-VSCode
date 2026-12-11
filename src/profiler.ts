@@ -14,10 +14,18 @@ const SHOWN = 300;
 const HOT_SHARE = 0.1;
 
 function sameFile(pyPath: string, uri: vscode.Uri): boolean {
-  const rel = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
   const own = uri.fsPath.replace(/\\/g, '/').toLowerCase();
   const theirs = pyPath.replace(/\\/g, '/').toLowerCase();
-  return theirs === own || (rel !== uri.fsPath && theirs.endsWith(`/${rel.toLowerCase()}`));
+  if (theirs === own) {
+    return true;
+  }
+  const rel = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/').toLowerCase();
+  if (!rel || rel === own) {
+    return false;
+  }
+  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  const suffix = rel.includes('/') ? `/${rel}` : folder ? `/${folder.name.toLowerCase()}/${rel}` : '';
+  return Boolean(suffix && theirs.endsWith(suffix));
 }
 
 export function registerProfiler(): { disposables: vscode.Disposable[]; shown: ReadonlyMap<string, string[]> } {
