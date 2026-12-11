@@ -104,7 +104,7 @@ export function lex(src: string): LexResult {
   }
 
   /** Advance past a string literal starting at `quoteStart` (after any prefix). */
-  const scanString = (start: number, quoteStart: number, prefix: string): number => {
+  const scanString = (start: number, quoteStart: number, prefix: string, depth = 0): number => {
     const quote = src[quoteStart];
     const triple = src[quoteStart + 1] === quote && src[quoteStart + 2] === quote;
     const formatted = prefix.toLowerCase().includes('f') || prefix.toLowerCase().includes('t');
@@ -160,6 +160,28 @@ export function lex(src: string): LexResult {
           continue;
         }
         if (ch === "'" || ch === '"') {
+          if (depth < 32) {
+            let innerPrefix = '';
+            let innerStart = i;
+            if (i >= 2 && !/[A-Za-z0-9_]/.test(src[i - 3] ?? '')) {
+              const p2 = src.slice(i - 2, i).toLowerCase();
+              if (p2 === 'rf' || p2 === 'fr' || p2 === 'rt' || p2 === 'tr') {
+                innerPrefix = src.slice(i - 2, i);
+                innerStart = i - 2;
+              }
+            }
+            if (!innerPrefix && i >= 1 && !/[A-Za-z0-9_]/.test(src[i - 2] ?? '')) {
+              const p1 = src[i - 1].toLowerCase();
+              if (p1 === 'f' || p1 === 't') {
+                innerPrefix = src[i - 1];
+                innerStart = i - 1;
+              }
+            }
+            if (innerPrefix) {
+              i = scanString(innerStart, i, innerPrefix, depth + 1);
+              continue;
+            }
+          }
           const innerTriple = src[i + 1] === ch && src[i + 2] === ch;
           quoteStack.push({ quote: ch, triple: innerTriple });
           i += innerTriple ? 3 : 1;

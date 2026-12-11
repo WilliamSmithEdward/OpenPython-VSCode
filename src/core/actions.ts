@@ -143,6 +143,13 @@ export function organizeImports(doc: Doc): Edit[] {
   const eol = doc.src.includes('\r\n') ? '\r\n' : '\n';
   const start = lineBounds(doc.src, block[0].start, block[0].end).lineStart;
   const endBounds = lineBounds(doc.src, block[block.length - 1].start, block[block.length - 1].end);
+  // Don't destroy sibling statements sharing a semicolon-separated line with the import block.
+  if (
+    (firstIdx > 0 && doc.module.body[firstIdx - 1].end > start) ||
+    (lastIdx + 1 < doc.module.body.length && doc.module.body[lastIdx + 1].start < endBounds.lineEnd)
+  ) {
+    return [];
+  }
   // Don't destroy comments embedded inside or on import lines.
   if (doc.comments.some((c) => c.start >= start && c.end <= endBounds.lineEnd)) {
     return [];
@@ -280,7 +287,9 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
         if (matchedImp) {
           if (matchedImp.names.length === 1) {
             const bounds = lineBounds(doc.src, matchedImp.start, matchedImp.end);
-            out.push({ title: 'Remove unused import', kind: 'quickfix', edits: [{ start: bounds.lineStart, end: bounds.lineEnd, text: '' }], preferred: true });
+            if (isSoleStmtOnLine(doc.src, matchedImp.start, matchedImp.end, bounds)) {
+              out.push({ title: 'Remove unused import', kind: 'quickfix', edits: [{ start: bounds.lineStart, end: bounds.lineEnd, text: '' }], preferred: true });
+            }
           } else {
             const idx = matchedImp.names.findIndex((a) => a.start <= p.start && p.end <= a.end);
             if (idx >= 0) {
@@ -652,11 +661,13 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
       }
       if (!selfReferenced && !mutatedOrReassigned && uses.length > 0 && !rhsRaw.includes('\n')) {
         const assignBounds = lineBounds(doc.src, assign.start, assign.end);
-        const edits: Edit[] = [
-          { start: assignBounds.lineStart, end: assignBounds.lineEnd, text: '' },
-          ...uses.map((u) => ({ start: u.start, end: u.end, text: rhs })),
-        ];
-        out.push({ title: `Inline variable '${leaf.name}'`, kind: 'refactor.rewrite', edits });
+        if (isSoleStmtOnLine(doc.src, assign.start, assign.end, assignBounds)) {
+          const edits: Edit[] = [
+            { start: assignBounds.lineStart, end: assignBounds.lineEnd, text: '' },
+            ...uses.map((u) => ({ start: u.start, end: u.end, text: rhs })),
+          ];
+          out.push({ title: `Inline variable '${leaf.name}'`, kind: 'refactor.rewrite', edits });
+        }
       }
     }
   }
@@ -667,4 +678,12 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
 /** Source Fix All: removes unused imports cleanly. */
 export function fixAll(doc: Doc): Edit[] {
   return organizeImports(doc);
+}
+
+function isSoleStmtOnLine(src: string, stmtStart: number, stmtEnd: number, bounds: { lineStart: number; lineEnd: number }): boolean {
+  if (src.slice(bounds.lineStart, stmtStart).trim() !== '') {
+    return false;
+  }
+  const after = src.slice(stmtEnd, bounds.lineEnd).trim();
+  return after === '' || after.startsWith('#');
 }

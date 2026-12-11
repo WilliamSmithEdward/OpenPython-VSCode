@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { PROFILE_SCRIPT } from './core/profile';
 import { discoverTests, isTestFilePath, parseCoberturaXml, parsePytestOutput, testClasses, type DiscoveredTest } from './core/pytest';
+import type { FileInfo } from './core/symbols';
 import { pythonExecutable } from './launchpad';
 import { localFile, words } from './tools';
 import { rangeOf, type Workspace } from './workspace';
@@ -28,6 +29,8 @@ export function registerTesting(workspace: Workspace): Testing {
   const controller = vscode.tests.createTestController('openpython', 'Python tests');
   const nodeIds = new WeakMap<vscode.TestItem, string>();
   const dynamicParams = new WeakSet<vscode.TestItem>();
+  const syncedInfo = new Map<string, FileInfo>();
+  let syncGen = 0;
   const fileKey = (uri: vscode.Uri, folder: vscode.WorkspaceFolder): { itemId: string; rel: string } => {
     const rel = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
     const multi = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
@@ -44,19 +47,22 @@ export function registerTesting(workspace: Workspace): Testing {
     const { itemId, rel } = fileKey(uri, folder);
     const info = index.files.get(uriStr);
     if (!info) {
+      syncedInfo.delete(uriStr);
       controller.items.delete(itemId);
       return;
     }
     if (!isTestFilePath(rel) && testClasses(index, info).length === 0) {
+      syncedInfo.delete(uriStr);
       controller.items.delete(itemId);
       return;
     }
     const doc = await workspace.docAt(uriStr);
-    if (!doc) {
+    if (!doc || index.files.get(uriStr) !== info) {
       return;
     }
     const discovered = discoverTests(doc, rel, index);
     if (discovered.length === 0) {
+      syncedInfo.delete(uriStr);
       controller.items.delete(itemId);
       return;
     }
@@ -81,11 +87,15 @@ export function registerTesting(workspace: Workspace): Testing {
       controller.items.add(fileItem);
     }
     fileItem.children.replace(toItems(discovered));
+    syncedInfo.set(uriStr, info);
   };
 
   const syncAll = async (): Promise<void> => {
+    const gen = ++syncGen;
     const active = new Set<string>();
-    for (const uriStr of index.files.keys()) {
+    const activeUris = new Set<string>();
+    const toSync: string[] = [];
+    for (const uriStr of [...index.files.keys()]) {
       if (workspace.isExternal(uriStr)) continue;
       const uri = vscode.Uri.parse(uriStr);
       const folder = vscode.workspace.getWorkspaceFolder(uri);
@@ -94,7 +104,20 @@ export function registerTesting(workspace: Workspace): Testing {
       const info = index.files.get(uriStr);
       if (info && (isTestFilePath(rel) || testClasses(index, info).length > 0)) {
         active.add(itemId);
-        await syncFile(uriStr);
+        activeUris.add(uriStr);
+        if (syncedInfo.get(uriStr) !== info) {
+          toSync.push(uriStr);
+        }
+      }
+    }
+    for (let i = 0; i < toSync.length; i += 32) {
+      if (gen !== syncGen) return;
+      await Promise.all(toSync.slice(i, i + 32).map((u) => syncFile(u)));
+    }
+    if (gen !== syncGen) return;
+    for (const uriStr of [...syncedInfo.keys()]) {
+      if (!activeUris.has(uriStr)) {
+        syncedInfo.delete(uriStr);
       }
     }
     controller.items.forEach((item) => {

@@ -608,4 +608,125 @@ describe('pass-5 bug & perf regressions', () => {
     });
     expect(hints).toEqual([]);
   });
+
+  it('lexes and parses PEP 701 nested f-strings reusing the same quote', () => {
+    const src = 'x = f"{f"{"}"}"}"\ny = f"{rf"{x}"}"\n';
+    const doc = openDoc('file:///a.py', src, 'a', false);
+    expect(doc.errors).toEqual([]);
+  });
+
+  it('parses interpolations inside f-string format specifiers', () => {
+    const src = [
+      'def fmt(x: float, width: int, prec: int) -> str:',
+      '    return f"{x:{width}.{prec}f}" + f"{x!r:{width}}"',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    expect(doc.errors).toEqual([]);
+    const problems = check(doc, service);
+    expect(problems.filter((p) => p.code.startsWith('unused'))).toEqual([]);
+    const widthRes = service.resolve(doc, src.indexOf('width'))!;
+    expect(service.references(doc, widthRes).length).toBe(3);
+  });
+
+  it('parses 5000-branch elif chains and deep unary chains without stack overflow', () => {
+    const branches = ['if x == 0:\n    y = 0'];
+    for (let i = 1; i <= 5000; i++) {
+      branches.push(`elif x == ${i}:\n    y = ${i}`);
+    }
+    branches.push('else:\n    y = -1\n');
+    const elifDoc = openDoc('file:///elif.py', branches.join('\n'), 'elif', false);
+    expect(elifDoc.errors).toEqual([]);
+
+    const unarySrc = `a = ${'-'.repeat(3000)}1\nb = ${'not '.repeat(3000)}True\n`;
+    const unaryDoc = openDoc('file:///unary.py', unarySrc, 'unary', false);
+    expect(unaryDoc.errors).toEqual([]);
+  });
+
+  it('parses parenthesized tuple expressions in with statements followed by indexing, attributes, or commas', () => {
+    const src = [
+      'with (a, b)[0]:',
+      '    pass',
+      'with (a, b).ctx():',
+      '    pass',
+      'with (a, b), c:',
+      '    pass',
+      '',
+    ].join('\n');
+    const doc = openDoc('file:///w.py', src, 'w', false);
+    expect(doc.errors).toEqual([]);
+  });
+
+  it('does not trigger signatureHelp or keyword-arg completion right after a closed call parenthesis', () => {
+    const src = 'def greet(name: str, excited: bool = False) -> str:\n    return name\ngreet("hi")\n';
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const insideOffset = src.indexOf('"hi"');
+    const afterCloseOffset = src.indexOf('greet("hi")') + 'greet("hi")'.length;
+
+    expect(service.signatureHelp(doc, insideOffset)).toBeDefined();
+    expect(service.signatureHelp(doc, afterCloseOffset)).toBeUndefined();
+    expect(service.complete(doc, insideOffset).some((c) => c.label === 'excited=')).toBe(true);
+    expect(service.complete(doc, afterCloseOffset).some((c) => c.label === 'excited=')).toBe(false);
+  });
+
+  it('resolves nested FunctionDef and ClassDef names inside functions and includes them in references', () => {
+    const src = [
+      'def outer():',
+      '    def helper():',
+      '        return 1',
+      '    class Inner:',
+      '        pass',
+      '    return helper(), Inner()',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const helperRes = service.resolve(doc, src.indexOf('helper'))!;
+    expect(helperRes?.local?.name).toBe('helper');
+    expect(service.references(doc, helperRes).length).toBe(2);
+
+    const innerRes = service.resolve(doc, src.indexOf('Inner'))!;
+    expect(innerRes?.local?.name).toBe('Inner');
+    expect(service.references(doc, innerRes).length).toBe(2);
+  });
+
+  it('does not delete sibling statements on semicolon-separated lines in organizeImports or inline variable', () => {
+    const { docs, index, service } = makeEnv({
+      'file:///a.py': 'import os; x = 1\nprint(x)\n',
+      'file:///b.py': 'def f():\n    x = 1; y = 2\n    return x + y\n',
+    });
+    const docA = docs.get('file:///a.py')!;
+    expect(organizeImports(docA)).toEqual([]);
+    const actionsA = codeActions(docA, { start: 0, end: 9 }, check(docA, service), index);
+    expect(actionsA.some((a) => a.title.includes('Remove unused import'))).toBe(false);
+
+    const docB = docs.get('file:///b.py')!;
+    const xOff = docB.src.indexOf('x = 1');
+    const actionsB = codeActions(docB, { start: xOff, end: xOff + 1 }, check(docB, service), index);
+    expect(actionsB.some((a) => a.title.includes('Inline variable'))).toBe(false);
+  });
+
+  it('Index.searchSymbols applies exclude predicate before limit so external symbols do not starve workspace results', () => {
+    const index = new Index();
+    for (let i = 0; i < 150; i++) {
+      const stub = openDoc(`file:///stubs/m${i}.pyi`, `def target_${i}() -> None: ...\n`, `m${i}`, true);
+      index.set(stub.info);
+    }
+    const ws = openDoc('file:///ws/app.py', 'def target_workspace():\n    pass\n', 'app', false);
+    index.set(ws.info);
+
+    const filtered = index.searchSymbols('target', 100, false, (uri) => uri.includes('/stubs/'));
+    expect(filtered.map((s) => s.name)).toEqual(['target_workspace']);
+  });
+
+  it('dependencyRefs records startCol and endCol for multi-dependency pyproject lines', () => {
+    const toml = '[project]\ndependencies = ["requests>=2", "httpx>=0.27"]\n';
+    const refs = dependencyRefs(toml, true);
+    expect(refs.map((r) => ({ name: r.name, startCol: r.startCol, endCol: r.endCol }))).toEqual([
+      { name: 'requests', startCol: 16, endCol: 29 },
+      { name: 'httpx', startCol: 31, endCol: 44 },
+    ]);
+  });
 });

@@ -868,6 +868,15 @@ export class Service {
           return { syms: [], local };
         }
       }
+      if ((parent?.kind === 'FunctionDef' || parent?.kind === 'ClassDef') && parent.name === leaf) {
+        const ownerLocals = parent.kind === 'FunctionDef' && fns.length > 1
+          ? this.localsForPath(doc, fns.slice(0, -1), cls, path.slice(0, -2), offset)
+          : locals;
+        const local = ownerLocals?.get(leaf.name);
+        if (local && local.start === leaf.start) {
+          return { syms: [], local };
+        }
+      }
       if (parent?.kind === 'Attribute' && parent.name === leaf) {
         return this.resolveAttribute(doc, parent, path, locals);
       }
@@ -1050,7 +1059,7 @@ export class Service {
     };
 
     // Keyword argument completion (`param=`) when inside a call's argument list.
-    const callNode = [...path].reverse().find((n): n is Call => n.kind === 'Call' && offset >= n.argsStart);
+    const callNode = [...path].reverse().find((n): n is Call => n.kind === 'Call' && offset >= n.argsStart && (offset < n.end || doc.src[n.end - 1] !== ')'));
     if (callNode) {
       const calleeSym = this.resolveExpr(doc, callNode.callee, path, locals)?.syms[0];
       const targetSym = calleeSym?.kind === 'class'
@@ -1116,7 +1125,7 @@ export class Service {
 
   signatureHelp(doc: Doc, offset: number): SignatureHelpInfo | undefined {
     const path = pathAt(doc.module, offset);
-    const call = [...path].reverse().find((n): n is Call => n.kind === 'Call' && offset >= n.argsStart);
+    const call = [...path].reverse().find((n): n is Call => n.kind === 'Call' && offset >= n.argsStart && (offset < n.end || doc.src[n.end - 1] !== ')'));
     if (!call) {
       return undefined;
     }
@@ -1217,8 +1226,9 @@ export class Service {
     if (target.local && !targetSym) {
       const declPath = pathAt(doc.module, target.local.start);
       for (let i = declPath.length - 1; i >= 0; i--) {
-        if (declPath[i].kind === 'FunctionDef') {
-          root = declPath[i];
+        const node = declPath[i];
+        if (node.kind === 'FunctionDef' && node.name.start !== target.local.start) {
+          root = node;
           baseAncestors = declPath.slice(0, i);
           break;
         }
@@ -1240,6 +1250,8 @@ export class Service {
       } else if ((node.kind === 'FunctionDef' || node.kind === 'ClassDef' || node.kind === 'TypeAlias') && node.name.name === targetName) {
         const decl = doc.info.byStart.get(node.name.start);
         if (targetSym && decl?.fqn === targetSym.fqn) {
+          spans.push({ start: node.name.start, end: node.name.end });
+        } else if (target.local && node.name.start === target.local.start) {
           spans.push({ start: node.name.start, end: node.name.end });
         }
       } else if (node.kind === 'Param' && node.name.name === targetName) {

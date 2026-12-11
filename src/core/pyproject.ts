@@ -13,6 +13,7 @@ export interface DependencyRef {
   name: string;
   normalized: string;
   line: number;
+  startCol: number;
   endCol: number;
 }
 
@@ -55,7 +56,8 @@ export function dependencyRefs(text: string, isToml: boolean): DependencyRef[] {
       }
       const m = /^([A-Za-z0-9_.-]+)/.exec(trimmed);
       if (m) {
-        out.push({ name: m[1], normalized: normalizePkgName(m[1]), line: i, endCol: line.trimEnd().length });
+        const startCol = line.indexOf(m[1]);
+        out.push({ name: m[1], normalized: normalizePkgName(m[1]), line: i, startCol, endCol: line.trimEnd().length });
       }
     }
     return out;
@@ -80,7 +82,7 @@ export function dependencyRefs(text: string, isToml: boolean): DependencyRef[] {
         const inner = line.slice(i + 1, endQ).trim();
         const m = /^([A-Za-z0-9_.-]+)/.exec(inner);
         if (m) {
-          out.push({ name: m[1], normalized: normalizePkgName(m[1]), line: lineIdx, endCol: endQ + 1 });
+          out.push({ name: m[1], normalized: normalizePkgName(m[1]), line: lineIdx, startCol: i, endCol: endQ + 1 });
         }
         i = endQ + 1;
         continue;

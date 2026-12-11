@@ -287,143 +287,159 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
     const endLimit = closed ? raw.length - delim.length : raw.length;
     i = contentStart;
 
-    while (i < endLimit) {
-      const ch = raw[i];
-      if (ch === '\\') {
-        const next = raw[i + 1];
-        if (next === '\\' || next === "'" || next === '"' || next === '\n' || next === '\r') {
-          i += 2;
-        } else {
-          i++;
-        }
-        continue;
-      }
-      if (ch === '{') {
-        if (raw[i + 1] === '{') {
-          i += 2;
+    const scanRange = (rangeStart: number, rangeEnd: number, specDepth: number): void => {
+      let i = rangeStart;
+      while (i < rangeEnd) {
+        const ch = raw[i];
+        if (ch === '\\') {
+          const next = raw[i + 1];
+          if (next === '\\' || next === "'" || next === '"' || next === '\n' || next === '\r') {
+            i += 2;
+          } else {
+            i++;
+          }
           continue;
         }
-        const exprStart = i + 1;
-        let braceDepth = 1;
-        let parenDepth = 0;
-        let exprEnd = exprStart;
-        let j = exprStart;
-        let inQuote: string | undefined;
-        let inTriple = false;
-        let foundColonOrConv = -1;
+        if (ch === '{') {
+          if (raw[i + 1] === '{') {
+            i += 2;
+            continue;
+          }
+          const exprStart = i + 1;
+          let braceDepth = 1;
+          let parenDepth = 0;
+          let exprEnd = exprStart;
+          let j = exprStart;
+          let inQuote: string | undefined;
+          let inTriple = false;
+          let foundColonOrConv = -1;
+          let formatSpecStart = -1;
+          let specEnd = rangeEnd;
 
-        while (j < endLimit && braceDepth > 0) {
-          const c = raw[j];
-          if (inQuote) {
-            if (c === '\\') {
-              j += 2;
-              continue;
-            }
-            if (c === inQuote) {
-              if (inTriple) {
-                if (raw[j + 1] === inQuote && raw[j + 2] === inQuote) {
+          while (j < rangeEnd && braceDepth > 0) {
+            const c = raw[j];
+            if (inQuote) {
+              if (c === '\\') {
+                j += 2;
+                continue;
+              }
+              if (c === inQuote) {
+                if (inTriple) {
+                  if (raw[j + 1] === inQuote && raw[j + 2] === inQuote) {
+                    inQuote = undefined;
+                    j += 3;
+                    continue;
+                  }
+                } else {
                   inQuote = undefined;
-                  j += 3;
+                  j++;
                   continue;
                 }
-              } else {
-                inQuote = undefined;
+              }
+              j++;
+              continue;
+            }
+            if (foundColonOrConv < 0 && c === '#') {
+              while (j < rangeEnd && raw[j] !== '\n') {
                 j++;
-                continue;
+              }
+              continue;
+            }
+            if (foundColonOrConv < 0 && (c === "'" || c === '"')) {
+              inQuote = c;
+              inTriple = raw[j + 1] === c && raw[j + 2] === c;
+              j += inTriple ? 3 : 1;
+              continue;
+            }
+            if (foundColonOrConv < 0 && (c === '(' || c === '[')) {
+              parenDepth++;
+            } else if (foundColonOrConv < 0 && (c === ')' || c === ']')) {
+              parenDepth--;
+            } else if (c === '{') {
+              braceDepth++;
+            } else if (c === '}') {
+              braceDepth--;
+              if (braceDepth === 0) {
+                exprEnd = foundColonOrConv >= 0 ? foundColonOrConv : j;
+                specEnd = j;
+                j++;
+                break;
+              }
+            } else if (braceDepth === 1 && parenDepth === 0) {
+              if (foundColonOrConv < 0 && c === '!' && (raw[j + 1] === 'r' || raw[j + 1] === 's' || raw[j + 1] === 'a')) {
+                foundColonOrConv = j;
+              } else if (c === ':') {
+                if (foundColonOrConv < 0) {
+                  foundColonOrConv = j;
+                }
+                if (formatSpecStart < 0) {
+                  formatSpecStart = j + 1;
+                }
               }
             }
             j++;
-            continue;
           }
-          if (foundColonOrConv < 0 && c === '#') {
-            while (j < endLimit && raw[j] !== '\n') {
-              j++;
-            }
-            continue;
-          }
-          if (foundColonOrConv < 0 && (c === "'" || c === '"')) {
-            inQuote = c;
-            inTriple = raw[j + 1] === c && raw[j + 2] === c;
-            j += inTriple ? 3 : 1;
-            continue;
-          }
-          if (foundColonOrConv < 0 && (c === '(' || c === '[')) {
-            parenDepth++;
-          } else if (foundColonOrConv < 0 && (c === ')' || c === ']')) {
-            parenDepth--;
-          } else if (c === '{') {
-            braceDepth++;
-          } else if (c === '}') {
-            braceDepth--;
-            if (braceDepth === 0) {
-              exprEnd = foundColonOrConv >= 0 ? foundColonOrConv : j;
-              j++;
-              break;
-            }
-          } else if (braceDepth === 1 && parenDepth === 0 && foundColonOrConv < 0) {
-            if (c === '!' && (raw[j + 1] === 'r' || raw[j + 1] === 's' || raw[j + 1] === 'a')) {
-              foundColonOrConv = j;
-            } else if (c === ':') {
-              foundColonOrConv = j;
-            }
-          }
-          j++;
-        }
 
-        if (braceDepth > 0) {
-          exprEnd = foundColonOrConv >= 0 ? foundColonOrConv : j;
-        }
-        let inner = raw.slice(exprStart, exprEnd);
-        // Handle Python 3.8+ f-string debug specifier `f"{x=}"`.
-        const eqMatch = /=\s*$/.exec(inner);
-        if (eqMatch && !/[=!<>]=\s*$/.test(inner)) {
-          inner = inner.slice(0, eqMatch.index);
-        }
-        const trimmed = inner.trim();
-        if (trimmed.length > 0 && depth < MAX_DEPTH - 5) {
-          const leadSpaces = inner.length - inner.trimStart().length;
-          const sub = parseInternal(trimmed, depth + 1);
-          const offset = baseStart + exprStart + leadSpaces;
-          const shift = (n: unknown): void => {
-            if (!n || typeof n !== 'object') {
-              return;
-            }
-            if (Array.isArray(n)) {
-              for (const item of n) {
-                shift(item);
-              }
-              return;
-            }
-            const rec = n as Record<string, unknown>;
-            if (typeof rec.start === 'number') {
-              rec.start += offset;
-            }
-            if (typeof rec.end === 'number') {
-              rec.end += offset;
-            }
-            if (typeof rec.dotEnd === 'number') {
-              rec.dotEnd += offset;
-            }
-            if (typeof rec.argsStart === 'number') {
-              rec.argsStart += offset;
-            }
-            for (const k in rec) {
-              if (typeof rec[k] === 'object' && rec[k] !== null) {
-                shift(rec[k]);
-              }
-            }
-          };
-          const firstStmt = sub.module.body[0];
-          if (firstStmt?.kind === 'ExprStmt') {
-            shift(firstStmt.value);
-            parts.push(firstStmt.value);
+          if (braceDepth > 0) {
+            exprEnd = foundColonOrConv >= 0 ? foundColonOrConv : j;
+            specEnd = j;
           }
+          let inner = raw.slice(exprStart, exprEnd);
+          // Handle Python 3.8+ f-string debug specifier `f"{x=}"`.
+          const eqMatch = /=\s*$/.exec(inner);
+          if (eqMatch && !/[=!<>]=\s*$/.test(inner)) {
+            inner = inner.slice(0, eqMatch.index);
+          }
+          const trimmed = inner.trim();
+          if (trimmed.length > 0 && depth < MAX_DEPTH - 5) {
+            const leadSpaces = inner.length - inner.trimStart().length;
+            const sub = parseInternal(trimmed, depth + 1);
+            const offset = baseStart + exprStart + leadSpaces;
+            const shift = (n: unknown): void => {
+              if (!n || typeof n !== 'object') {
+                return;
+              }
+              if (Array.isArray(n)) {
+                for (const item of n) {
+                  shift(item);
+                }
+                return;
+              }
+              const rec = n as Record<string, unknown>;
+              if (typeof rec.start === 'number') {
+                rec.start += offset;
+              }
+              if (typeof rec.end === 'number') {
+                rec.end += offset;
+              }
+              if (typeof rec.dotEnd === 'number') {
+                rec.dotEnd += offset;
+              }
+              if (typeof rec.argsStart === 'number') {
+                rec.argsStart += offset;
+              }
+              for (const k in rec) {
+                if (typeof rec[k] === 'object' && rec[k] !== null) {
+                  shift(rec[k]);
+                }
+              }
+            };
+            const firstStmt = sub.module.body[0];
+            if (firstStmt?.kind === 'ExprStmt') {
+              shift(firstStmt.value);
+              parts.push(firstStmt.value);
+            }
+          }
+          if (formatSpecStart >= 0 && formatSpecStart < specEnd && specDepth < 8) {
+            scanRange(formatSpecStart, specEnd, specDepth + 1);
+          }
+          i = j;
+          continue;
         }
-        i = j;
-        continue;
+        i++;
       }
-      i++;
-    }
+    };
+    scanRange(i, endLimit, 0);
     return parts;
   };
 
@@ -745,12 +761,16 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
   };
 
   const parseFactor = (): Expr => {
-    if (at('OP', '+') || at('OP', '-') || at('OP', '~')) {
-      const op = advance();
-      const operand = parseFactor();
-      return { kind: 'Unary', op: op.value, operand, start: op.start, end: operand.end };
+    const ops: Token[] = [];
+    while (at('OP', '+') || at('OP', '-') || at('OP', '~')) {
+      ops.push(advance());
     }
-    return parsePower();
+    let expr = parsePower();
+    for (let i = ops.length - 1; i >= 0; i--) {
+      const op = ops[i];
+      expr = { kind: 'Unary', op: op.value, operand: expr, start: op.start, end: expr.end };
+    }
+    return expr;
   };
 
   const parseTerm = (): Expr => {
@@ -848,12 +868,15 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
   };
 
   const parseNotExpr = (): Expr => {
-    if (match('KEYWORD', 'not')) {
-      const start = peek(-1).start;
-      const operand = parseNotExpr();
-      return { kind: 'Unary', op: 'not', operand, start, end: operand.end };
+    const starts: number[] = [];
+    while (match('KEYWORD', 'not')) {
+      starts.push(peek(-1).start);
     }
-    return parseCompare();
+    let expr = parseCompare();
+    for (let i = starts.length - 1; i >= 0; i--) {
+      expr = { kind: 'Unary', op: 'not', operand: expr, start: starts[i], end: expr.end };
+    }
+    return expr;
   };
 
   const parseAndExpr = (): Expr => {
@@ -1272,27 +1295,23 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
     const test = parseNamedExpr();
     expect('OP', ':');
     const body = parseSuite();
-    let orelse: Stmt[] = [];
-    const buildElif = (): If => {
+    const elifs: { start: number; test: Expr; body: Stmt[] }[] = [];
+    while (at('KEYWORD', 'elif')) {
       const elifStart = advance().start;
       const elifTest = parseNamedExpr();
       expect('OP', ':');
       const elifBody = parseSuite();
-      let elifElse: Stmt[] = [];
-      if (at('KEYWORD', 'elif')) {
-        elifElse = [buildElif()];
-      } else if (match('KEYWORD', 'else')) {
-        expect('OP', ':');
-        elifElse = parseSuite();
-      }
-      const end = elifElse[elifElse.length - 1]?.end ?? elifBody[elifBody.length - 1]?.end ?? elifTest.end;
-      return { kind: 'If', test: elifTest, body: elifBody, orelse: elifElse, start: elifStart, end };
-    };
-    if (at('KEYWORD', 'elif')) {
-      orelse = [buildElif()];
-    } else if (match('KEYWORD', 'else')) {
+      elifs.push({ start: elifStart, test: elifTest, body: elifBody });
+    }
+    let orelse: Stmt[] = [];
+    if (match('KEYWORD', 'else')) {
       expect('OP', ':');
       orelse = parseSuite();
+    }
+    for (let i = elifs.length - 1; i >= 0; i--) {
+      const e = elifs[i];
+      const elifEnd = orelse[orelse.length - 1]?.end ?? e.body[e.body.length - 1]?.end ?? e.test.end;
+      orelse = [{ kind: 'If', test: e.test, body: e.body, orelse, start: e.start, end: elifEnd }];
     }
     const end = orelse[orelse.length - 1]?.end ?? body[body.length - 1]?.end ?? test.end;
     return { kind: 'If', test, body, orelse, start, end };
@@ -1359,8 +1378,8 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
         }
         scan++;
       }
-      // `with (x, y) as z:` is a single tuple context manager, not a parenthesized with-item list.
-      if (isMulti && tokens[scan]?.kind === 'KEYWORD' && tokens[scan].value === 'as') {
+      // Parenthesized with-item lists (`with (a as x, b as y):`) must be followed directly by `:`.
+      if (isMulti && !(tokens[scan]?.kind === 'OP' && tokens[scan].value === ':')) {
         isMulti = false;
       }
       if (isMulti) {
