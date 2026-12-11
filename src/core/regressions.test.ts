@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { codeActions, organizeImports } from './actions';
 import { check } from './checks';
+import { compileErrors } from './compile';
 import { parseDocstring } from './docstrings';
 import { format } from './format';
+import { globToRegExp } from './glob';
 import { Index } from './index';
 import { pasteImportEditsFromSnapshot, snapshotCopiedImports } from './paste';
 import { parseCoberturaXml, parsePytestOutput } from './pytest';
-import { openDoc, Service } from './service';
+import { todos } from './ranges';
+import { openDoc, Service, unwrapTypeName } from './service';
+import { versionErrors } from './versions';
 
 function moduleNameFor(uri: string): string {
   const path = uri.replace(/^file:\/\/\//, '').replace(/\.py$/, '');
@@ -252,5 +256,121 @@ describe('pytest and paste fixes', () => {
     const edits = pasteImportEditsFromSnapshot(srcDoc.uri, snap, dstDoc);
     expect(edits.length).toBe(1);
     expect(edits[0].text).toContain('from math import sqrt');
+  });
+
+  it('parseCoberturaXml handles self-closing class tags and merges duplicates', () => {
+    const xml = '<coverage><class filename="empty.py" /><class filename="a.py"><lines><line number="1" hits="0"/></lines></class><class filename="a.py"><lines><line number="1" hits="2"/></lines></class></coverage>';
+    const cov = parseCoberturaXml(xml);
+    expect(cov.has('empty.py')).toBe(false);
+    expect(cov.get('a.py')).toEqual(new Map([[1, 2]]));
+  });
+
+  it('snapshotCopiedImports resolves relative imports to absolute module paths', () => {
+    const srcDoc = openDoc('file:///pkg/mod.py', 'from .utils import helper\n\nres = helper()\n', 'pkg.mod', false);
+    const start = srcDoc.src.indexOf('res');
+    const snap = snapshotCopiedImports(srcDoc, { start, end: srcDoc.src.length });
+    expect(snap).toEqual([{ local: 'helper', line: 'from pkg.utils import helper' }]);
+  });
+});
+
+describe('pass-2 language, intelligence, and DX fixes', () => {
+  it('keeps parenthesized Name spans exact for references', () => {
+    const src = 'def f(x):\n    return (x)\n';
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const res = service.resolve(doc, src.indexOf('x)'));
+    expect(res?.local).toBeDefined();
+    const refs = service.references(doc, res!);
+    expect(refs.map((r) => src.slice(r.start, r.end))).toEqual(['x', 'x']);
+  });
+
+  it('lexes and parses f-string alignment specifiers, fill quotes, and backslash before brace', () => {
+    const doc = openDoc('file:///a.py', 'a = f"{255:=#10x}"\nb = f"{x:\'<10}"\nc = f"\\{y}"\n', 'a', false);
+    expect(doc.errors).toEqual([]);
+  });
+
+  it('parses PEP 696 starred TypeVarTuple defaults', () => {
+    const doc = openDoc('file:///a.py', 'class Box[*Ts = *tuple[int, str]]:\n    pass\n', 'a', false);
+    expect(doc.errors).toEqual([]);
+  });
+
+  it('flags *args after **kwargs in compileErrors and PEP 758 except A, B in versionErrors', () => {
+    const badFn = openDoc('file:///a.py', 'def f(**kwargs, *args):\n    pass\n', 'a', false);
+    expect(compileErrors(badFn.module).some((e) => e.message.includes('**kwargs'))).toBe(true);
+
+    const pep758 = openDoc('file:///b.py', 'try:\n    pass\nexcept ValueError, TypeError:\n    pass\n', 'b', false);
+    expect(versionErrors(pep758.module, '3.13').some((e) => e.message.includes('PEP 758'))).toBe(true);
+    expect(versionErrors(pep758.module, '3.14')).toEqual([]);
+  });
+
+  it('todos() ignores empty keywords and globToRegExp supports wildcards inside braces', () => {
+    const doc = openDoc('file:///a.py', '# TODO: fix\n', 'a', false);
+    expect(todos(doc, ['TODO', '']).length).toBe(1);
+    const re = globToRegExp('**/{*.egg-info,__pycache__}/**');
+    expect(re.test('foo/bar.egg-info/PKG-INFO')).toBe(true);
+    expect(re.test('pkg/__pycache__/a.pyc')).toBe(true);
+    expect(re.test('pkg/main.py')).toBe(false);
+  });
+
+  it('formatter preserves unary/star/except* spacing', () => {
+    const src = 'x = a if b else -1\nfor *a, b in xs:\n    pass\nmatch v:\n    case -1:\n        pass\ntry:\n    pass\nexcept* ValueError:\n    pass\n';
+    expect(applyFormat(src)).toBe(src);
+  });
+
+  it('parseDocstring handles NumPy colons in descriptions, Google Deprecated body, and NumPy Raises', () => {
+    const np = parseDocstring('"""Summary.\n\nParameters\n----------\nx : int\n    Note: must be positive.\n\nRaises\n------\nValueError\n    When x <= 0.\n"""');
+    expect(Object.keys(np.notes.params ?? {})).toEqual(['x']);
+    expect(np.notes.params?.x).toContain('Note: must be positive.');
+    expect(np.notes.raises).toEqual([{ type: 'ValueError', text: 'When x <= 0.' }]);
+
+    const dep = parseDocstring('"""Summary.\n\nDeprecated:\n    Use new_fn() instead.\n"""');
+    expect(dep.deprecated).toBe(true);
+    expect(dep.notes.deprecated).toContain('Use new_fn()');
+  });
+
+  it('resolves from pkg import submod, nested generic unwrapping, super(), containers, and closures', () => {
+    const { docs, service } = makeEnv({
+      'file:///pkg/__init__.py': '',
+      'file:///pkg/sub.py': 'def helper() -> int:\n    return 1\n',
+      'file:///main.py': [
+        'from pkg import sub',
+        'class Base:',
+        '    def greet(self) -> str: ...',
+        'class Child(Base):',
+        '    def run(self, users: list[Base], mapping: dict[str, Base], maybe: Base | None):',
+        '        super().greet()',
+        '        for u in users:',
+        '            u.greet()',
+        '        mapping["k"].greet()',
+        '        if maybe is not None:',
+        '            maybe.greet()',
+        '        outer_val = 42',
+        '        def inner():',
+        '            return outer_val',
+        'sub.helper()',
+        '',
+      ].join('\n'),
+    });
+    const doc = docs.get('file:///main.py')!;
+    expect(unwrapTypeName('Optional[dict[str, int]]')).toBe('dict');
+    expect(unwrapTypeName('Union[None, list[str | int]]')).toBe('list');
+    expect(service.resolve(doc, doc.src.indexOf('sub.helper'))?.moduleName).toBe('pkg.sub');
+    expect(service.resolve(doc, doc.src.indexOf('super().greet') + 8)?.syms[0]?.fqn).toBe('main.Base.greet');
+    expect(service.resolve(doc, doc.src.indexOf('u.greet') + 2)?.syms[0]?.fqn).toBe('main.Base.greet');
+    expect(service.resolve(doc, doc.src.indexOf('mapping["k"].greet') + 13)?.syms[0]?.fqn).toBe('main.Base.greet');
+    expect(service.resolve(doc, doc.src.indexOf('maybe.greet') + 6)?.syms[0]?.fqn).toBe('main.Base.greet');
+    expect(service.resolve(doc, doc.src.lastIndexOf('outer_val'))?.local?.name).toBe('outer_val');
+  });
+
+  it('preserves string forward-ref annotations and PEP 484 explicit re-exports', () => {
+    const src = 'from helpers import util as util\nfrom models import User\n\nx: "User"\n';
+    const { docs, service } = makeEnv({
+      'file:///models.py': 'class User:\n    pass\n',
+      'file:///helpers.py': 'def util(): ...\n',
+      'file:///a.py': src,
+    });
+    const doc = docs.get('file:///a.py')!;
+    expect(check(doc, service).filter((p) => p.code === 'unused-import')).toEqual([]);
+    expect(organizeImports(doc)).toEqual([]);
   });
 });

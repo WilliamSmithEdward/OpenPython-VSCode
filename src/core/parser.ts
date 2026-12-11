@@ -129,7 +129,7 @@ export function parse(src: string): ParseResult {
       }
       let def: Expr | undefined;
       if (match('OP', '=')) {
-        def = parseExpr();
+        def = paramKind === 'typevartuple' ? parseStarNamedExpr() : parseExpr();
       }
       const end = (def ?? bound ?? name).end;
       params.push({ kind: 'TypeParam', paramKind, name, bound, default: def, start, end });
@@ -283,7 +283,12 @@ export function parse(src: string): ParseResult {
     while (i < endLimit) {
       const ch = raw[i];
       if (ch === '\\') {
-        i += 2;
+        const next = raw[i + 1];
+        if (next === '\\' || next === "'" || next === '"' || next === '\n' || next === '\r') {
+          i += 2;
+        } else {
+          i++;
+        }
         continue;
       }
       if (ch === '{') {
@@ -323,15 +328,15 @@ export function parse(src: string): ParseResult {
             j++;
             continue;
           }
-          if (c === "'" || c === '"') {
+          if (foundColonOrConv < 0 && (c === "'" || c === '"')) {
             inQuote = c;
             inTriple = raw[j + 1] === c && raw[j + 2] === c;
             j += inTriple ? 3 : 1;
             continue;
           }
-          if (c === '(' || c === '[') {
+          if (foundColonOrConv < 0 && (c === '(' || c === '[')) {
             parenDepth++;
-          } else if (c === ')' || c === ']') {
+          } else if (foundColonOrConv < 0 && (c === ')' || c === ']')) {
             parenDepth--;
           } else if (c === '{') {
             braceDepth++;
@@ -345,7 +350,7 @@ export function parse(src: string): ParseResult {
           } else if (braceDepth === 1 && parenDepth === 0 && foundColonOrConv < 0) {
             if (c === '!' && (raw[j + 1] === 'r' || raw[j + 1] === 's' || raw[j + 1] === 'a')) {
               foundColonOrConv = j;
-            } else if (c === ':' && raw[j + 1] !== '=') {
+            } else if (c === ':') {
               foundColonOrConv = j;
             }
           }
@@ -535,8 +540,10 @@ export function parse(src: string): ParseResult {
         }
         const close = expect('OP', ')');
         first.paren = true;
-        first.start = t.start;
-        first.end = close.end;
+        if (first.kind !== 'Name' && first.kind !== 'Literal') {
+          first.start = t.start;
+          first.end = close.end;
+        }
         return first;
       }
       if (match('OP', '[')) {
@@ -1435,7 +1442,7 @@ export function parse(src: string): ParseResult {
         if (tk.kind === 'OP' && tk.value === ':') {
           // Next token should be NEWLINE (or simple stmt), not an assignment or slice.
           const after = tokens[scan + 1];
-          return after?.kind === 'NEWLINE';
+          return scan > idx + 1 && after?.kind === 'NEWLINE';
         }
         if (tk.kind === 'OP' && (tk.value === '=' || AUG_OPS.has(tk.value))) {
           return false;

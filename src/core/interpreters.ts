@@ -104,14 +104,6 @@ export function discoverInterpreterCandidates(opts: DiscoverOptions = {}): Inter
         }
       }
     }
-    for (const dir of storeDirs) {
-      for (const exe of ['python.exe', 'python3.exe']) {
-        const candidate = join(dir, exe);
-        if (exists(candidate)) {
-          add(`${exe.replace(/\.exe$/i, '')} (WindowsApps)`, candidate);
-        }
-      }
-    }
     for (const dir of [...normalDirs, ...storeDirs]) {
       const pyLauncher = join(dir, 'py.exe');
       if (exists(pyLauncher)) {
@@ -137,12 +129,37 @@ export function discoverInterpreterCandidates(opts: DiscoverOptions = {}): Inter
         }
       }
     }
+    // WindowsApps Store stubs last among explicit paths so real installs win.
+    for (const dir of storeDirs) {
+      for (const exe of ['python.exe', 'python3.exe']) {
+        const candidate = join(dir, exe);
+        if (exists(candidate)) {
+          add(`${exe.replace(/\.exe$/i, '')} (WindowsApps)`, candidate);
+        }
+      }
+    }
   } else {
     for (const dir of pathDirs) {
       for (const exe of ['python3', 'python']) {
         const candidate = join(dir, exe);
         if (exists(candidate)) {
           add(`${exe} (PATH)`, candidate);
+        }
+      }
+    }
+    const extraDirs: [string, string][] = [];
+    if (platform === 'darwin') {
+      extraDirs.push(['/opt/homebrew/bin', 'Homebrew'], ['/usr/local/bin', 'usr/local']);
+    }
+    const home = env.HOME?.trim();
+    if (home) {
+      extraDirs.push([join(home, '.pyenv', 'shims'), 'pyenv']);
+    }
+    for (const [dir, label] of extraDirs) {
+      for (const exe of ['python3', 'python']) {
+        const candidate = join(dir, exe);
+        if (exists(candidate)) {
+          add(`${exe} (${label})`, candidate);
         }
       }
     }

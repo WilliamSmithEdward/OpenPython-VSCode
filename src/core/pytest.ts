@@ -42,10 +42,10 @@ export function discoverTests(doc: Doc, relativePath: string, index: Index): Dis
   const tests: DiscoveredTest[] = [];
   const isTestFile = isTestFilePath(normPath);
 
-  const testMethodsOf = (cls: Sym): DiscoveredTest[] => {
+  const testMethodsOf = (cls: Sym, isTestCase: boolean): DiscoveredTest[] => {
     const out: DiscoveredTest[] = [];
     for (const m of cls.members ?? []) {
-      if (m.kind === 'method' && m.name.startsWith('test')) {
+      if (m.kind === 'method' && (isTestCase ? m.name.startsWith('test') : m.name.startsWith('test_'))) {
         out.push({
           id: `${normPath}::${cls.name}::${m.name}`,
           label: m.name,
@@ -59,7 +59,7 @@ export function discoverTests(doc: Doc, relativePath: string, index: Index): Dis
   };
 
   for (const sym of doc.info.symbols) {
-    if (sym.kind === 'function' && isTestFile && sym.name.startsWith('test')) {
+    if (sym.kind === 'function' && isTestFile && sym.name.startsWith('test_')) {
       tests.push({
         id: `${normPath}::${sym.name}`,
         label: sym.name,
@@ -69,8 +69,9 @@ export function discoverTests(doc: Doc, relativePath: string, index: Index): Dis
       });
     } else if (sym.kind === 'class') {
       const isTestCase = index.hierarchy(sym.fqn).some((c) => c.name === 'TestCase');
-      if (isTestCase || (isTestFile && sym.name.startsWith('Test'))) {
-        const methods = testMethodsOf(sym);
+      const hasInit = (sym.members ?? []).some((m) => m.name === '__init__');
+      if (isTestCase || (isTestFile && sym.name.startsWith('Test') && !hasInit)) {
+        const methods = testMethodsOf(sym, isTestCase);
         if (methods.length > 0) {
           tests.push({
             id: `${normPath}::${sym.name}`,
@@ -137,21 +138,25 @@ export function parsePytestOutput(stdout: string): PytestResult[] {
 /** Parses Cobertura XML coverage output (`coverage.xml` from `pytest --cov --cov-report=xml`). */
 export function parseCoberturaXml(xml: string): Map<string, Map<number, number>> {
   const files = new Map<string, Map<number, number>>();
-  const classRe = /<class\b[^>]*filename="([^"]+)"[^>]*>([\s\S]*?)<\/class>/g;
+  const classRe = /<class\b[^>]*filename="([^"]+)"[^>]*?(?:\/>|>([\s\S]*?)<\/class>)/g;
   const lineTagRe = /<line\b([^>]*)/g;
   const numRe = /\bnumber="(\d+)"/;
   const hitsRe = /\bhits="(\d+)"/;
   let cm: RegExpExecArray | null;
   while ((cm = classRe.exec(xml)) !== null) {
     const filename = cm[1];
+    const body = cm[2];
+    if (!body) continue;
     const lines = files.get(filename) ?? new Map<number, number>();
     let lm: RegExpExecArray | null;
     lineTagRe.lastIndex = 0;
-    while ((lm = lineTagRe.exec(cm[2])) !== null) {
+    while ((lm = lineTagRe.exec(body)) !== null) {
       const numMatch = numRe.exec(lm[1]);
       const hitsMatch = hitsRe.exec(lm[1]);
       if (numMatch && hitsMatch) {
-        lines.set(Number(numMatch[1]), Number(hitsMatch[1]));
+        const lineNum = Number(numMatch[1]);
+        const hits = Number(hitsMatch[1]);
+        lines.set(lineNum, Math.max(lines.get(lineNum) ?? 0, hits));
       }
     }
     files.set(filename, lines);

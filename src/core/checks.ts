@@ -56,8 +56,16 @@ function silencedLines(doc: Doc, lineAt: (offset: number) => number): Map<number
       continue;
     }
     const targetLine = lineAt(c.start) + (/ignore-next-line/i.test(c.text) ? 1 : 0);
+    const existing = map.get(targetLine);
+    if (existing === 'all') {
+      continue;
+    }
     if (m[1]) {
-      const codes = new Set(m[1].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+      const codes = existing ?? new Set<string>();
+      for (const s of m[1].split(',')) {
+        const trimmed = s.trim().toLowerCase();
+        if (trimmed) codes.add(trimmed);
+      }
       map.set(targetLine, codes);
     } else {
       map.set(targetLine, 'all');
@@ -283,10 +291,31 @@ export function check(doc: Doc, service: Service): Problem[] {
   // 1. Unreachable statements.
   checkUnreachable(doc.module.body, out);
 
-  // 2. Collect all referenced identifiers across the module (including type annotations & f-string parts).
+  // 2. Collect all referenced identifiers across the module (including type annotations, forward-ref strings & f-string parts).
   const usedNames = new Set<string>(doc.info.exports ?? []);
+  const addStringAnnotationNames = (expr: Expr | undefined): void => {
+    if (!expr) return;
+    walk(expr, (n) => {
+      if (n.kind === 'Literal' && n.type === 'str' && !n.parts) {
+        const matches = n.raw.match(/[A-Za-z_]\w*/g);
+        if (matches) {
+          for (const id of matches) usedNames.add(id);
+        }
+      }
+    });
+  };
   const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
   walk(doc.module, (node, ancestors) => {
+    if (node.kind === 'Alias' && node.asname && node.name.length === 1 && node.asname.name === node.name[0].name) {
+      // PEP 484 explicit re-export (`from foo import bar as bar` or `import x as x`).
+      usedNames.add(node.asname.name);
+      return;
+    }
+    if (node.kind === 'AnnAssign') {
+      addStringAnnotationNames(node.annotation);
+    } else if (node.kind === 'TypeAlias') {
+      addStringAnnotationNames(node.value);
+    }
     if (node.kind === 'Name') {
       usedNames.add(node.name);
       if (service.hasDeprecatedName(node.name)) {
@@ -319,6 +348,10 @@ export function check(doc: Doc, service: Service): Problem[] {
     } else if (node.kind === 'Dict') {
       checkDuplicateDictKeys(node, out);
     } else if (node.kind === 'FunctionDef') {
+      addStringAnnotationNames(node.returns);
+      for (const p of node.params) {
+        addStringAnnotationNames(p.annotation);
+      }
       checkUnusedLocals(node, out);
       // Flag mutable literal defaults (`def f(x=[], y={}):`), a classic Python pitfall.
       for (const p of node.params) {

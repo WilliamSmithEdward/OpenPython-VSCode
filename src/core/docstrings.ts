@@ -25,9 +25,12 @@ export function unquoteDocstring(raw: string): string {
   }
   const quote = raw[quoteIdx];
   const triple = raw[quoteIdx + 1] === quote && raw[quoteIdx + 2] === quote;
-  const inner = triple
-    ? raw.slice(quoteIdx + 3, raw.length - 3)
-    : raw.slice(quoteIdx + 1, raw.length - 1);
+  const delim = triple ? quote.repeat(3) : quote;
+  const start = quoteIdx + delim.length;
+  const end = raw.length >= start + delim.length && raw.endsWith(delim)
+    ? raw.length - delim.length
+    : raw.length;
+  const inner = raw.slice(start, end);
 
   const lines = inner.replace(/\r\n?/g, '\n').split('\n');
   if (lines.length === 0) {
@@ -71,7 +74,7 @@ export function parseDocstring(raw: string | undefined): DocInfo {
   let deprecated = false;
   let deprecatedText: string | undefined;
 
-  type Section = 'summary' | 'args' | 'returns' | 'raises' | 'other';
+  type Section = 'summary' | 'args' | 'returns' | 'raises' | 'deprecated' | 'other';
   let section: Section = 'summary';
   let currentParam: string | undefined;
   let paramIndent = -1;
@@ -81,13 +84,13 @@ export function parseDocstring(raw: string | undefined): DocInfo {
     const trimmed = line.trim();
 
     // reST / Sphinx field lists: `:param name:`, `:type name:`, `:returns:`, `:raises Exc:`
-    if (/^:type\s+\w+\s*:/.test(trimmed)) {
+    if (/^:type\s+\*{0,2}\w+\s*:/.test(trimmed)) {
       continue;
     }
-    const restParam = /^:(?:param|arg|argument|key|keyword)\s+(?:[\w.|[\]\s]+\s+)?(\w+)\s*:\s*(.*)$/.exec(trimmed);
+    const restParam = /^:(?:param|arg|argument|key|keyword)\s+(?:[^:]+\s+)?(\*{0,2}\w+)\s*:\s*(.*)$/.exec(trimmed);
     if (restParam) {
       section = 'args';
-      currentParam = restParam[1];
+      currentParam = restParam[1].replace(/^\*+/, '');
       paramIndent = -1;
       params[currentParam] = restParam[2].trim();
       continue;
@@ -125,7 +128,7 @@ export function parseDocstring(raw: string | undefined): DocInfo {
         section = 'raises';
       } else if (h === 'deprecated') {
         deprecated = true;
-        section = 'other';
+        section = 'deprecated';
       } else {
         section = 'other';
       }
@@ -183,6 +186,7 @@ export function parseDocstring(raw: string | undefined): DocInfo {
         // NumPy style: `name : type`
         const npParam = /^(\*{0,2}\w+)\s*:\s*(.*)$/.exec(trimmed);
         if (npParam) {
+          paramIndent = indent;
           currentParam = npParam[1].replace(/^\*+/, '');
           params[currentParam] = '';
         }
@@ -191,13 +195,20 @@ export function parseDocstring(raw: string | undefined): DocInfo {
       if (trimmed) {
         returns = returns ? `${returns} ${trimmed}` : trimmed;
       }
+    } else if (section === 'deprecated') {
+      if (trimmed) {
+        deprecatedText = deprecatedText ? `${deprecatedText} ${trimmed}` : trimmed;
+      }
     } else if (section === 'raises') {
       if (!trimmed) {
         continue;
       }
+      const indent = line.length - line.trimStart().length;
       const gRaise = /^\s*([\w.]+)\s*:\s*(.*)$/.exec(line);
       if (gRaise) {
         raises.push({ type: gRaise[1], text: gRaise[2].trim() });
+      } else if (indent === 0 && /^([\w.]+)$/.test(trimmed)) {
+        raises.push({ type: trimmed, text: '' });
       } else if (raises.length > 0 && (line.startsWith('  ') || line.startsWith('\t'))) {
         raises[raises.length - 1].text = `${raises[raises.length - 1].text} ${trimmed}`.trim();
       }

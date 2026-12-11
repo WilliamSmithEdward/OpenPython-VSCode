@@ -41,7 +41,7 @@ export function toRemotePath(localPath: string, mappings?: PathMappings): string
 }
 
 export const DEBUGGER_SCRIPT = `
-import bdb, ctypes, fnmatch, json, os, re, runpy, socket, sys
+import bdb, ctypes, fnmatch, itertools, json, os, re, runpy, socket, sys
 
 class _OpenPythonDebugger(bdb.Bdb):
     def __init__(self, host, port, stop_on_entry, skip_files=None):
@@ -74,12 +74,18 @@ class _OpenPythonDebugger(bdb.Bdb):
         line = self._rfile.readline()
         return json.loads(line) if line else None
 
+    def _is_internal(self, filename):
+        if not filename or filename.startswith("<"):
+            return True
+        fn = os.path.abspath(filename)
+        base = os.path.basename(fn)
+        return base in ("bdb.py", "runpy.py") or fn.endswith("<string>")
+
     def _collect_frames(self, frame):
         frames = []
         cur = frame
         while cur is not None:
-            fn = os.path.abspath(cur.f_code.co_filename)
-            if not fn.endswith("<string>") and "bdb.py" not in fn and "runpy.py" not in fn:
+            if not self._is_internal(cur.f_code.co_filename):
                 frames.append(cur)
             cur = cur.f_back
         return frames
@@ -97,12 +103,12 @@ class _OpenPythonDebugger(bdb.Bdb):
             return rid
         return 0
 
-    def _serialize_mapping(self, mapping):
+    def _serialize_mapping(self, mapping, filter_dunders=False):
         out = []
-        items = list(mapping.items())[:100] if isinstance(mapping, dict) else list(enumerate(list(mapping)[:100]))
+        items = itertools.islice(mapping.items(), 100) if isinstance(mapping, dict) else enumerate(itertools.islice(mapping, 100))
         for k, v in items:
             ks = str(k)
-            if ks.startswith("__") and ks.endswith("__"):
+            if filter_dunders and ks.startswith("__") and ks.endswith("__"):
                 continue
             try:
                 rep = repr(v)
@@ -134,6 +140,9 @@ class _OpenPythonDebugger(bdb.Bdb):
         return re.sub(r"\\{([^}]+)\\}", repl, template)
 
     def user_line(self, frame):
+        if self._is_internal(frame.f_code.co_filename):
+            self.set_step()
+            return
         is_break = self.break_here(frame)
         if not self._started:
             self._started = True
@@ -167,8 +176,12 @@ class _OpenPythonDebugger(bdb.Bdb):
 
     def user_exception(self, frame, exc_info):
         exc_type, exc_val, _ = exc_info
-        self._send({"event": "output", "text": f"Exception: {exc_type.__name__}: {exc_val}\\n"})
+        if exc_type in (StopIteration, GeneratorExit) or self._is_internal(frame.f_code.co_filename):
+            return
+        if self._is_skipped(os.path.abspath(frame.f_code.co_filename)):
+            return
         if self._break_on_exceptions:
+            self._send({"event": "output", "text": f"Exception: {exc_type.__name__}: {exc_val}\\n"})
             self._pause("exception", frame)
 
     def _pause(self, reason, frame):
@@ -238,7 +251,7 @@ class _OpenPythonDebugger(bdb.Bdb):
                     if 0 <= fid < len(self._frames):
                         f = self._frames[fid]
                         data = f.f_locals if scope == "locals" else f.f_globals
-                self._send({"event": "variables", "seq": cmd.get("seq"), "variables": self._serialize_mapping(data)})
+                self._send({"event": "variables", "seq": cmd.get("seq"), "variables": self._serialize_mapping(data, filter_dunders=(ref < 1000))})
             elif op == "setVariable":
                 fid = int(cmd.get("frameId", 0))
                 scope = cmd.get("scope", "locals")

@@ -3,7 +3,7 @@
  * active virtual environment site-packages, and open unsaved editors.
  */
 import { access, readdir, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import * as vscode from 'vscode';
 import type { Span } from './core/ast';
 import { globToRegExp, matchesAny } from './core/glob';
@@ -195,7 +195,7 @@ export class Workspace implements vscode.Disposable {
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => void this.scan()),
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (e.affectsConfiguration('openpython.index')) {
+        if (e.affectsConfiguration('openpython.index') || e.affectsConfiguration('openpython.python.executable')) {
           this.excludes.clear();
           void this.scan();
         }
@@ -408,10 +408,21 @@ export class Workspace implements vscode.Disposable {
     }
   }
 
-  /** Finds a `.venv` or `venv` site-packages directory in a workspace folder, if present. */
+  /** Finds site-packages from configured Python executable or `.venv` / `venv` / `env` in `folder`. */
   private async findSitePackages(folder: vscode.WorkspaceFolder): Promise<string | undefined> {
-    for (const venvName of ['.venv', 'venv']) {
-      const base = join(folder.uri.fsPath, venvName);
+    const bases: string[] = [];
+    const configured = vscode.workspace.getConfiguration('openpython.python', folder).get<string>('executable', '').trim();
+    if (configured) {
+      const binDir = dirname(configured);
+      bases.push(dirname(binDir));
+    }
+    for (const venvName of ['.venv', 'venv', 'env']) {
+      bases.push(join(folder.uri.fsPath, venvName));
+    }
+    const seen = new Set<string>();
+    for (const base of bases) {
+      if (seen.has(base)) continue;
+      seen.add(base);
       if (!(await this.pathExists(base))) {
         continue;
       }
@@ -502,9 +513,12 @@ export class Workspace implements vscode.Disposable {
           .map((uri) => ({ uri, moduleName: this.moduleNameFor(uri) }));
 
         const maxSize = this.maxFileSize();
-        const pending = [...stubItems, ...wsFiles];
-        for (let i = 0; i < pending.length; i += BATCH) {
-          await Promise.all(pending.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize)));
+        // Bundled stdlib stubs are always indexed regardless of the user's maxFileSize setting.
+        for (let i = 0; i < stubItems.length; i += BATCH) {
+          await Promise.all(stubItems.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, Number.POSITIVE_INFINITY)));
+        }
+        for (let i = 0; i < wsFiles.length; i += BATCH) {
+          await Promise.all(wsFiles.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize)));
         }
 
         // 3. Active virtual environment site-packages (when enabled).

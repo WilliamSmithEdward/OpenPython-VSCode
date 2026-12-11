@@ -19,8 +19,8 @@ const BINARY_SPACED = new Set([
 const UNARY_PREFIX_PREV = new Set([
   '(', '[', '{', ',', ':', ';', '=', '+=', '-=', '*=', '/=', '//=', '%=', '**=',
   '&=', '|=', '^=', '>>=', '<<=', '@=', ':=', '==', '!=', '<=', '>=', '<', '>',
-  '+', '-', '*', '/', '//', '%', '@', '&', '|', '^', '<<', '>>', '**', '->',
-  'return', 'yield', 'if', 'elif', 'while', 'and', 'or', 'not', 'in', 'is', 'assert', 'raise', 'lambda',
+  '+', '-', '*', '/', '//', '%', '@', '&', '|', '^', '<<', '>>', '**', '->', '~',
+  'return', 'yield', 'if', 'elif', 'else', 'for', 'while', 'and', 'or', 'not', 'in', 'is', 'assert', 'raise', 'lambda', 'await',
 ]);
 
 function sameTokens(a: readonly Token[], b: readonly Token[]): boolean {
@@ -81,19 +81,28 @@ export function format(src: string): Edit[] | undefined {
     prevOnSameLine = sameLineWithPrev;
   }
 
-  // Apply gap edits first to produce candidate text, then normalize trailing spaces & final newline.
+  // Apply gap edits in one linear forward pass, then normalize trailing spaces & final newline.
   let out = src;
-  for (let i = edits.length - 1; i >= 0; i--) {
-    const e = edits[i];
-    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+  if (edits.length > 0) {
+    const chunks: string[] = [];
+    let cursor = 0;
+    for (const e of edits) {
+      chunks.push(src.slice(cursor, e.start), e.text);
+      cursor = e.end;
+    }
+    chunks.push(src.slice(cursor));
+    out = chunks.join('');
   }
 
-  // Track which lines fall inside multiline string literals so we never strip spaces or blank lines inside them.
-  const outLex = lex(out);
+  // Track which lines fall inside multiline string literals using the original token stream
+  // (single-line gap edits never change line numbers).
   const protectedLines = new Set<number>();
-  if (outLex.errors.length === 0) {
+  const multilineStrings = lexed.tokens.filter(
+    (t) => t.kind === 'STRING' && (t.value.includes('\n') || t.value.includes('\r')),
+  );
+  if (multilineStrings.length > 0) {
     const lineStarts: number[] = [0];
-    for (let idx = out.indexOf('\n'); idx >= 0; idx = out.indexOf('\n', idx + 1)) {
+    for (let idx = src.indexOf('\n'); idx >= 0; idx = src.indexOf('\n', idx + 1)) {
       lineStarts.push(idx + 1);
     }
     const lineOf = (offset: number): number => {
@@ -109,13 +118,11 @@ export function format(src: string): Edit[] | undefined {
       }
       return lo;
     };
-    for (const t of outLex.tokens) {
-      if (t.kind === 'STRING' && (t.value.includes('\n') || t.value.includes('\r'))) {
-        const startLine = lineOf(t.start);
-        const endLine = lineOf(Math.max(t.start, t.end - 1));
-        for (let ln = startLine; ln <= endLine; ln++) {
-          protectedLines.add(ln);
-        }
+    for (const t of multilineStrings) {
+      const startLine = lineOf(t.start);
+      const endLine = lineOf(Math.max(t.start, t.end - 1));
+      for (let ln = startLine; ln <= endLine; ln++) {
+        protectedLines.add(ln);
       }
     }
   }
@@ -123,12 +130,14 @@ export function format(src: string): Edit[] | undefined {
   // Strip trailing horizontal whitespace on each line (outside multiline strings).
   const lines = out.split(/\r\n|\n/);
   const cleanedLines: string[] = [];
+  const cleanedProtected: boolean[] = [];
   let blankRun = 0;
   for (let ln = 0; ln < lines.length; ln++) {
     const line = lines[ln];
     if (protectedLines.has(ln)) {
       blankRun = 0;
       cleanedLines.push(line);
+      cleanedProtected.push(true);
       continue;
     }
     const trimmed = line.replace(/[ \t]+$/, '');
@@ -136,14 +145,17 @@ export function format(src: string): Edit[] | undefined {
       blankRun++;
       if (blankRun <= 2) {
         cleanedLines.push('');
+        cleanedProtected.push(false);
       }
     } else {
       blankRun = 0;
       cleanedLines.push(trimmed);
+      cleanedProtected.push(false);
     }
   }
-  while (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] === '' && !protectedLines.has(cleanedLines.length - 1)) {
+  while (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] === '' && !cleanedProtected[cleanedLines.length - 1]) {
     cleanedLines.pop();
+    cleanedProtected.pop();
   }
   const finalSrc = cleanedLines.length > 0 ? cleanedLines.join(eol) + eol : '';
 
@@ -183,11 +195,24 @@ function spaceBetween(prev: Token, curr: Token, prevPrev: Token | undefined, par
     return ' ';
   }
 
+  // `except* ValueError:` (PEP 654) keeps `*` attached to `except` and spaced before the exception type.
+  if (prev.kind === 'KEYWORD' && prev.value === 'except' && curr.kind === 'OP' && curr.value === '*') {
+    return '';
+  }
+  if (prevPrev?.kind === 'KEYWORD' && prevPrev.value === 'except' && prev.kind === 'OP' && prev.value === '*') {
+    return ' ';
+  }
+
   // Binary operators: skip unary `+`/`-`/`*` (unpacking/varargs) and decorator `@` at line start.
   const isUnaryOp = (v: string): boolean => v === '+' || v === '-' || v === '*';
-  const isUnaryCurr = (isUnaryOp(curr.value) && (prev.kind === 'OP' || prev.kind === 'KEYWORD') && UNARY_PREFIX_PREV.has(prev.value))
+  const isUnaryPrefix = (t: Token | undefined, before: Token | undefined): boolean =>
+    Boolean(t && (
+      ((t.kind === 'OP' || t.kind === 'KEYWORD') && UNARY_PREFIX_PREV.has(t.value))
+      || (!before && t.kind === 'NAME' && t.value === 'case')
+    ));
+  const isUnaryCurr = (isUnaryOp(curr.value) && isUnaryPrefix(prev, prevPrev))
     || (curr.value === '*' && prev.kind === 'OP' && (prev.value === '(' || prev.value === '[' || prev.value === '{' || prev.value === ','));
-  const isUnaryPrev = (isUnaryOp(prev.value) && (!prevPrev || ((prevPrev.kind === 'OP' || prevPrev.kind === 'KEYWORD') && UNARY_PREFIX_PREV.has(prevPrev.value))))
+  const isUnaryPrev = (isUnaryOp(prev.value) && (!prevPrev || isUnaryPrefix(prevPrev, undefined)))
     || (prev.value === '@' && !prevPrev);
 
   if (!isUnaryCurr && curr.kind === 'OP' && BINARY_SPACED.has(curr.value)) {

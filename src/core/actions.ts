@@ -38,15 +38,35 @@ function lineBounds(src: string, start: number, end: number): { lineStart: numbe
   return { lineStart, lineEnd, indent: indentMatch ? indentMatch[0] : '' };
 }
 
-/** Collects all identifier names referenced in `doc` outside import statements. */
+/** Collects all identifier names referenced in `doc` outside import statements (including string annotations). */
 function referencedNames(doc: Doc): Set<string> {
   const used = new Set<string>(doc.info.exports ?? []);
+  const addStringAnnotationNames = (expr: Expr | undefined): void => {
+    if (!expr) return;
+    walk(expr, (n) => {
+      if (n.kind === 'Literal' && n.type === 'str' && !n.parts) {
+        const matches = n.raw.match(/[A-Za-z_]\w*/g);
+        if (matches) {
+          for (const id of matches) used.add(id);
+        }
+      }
+    });
+  };
   walk(doc.module, (node) => {
     if (node.kind === 'Import' || node.kind === 'ImportFrom') {
       return false;
     }
     if (node.kind === 'Name') {
       used.add(node.name);
+    } else if (node.kind === 'AnnAssign') {
+      addStringAnnotationNames(node.annotation);
+    } else if (node.kind === 'TypeAlias') {
+      addStringAnnotationNames(node.value);
+    } else if (node.kind === 'FunctionDef') {
+      addStringAnnotationNames(node.returns);
+      for (const p of node.params) {
+        addStringAnnotationNames(p.annotation);
+      }
     }
   });
   return used;
@@ -81,8 +101,9 @@ export function organizeImports(doc: Doc): Edit[] {
   for (const stmt of block) {
     if (stmt.kind === 'Import') {
       const kept = stmt.names.filter((a) => {
+        const isExplicitReexport = Boolean(a.asname && a.name.length === 1 && a.asname.name === a.name[0].name);
         const local = a.asname?.name ?? a.name[0]?.name ?? '';
-        return isInit || !local || local.startsWith('_') || used.has(local);
+        return isInit || isExplicitReexport || !local || local.startsWith('_') || used.has(local);
       });
       const prefix = stmt.lazy ? 'lazy ' : '';
       for (const alias of kept) {
@@ -98,7 +119,8 @@ export function organizeImports(doc: Doc): Edit[] {
       const dots = '.'.repeat(stmt.level);
       const isFuture = stmt.level === 0 && mod === '__future__';
       const kept = stmt.names.filter((a) => {
-        if (a.star || isFuture || isInit) return true;
+        const isExplicitReexport = Boolean(a.asname && a.name.length === 1 && a.asname.name === a.name[0].name);
+        if (a.star || isFuture || isInit || isExplicitReexport) return true;
         const local = a.asname?.name ?? a.name[0]?.name ?? '';
         return !local || local.startsWith('_') || used.has(local);
       });
@@ -246,13 +268,34 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
       if (org.length > 0) {
         out.push({ title: 'Remove unused imports', kind: 'quickfix', edits: org, preferred: true });
       } else {
-        // Fallback for unused single-alias imports outside the top import block.
-        const impStmt = doc.module.body.find(
-          (s) => (s.kind === 'Import' || s.kind === 'ImportFrom') && s.names.length === 1 && s.start <= p.start && p.end <= s.end,
-        );
-        if (impStmt) {
-          const bounds = lineBounds(doc.src, impStmt.start, impStmt.end);
-          out.push({ title: 'Remove unused import', kind: 'quickfix', edits: [{ start: bounds.lineStart, end: bounds.lineEnd, text: '' }], preferred: true });
+        // Fallback for unused imports outside the top block or inside commented import blocks.
+        let matchedImp: { kind: 'Import' | 'ImportFrom'; start: number; end: number; names: readonly { start: number; end: number }[] } | undefined;
+        walk(doc.module, (n) => {
+          if ((n.kind === 'Import' || n.kind === 'ImportFrom') && n.start <= p.start && p.end <= n.end) {
+            matchedImp = n;
+            return false;
+          }
+        });
+        if (matchedImp) {
+          if (matchedImp.names.length === 1) {
+            const bounds = lineBounds(doc.src, matchedImp.start, matchedImp.end);
+            out.push({ title: 'Remove unused import', kind: 'quickfix', edits: [{ start: bounds.lineStart, end: bounds.lineEnd, text: '' }], preferred: true });
+          } else {
+            const idx = matchedImp.names.findIndex((a) => a.start <= p.start && p.end <= a.end);
+            if (idx >= 0) {
+              const alias = matchedImp.names[idx];
+              let delStart = alias.start;
+              let delEnd = alias.end;
+              if (idx < matchedImp.names.length - 1) {
+                const next = matchedImp.names[idx + 1];
+                delEnd = next.start;
+              } else {
+                const prev = matchedImp.names[idx - 1];
+                delStart = prev.end;
+              }
+              out.push({ title: 'Remove unused import', kind: 'quickfix', edits: [{ start: delStart, end: delEnd, text: '' }], preferred: true });
+            }
+          }
         }
       }
     }
@@ -271,12 +314,36 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
   const fn = [...path].reverse().find((n): n is FunctionDef => n.kind === 'FunctionDef');
   const cls = [...path].reverse().find((n): n is ClassDef => n.kind === 'ClassDef');
   if (leaf?.kind === 'Name') {
-    const isParamOrLocal = fn ? (
-      fn.params.some((p) => p.name.name === leaf.name)
-      || fn.body.some((s) => (s.kind === 'Assign' && s.targets.some((t) => t.kind === 'Name' && t.name === leaf.name))
-        || (s.kind === 'AnnAssign' && s.target.kind === 'Name' && s.target.name === leaf.name))
-    ) : false;
-    const alreadyLocal = isParamOrLocal
+    const collectTargetNames = (target: Expr, into: Set<string>): void => {
+      if (target.kind === 'Name') into.add(target.name);
+      else if (target.kind === 'Starred') collectTargetNames(target.value, into);
+      else if (target.kind === 'Tuple' || target.kind === 'List') target.items.forEach((it) => collectTargetNames(it, into));
+    };
+    const isBoundInFn = (): boolean => {
+      const bound = new Set<string>();
+      for (const n of path) {
+        if (n.kind === 'Lambda') {
+          n.params.forEach((p) => { if (p.name.name) bound.add(p.name.name); });
+        } else if (n.kind === 'Comprehension') {
+          n.clauses.forEach((c) => collectTargetNames(c.target, bound));
+        }
+      }
+      if (bound.has(leaf.name)) return true;
+      if (!fn) return false;
+      if (fn.params.some((p) => p.name.name === leaf.name)) return true;
+      walk(fn, (n) => {
+        if (n !== fn && (n.kind === 'FunctionDef' || n.kind === 'ClassDef')) {
+          bound.add(n.name.name);
+          return false;
+        }
+        if (n.kind === 'Assign') n.targets.forEach((t) => collectTargetNames(t, bound));
+        else if (n.kind === 'AnnAssign' || n.kind === 'For' || n.kind === 'NamedExpr') collectTargetNames(n.target, bound);
+        else if (n.kind === 'With') n.items.forEach((it) => { if (it.optionalVars) collectTargetNames(it.optionalVars, bound); });
+        else if (n.kind === 'ExceptHandler' && n.name) bound.add(n.name.name);
+      });
+      return bound.has(leaf.name);
+    };
+    const alreadyLocal = isBoundInFn()
       || doc.info.symbolsByName.has(leaf.name)
       || doc.info.importsByLocal.has(leaf.name)
       || index.lookup(`builtins.${leaf.name}`).length > 0;
@@ -354,15 +421,45 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
         const { lineStart, indent } = lineBounds(doc.src, first.start, first.end);
         const { lineEnd } = lineBounds(doc.src, last.start, last.end);
         const fnBounds = lineBounds(doc.src, fn.start, fn.end);
+        // Find outer locals/params referenced inside the extracted statements to pass as parameters.
+        const fnLocals = new Set<string>(fn.params.map((p) => p.name.name).filter(Boolean));
+        const collectNames = (target: Expr, into: Set<string>): void => {
+          if (target.kind === 'Name') into.add(target.name);
+          else if (target.kind === 'Starred') collectNames(target.value, into);
+          else if (target.kind === 'Tuple' || target.kind === 'List') target.items.forEach((it) => collectNames(it, into));
+        };
+        for (const s of fn.body) {
+          if (s.start >= first.start) break;
+          if (s.kind === 'Assign') s.targets.forEach((t) => collectNames(t, fnLocals));
+          else if (s.kind === 'AnnAssign' || s.kind === 'For') collectNames(s.target, fnLocals);
+        }
+        const assignedInSelection = new Set<string>();
+        const freeParams: string[] = [];
+        const freeSeen = new Set<string>();
+        for (const s of selected) {
+          walk(s, (n) => {
+            if (n.kind === 'Assign') n.targets.forEach((t) => collectNames(t, assignedInSelection));
+            else if (n.kind === 'AnnAssign' || n.kind === 'For') collectNames(n.target, assignedInSelection);
+            if (n.kind === 'Name' && fnLocals.has(n.name) && !assignedInSelection.has(n.name) && !freeSeen.has(n.name)) {
+              freeSeen.add(n.name);
+              freeParams.push(n.name);
+            }
+          });
+        }
+        let fnName = 'extracted';
+        for (let i = 2; doc.info.symbolsByName.has(fnName); i++) {
+          fnName = `extracted_${i}`;
+        }
+        const paramList = freeParams.join(', ');
         const bodyLines = doc.src.slice(lineStart, lineEnd).replace(/\r?\n$/, '').split(/\r?\n/)
           .map((l) => `${fnBounds.indent}    ${l.startsWith(indent) ? l.slice(indent.length) : l.trimStart()}`);
-        const newFn = `${fnBounds.indent}def extracted() -> None:\n${bodyLines.join('\n')}\n\n\n`;
+        const newFn = `${fnBounds.indent}def ${fnName}(${paramList}) -> None:\n${bodyLines.join('\n')}\n\n\n`;
         out.push({
           title: 'Extract to function',
           kind: 'refactor.extract',
           edits: [
             { start: fnBounds.lineStart, end: fnBounds.lineStart, text: newFn },
-            { start: lineStart, end: lineEnd, text: `${indent}extracted()\n` },
+            { start: lineStart, end: lineEnd, text: `${indent}${fnName}(${paramList})\n` },
           ],
         });
       }
@@ -370,7 +467,7 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
   }
 
   // Inline local variable assigned once to a single expression.
-  if (fn && leaf?.kind === 'Name') {
+  if (fn && leaf?.kind === 'Name' && !fn.params.some((p) => p.name.name === leaf.name)) {
     const assigns = fn.body.filter(
       (s) => s.kind === 'Assign' && s.targets.length === 1 && s.targets[0].kind === 'Name' && s.targets[0].name === leaf.name,
     );
@@ -383,15 +480,40 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
       const rhs = needsParens ? `(${rhsRaw})` : rhsRaw;
       const uses: Span[] = [];
       let mutatedOrReassigned = false;
+      const targetContains = (target: Expr): boolean => {
+        if (target.kind === 'Name') return target.name === leaf.name;
+        if (target.kind === 'Starred') return targetContains(target.value);
+        if (target.kind === 'Tuple' || target.kind === 'List') return target.items.some(targetContains);
+        return false;
+      };
       walk(fn, (n) => {
         if (n !== fn && (n.kind === 'FunctionDef' || n.kind === 'ClassDef')) {
+          // If an inner closure references this variable without shadowing it, abort to avoid NameError.
+          let innerBound = false;
+          let innerRead = false;
+          walk(n, (inner) => {
+            if (inner.kind === 'Param' && inner.name.name === leaf.name) innerBound = true;
+            else if (inner.kind === 'Assign' && inner.targets.some(targetContains)) innerBound = true;
+            else if (inner.kind === 'Name' && inner.name === leaf.name) innerRead = true;
+          });
+          if (innerRead && !innerBound) {
+            mutatedOrReassigned = true;
+          }
           return false;
         }
-        if (n.kind === 'AugAssign' && n.target.kind === 'Name' && n.target.name === leaf.name) {
+        if (n.kind === 'AugAssign' && targetContains(n.target)) {
           mutatedOrReassigned = true;
           return false;
         }
-        if (n.kind === 'Assign' && n !== assign && n.targets.some((t) => t.kind === 'Name' && t.name === leaf.name)) {
+        if (n.kind === 'Assign' && n !== assign && n.targets.some(targetContains)) {
+          mutatedOrReassigned = true;
+          return false;
+        }
+        if ((n.kind === 'AnnAssign' || n.kind === 'For' || n.kind === 'NamedExpr') && targetContains(n.target)) {
+          mutatedOrReassigned = true;
+          return false;
+        }
+        if (n.kind === 'With' && n.items.some((it) => it.optionalVars && targetContains(it.optionalVars))) {
           mutatedOrReassigned = true;
           return false;
         }

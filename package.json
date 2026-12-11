@@ -149,6 +149,7 @@
               "cwd": { "type": "string", "description": "%debuggers.openpython.launch.cwd.description%" },
               "python": { "type": "string", "description": "%debuggers.openpython.launch.python.description%" },
               "stopOnEntry": { "type": "boolean", "default": false, "description": "%debuggers.openpython.launch.stopOnEntry.description%" },
+              "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "%debuggers.openpython.launch.env.description%" },
               "skipFiles": { "type": "array", "items": { "type": "string" }, "default": [], "description": "%debuggers.openpython.launch.skipFiles.description%" },
               "pathMappings": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "%debuggers.openpython.launch.pathMappings.description%" }
             }
@@ -345,9 +346,47 @@
         {
           "command": "openpython.organizeImports",
           "when": "editorLangId == python"
+        },
+        {
+          "command": "openpython.copyQualifiedName",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "openpython.showDependencies",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "openpython.showDependants",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "openpython.goToTest",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "openpython.profile.sortBySelf",
+          "when": "openpython.profileOpen"
+        },
+        {
+          "command": "openpython.profile.sortByInclusive",
+          "when": "openpython.profileOpen"
+        },
+        {
+          "command": "openpython.profile.close",
+          "when": "openpython.profileOpen"
         }
       ],
       "explorer/context": [
+        {
+          "command": "openpython.runFile",
+          "when": "resourceLangId == python && isWorkspaceTrusted",
+          "group": "z_openpython@1"
+        },
+        {
+          "command": "openpython.debugFile",
+          "when": "resourceLangId == python && isWorkspaceTrusted",
+          "group": "z_openpython@2"
+        },
         {
           "command": "openpython.formatFiles",
           "when": "explorerResourceIsFolder || resourceLangId == python",
@@ -473,6 +512,7 @@
           "openpython.diagnostics.scope": {
             "type": "string",
             "order": 1,
+            "scope": "resource",
             "enum": [
               "open",
               "workspace"

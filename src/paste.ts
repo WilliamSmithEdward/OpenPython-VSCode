@@ -40,12 +40,20 @@ export function registerPaste(workspace: Workspace): { disposables: vscode.Dispo
       languages.registerDocumentPasteEditProvider({ language: 'python' }, {
         prepareDocumentPaste(document, ranges, dataTransfer) {
           if (ranges.length === 0) return;
-          const first = ranges[0];
           const fromDoc = workspace.doc(document);
-          const imports = snapshotCopiedImports(fromDoc, {
-            start: document.offsetAt(first.start),
-            end: document.offsetAt(first.end),
-          });
+          const imports: CopiedImport[] = [];
+          const seen = new Set<string>();
+          for (const range of ranges) {
+            for (const imp of snapshotCopiedImports(fromDoc, {
+              start: document.offsetAt(range.start),
+              end: document.offsetAt(range.end),
+            })) {
+              if (!seen.has(imp.local)) {
+                seen.add(imp.local);
+                imports.push(imp);
+              }
+            }
+          }
           if (imports.length === 0) return;
           dataTransfer.set(MIME, new vscode.DataTransferItem(JSON.stringify({
             uri: document.uri.toString(),

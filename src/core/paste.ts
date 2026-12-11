@@ -12,11 +12,27 @@ export interface CopiedImport {
   line: string;
 }
 
+function resolveRelativeImport(fromDoc: Doc, modulePath: string, level: number): string | undefined {
+  if (level === 0) {
+    return modulePath;
+  }
+  const isPackageInit = /\/__init__\.pyi?$/i.test(fromDoc.uri);
+  const parts = fromDoc.info.moduleName ? fromDoc.info.moduleName.split('.') : [];
+  const base = isPackageInit ? parts : parts.slice(0, -1);
+  const up = level - 1;
+  if (up > base.length) {
+    return undefined;
+  }
+  const prefix = base.slice(0, base.length - up);
+  const resolved = modulePath ? [...prefix, modulePath].join('.') : prefix.join('.');
+  return resolved || undefined;
+}
+
 /** Snapshots the imports referenced inside `copiedRange` of `fromDoc` (survives Cut / later edits). */
 export function snapshotCopiedImports(fromDoc: Doc, copiedRange: { start: number; end: number }): CopiedImport[] {
   const usedInSnippet = new Set<string>();
   walk(fromDoc.module, (node) => {
-    if (node.end < copiedRange.start || node.start > copiedRange.end) {
+    if (node.end <= copiedRange.start || node.start >= copiedRange.end) {
       return false;
     }
     if (node.kind === 'Name') {
@@ -27,17 +43,23 @@ export function snapshotCopiedImports(fromDoc: Doc, copiedRange: { start: number
     return [];
   }
   const out: CopiedImport[] = [];
+  const seenLocals = new Set<string>();
   for (const imp of fromDoc.info.imports) {
-    if (imp.star || imp.level > 0 || !usedInSnippet.has(imp.local)) {
+    if (imp.star || !usedInSnippet.has(imp.local) || seenLocals.has(imp.local)) {
       continue;
     }
+    const resolvedMod = resolveRelativeImport(fromDoc, imp.module, imp.level);
+    if (!resolvedMod) {
+      continue;
+    }
+    seenLocals.add(imp.local);
     if (imp.importedName) {
       const alias = imp.local !== imp.importedName ? ` as ${imp.local}` : '';
-      out.push({ local: imp.local, line: `from ${imp.module} import ${imp.importedName}${alias}` });
+      out.push({ local: imp.local, line: `from ${resolvedMod} import ${imp.importedName}${alias}` });
     } else {
-      const top = imp.module.split('.')[0];
+      const top = resolvedMod.split('.')[0];
       const alias = imp.local !== top ? ` as ${imp.local}` : '';
-      out.push({ local: imp.local, line: `import ${imp.module}${alias}` });
+      out.push({ local: imp.local, line: `import ${resolvedMod}${alias}` });
     }
   }
   return out;

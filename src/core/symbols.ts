@@ -197,7 +197,7 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
     return sym;
   };
 
-  const analyzeFunc = (fn: FunctionDef, container?: Sym): void => {
+  const analyzeFunc = (fn: FunctionDef, container?: Sym, classMemberNames?: ReadonlySet<string>): void => {
     const doc = parseDocstring(docstringOf(fn.body));
     const decs = decoratorNames(fn.decorators, src);
     const isProp = decs.has('property') || decs.has('cached_property');
@@ -241,13 +241,28 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
 
     // Collect `self.attr = ...` and `self.attr: T = ...` attributes inside `__init__` (including nested blocks).
     if (container && fn.name.name === '__init__') {
-      const seenAttrs = new Set((container.members ?? []).map((m) => m.name));
+      const seenAttrs = new Set<string>(classMemberNames ?? (container.members ?? []).map((m) => m.name));
       const paramTypes = new Map<string, string>();
       for (const p of params) {
         if (p.type && p.name !== 'self' && p.name !== 'cls') {
           paramTypes.set(p.name, p.type);
         }
       }
+      const inferLiteralOrContainer = (expr: Expr | undefined): string | undefined => {
+        if (!expr) return undefined;
+        if (expr.kind === 'List') return 'list';
+        if (expr.kind === 'Dict') return 'dict';
+        if (expr.kind === 'Set') return 'set';
+        if (expr.kind === 'Tuple') return 'tuple';
+        if (expr.kind === 'Literal') {
+          if (expr.type === 'str') return 'str';
+          if (expr.type === 'bytes') return 'bytes';
+          if (expr.type === 'int') return 'int';
+          if (expr.type === 'float') return 'float';
+          if (expr.type === 'bool') return 'bool';
+        }
+        return undefined;
+      };
       const recordSelfAttr = (target: Expr, typeExpr?: Expr, valueExpr?: Expr, stmtStart?: number, stmtEnd?: number): void => {
         if (target.kind === 'Attribute' && target.object.kind === 'Name' && target.object.name === 'self' && target.name.name) {
           if (seenAttrs.has(target.name.name)) {
@@ -255,7 +270,8 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
           }
           seenAttrs.add(target.name.name);
           const inferredType = excerpt(src, typeExpr, 80)
-            ?? (valueExpr?.kind === 'Name' ? paramTypes.get(valueExpr.name) : undefined);
+            ?? (valueExpr?.kind === 'Name' ? paramTypes.get(valueExpr.name) : undefined)
+            ?? inferLiteralOrContainer(valueExpr);
           addSym({
             kind: 'property',
             name: target.name.name,
@@ -323,9 +339,21 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
     }, container);
 
     const isDjangoModel = isDjangoModelClass(cls, src);
+    const directMemberNames = new Set<string>();
+    for (const stmt of cls.body) {
+      if (stmt.kind === 'FunctionDef' || stmt.kind === 'ClassDef') {
+        directMemberNames.add(stmt.name.name);
+      } else if (stmt.kind === 'AnnAssign' && stmt.target.kind === 'Name') {
+        directMemberNames.add(stmt.target.name);
+      } else if (stmt.kind === 'Assign') {
+        for (const t of stmt.targets) {
+          if (t.kind === 'Name') directMemberNames.add(t.name);
+        }
+      }
+    }
     for (const stmt of cls.body) {
       if (stmt.kind === 'FunctionDef') {
-        analyzeFunc(stmt, made);
+        analyzeFunc(stmt, made, directMemberNames);
       } else if (stmt.kind === 'ClassDef') {
         analyzeClass(stmt, made);
       } else if (stmt.kind === 'AnnAssign' && stmt.target.kind === 'Name') {
@@ -492,76 +520,68 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
     });
   };
 
-  const collectConditionalImports = (stmts: readonly Stmt[]): void => {
-    for (const s of stmts) {
-      if (s.kind === 'Import') {
-        analyzeImport(s);
-      } else if (s.kind === 'ImportFrom') {
-        analyzeImportFrom(s);
-      } else if (s.kind === 'If') {
-        collectConditionalImports(s.body);
-        collectConditionalImports(s.orelse);
-      } else if (s.kind === 'Try') {
-        collectConditionalImports(s.body);
-        for (const h of s.handlers) collectConditionalImports(h.body);
-        collectConditionalImports(s.orelse);
-        collectConditionalImports(s.finalbody);
+  const analyzeTopLevel = (stmts: readonly Stmt[], conditional = false): void => {
+    for (const stmt of stmts) {
+      switch (stmt.kind) {
+        case 'FunctionDef':
+          if (!conditional || !info.symbolsByName.has(stmt.name.name)) {
+            analyzeFunc(stmt);
+          }
+          break;
+        case 'ClassDef':
+          if (!conditional || !info.symbolsByName.has(stmt.name.name)) {
+            analyzeClass(stmt);
+          }
+          break;
+        case 'TypeAlias':
+          if (!conditional || !info.symbolsByName.has(stmt.name.name)) {
+            addSym({
+              kind: 'typeAlias',
+              name: stmt.name.name,
+              fqn: qualify(stmt.name.name),
+              uri,
+              start: stmt.start,
+              end: stmt.end,
+              nameStart: stmt.name.start,
+              nameEnd: stmt.name.end,
+              typeParams: stmt.typeParams.length > 0 ? stmt.typeParams.map((tp) => tp.name.name) : undefined,
+              value: excerpt(src, stmt.value, 80),
+            });
+          }
+          break;
+        case 'Import':
+          analyzeImport(stmt);
+          break;
+        case 'ImportFrom':
+          analyzeImportFrom(stmt);
+          break;
+        case 'If':
+          analyzeTopLevel(stmt.body, true);
+          analyzeTopLevel(stmt.orelse, true);
+          break;
+        case 'Try':
+          analyzeTopLevel(stmt.body, true);
+          for (const h of stmt.handlers) analyzeTopLevel(h.body, true);
+          analyzeTopLevel(stmt.orelse, true);
+          analyzeTopLevel(stmt.finalbody, true);
+          break;
+        case 'AnnAssign':
+          if (stmt.target.kind === 'Name' && (!conditional || !info.symbolsByName.has(stmt.target.name))) {
+            addTopVar(stmt.target, stmt.start, stmt.end, stmt.annotation, stmt.value);
+          }
+          break;
+        case 'Assign':
+          for (const t of stmt.targets) {
+            if (t.kind === 'Name' && (!conditional || !info.symbolsByName.has(t.name))) {
+              addTopVar(t, stmt.start, stmt.end, undefined, stmt.value);
+            }
+          }
+          break;
       }
     }
   };
 
-  for (const stmt of mod.body) {
-    switch (stmt.kind) {
-      case 'FunctionDef':
-        analyzeFunc(stmt);
-        break;
-      case 'ClassDef':
-        analyzeClass(stmt);
-        break;
-      case 'TypeAlias':
-        addSym({
-          kind: 'typeAlias',
-          name: stmt.name.name,
-          fqn: qualify(stmt.name.name),
-          uri,
-          start: stmt.start,
-          end: stmt.end,
-          nameStart: stmt.name.start,
-          nameEnd: stmt.name.end,
-          typeParams: stmt.typeParams.length > 0 ? stmt.typeParams.map((tp) => tp.name.name) : undefined,
-          value: excerpt(src, stmt.value, 80),
-        });
-        break;
-      case 'Import':
-        analyzeImport(stmt);
-        break;
-      case 'ImportFrom':
-        analyzeImportFrom(stmt);
-        break;
-      case 'If':
-        collectConditionalImports(stmt.body);
-        collectConditionalImports(stmt.orelse);
-        break;
-      case 'Try':
-        collectConditionalImports(stmt.body);
-        for (const h of stmt.handlers) collectConditionalImports(h.body);
-        collectConditionalImports(stmt.orelse);
-        collectConditionalImports(stmt.finalbody);
-        break;
-      case 'AnnAssign':
-        if (stmt.target.kind === 'Name') {
-          addTopVar(stmt.target, stmt.start, stmt.end, stmt.annotation, stmt.value);
-        }
-        break;
-      case 'Assign':
-        for (const t of stmt.targets) {
-          if (t.kind === 'Name') {
-            addTopVar(t, stmt.start, stmt.end, undefined, stmt.value);
-          }
-        }
-        break;
-    }
-  }
+  analyzeTopLevel(mod.body, false);
 
   return info;
 }

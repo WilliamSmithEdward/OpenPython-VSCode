@@ -198,6 +198,11 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
   const pyVersionWatcher = vscode.workspace.createFileSystemWatcher('**/{pyproject.toml,.python-version}');
   const clearPyVersionCache = (): void => {
     pyVersionCache.clear();
+    vscode.workspace.textDocuments.forEach((doc) => {
+      if (doc.languageId === 'python') {
+        scheduleCheck(doc);
+      }
+    });
   };
   pyVersionWatcher.onDidChange(clearPyVersionCache);
   pyVersionWatcher.onDidCreate(clearPyVersionCache);
@@ -479,17 +484,18 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
 
   const codeLensEmitter = new vscode.EventEmitter<void>();
   let lensIndexGen = 0;
-  const lensRefCache = new Map<string, Promise<Map<string, vscode.Location[]>>>();
+  const lensRefCache = new Map<string, { key: string; promise: Promise<Map<string, vscode.Location[]>> }>();
 
   const lensReferencesForDoc = (
     document: vscode.TextDocument,
     doc: Doc,
     token?: vscode.CancellationToken,
   ): Promise<Map<string, vscode.Location[]>> => {
-    const key = `${lensIndexGen}:${document.uri.toString()}@${document.version}`;
-    const cached = lensRefCache.get(key);
-    if (cached) {
-      return cached;
+    const uriKey = document.uri.toString();
+    const key = `${lensIndexGen}:${document.version}`;
+    const cached = lensRefCache.get(uriKey);
+    if (cached && cached.key === key) {
+      return cached.promise;
     }
     const syms: Sym[] = [];
     const collect = (sym: Sym): void => {
@@ -525,12 +531,12 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
           }
         }
       });
-      if (token?.isCancellationRequested) {
-        lensRefCache.delete(key);
+      if (token?.isCancellationRequested && lensRefCache.get(uriKey)?.key === key) {
+        lensRefCache.delete(uriKey);
       }
       return byFqn;
     })();
-    lensRefCache.set(key, pending);
+    lensRefCache.set(uriKey, { key, promise: pending });
     return pending;
   };
 
@@ -600,6 +606,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       clearTimeout(timers.get(key));
       timers.delete(key);
       cachedProblems.delete(key);
+      lensRefCache.delete(key);
       const scope = vscode.workspace.getConfiguration('openpython.diagnostics', doc.uri).get<string>('scope', 'open');
       if (scope !== 'workspace') {
         diagnostics.delete(doc.uri);
@@ -872,17 +879,26 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     }),
 
     vscode.languages.registerWorkspaceSymbolProvider({
-      async provideWorkspaceSymbols(query) {
+      async provideWorkspaceSymbols(query, token) {
         workspace.flush();
         const syms = index.searchSymbols(query, 100).filter((s) => !workspace.isExternal(s.uri));
-        const out: vscode.SymbolInformation[] = [];
-        for (const sym of syms) {
-          const loc = await locationOf(sym);
-          if (loc) {
-            out.push(new vscode.SymbolInformation(sym.name, KINDS[sym.kind][0], sym.container ?? '', loc));
+        const textMemo = new Map<string, Promise<Awaited<ReturnType<typeof workspace.textAt>>>>();
+        const getText = (uri: string) => {
+          let p = textMemo.get(uri);
+          if (!p) {
+            p = workspace.textAt(uri);
+            textMemo.set(uri, p);
           }
-        }
-        return out;
+          return p;
+        };
+        const built = await Promise.all(syms.map(async (sym) => {
+          if (token.isCancellationRequested) return undefined;
+          const doc = await getText(sym.uri);
+          if (!doc) return undefined;
+          const loc = new vscode.Location(vscode.Uri.parse(sym.uri), rangeOf(doc, { start: sym.nameStart, end: sym.nameEnd }));
+          return new vscode.SymbolInformation(sym.name, KINDS[sym.kind][0], sym.container ?? '', loc);
+        }));
+        return built.filter((item): item is vscode.SymbolInformation => item !== undefined);
       },
     }),
 
@@ -1187,21 +1203,53 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       const target = folderUri ?? vscode.workspace.workspaceFolders?.[0]?.uri;
       if (!target) return;
       const exclude = vscode.workspace.getConfiguration('openpython.diagnostics', target).get<string[]>('exclude', []).map(globToRegExp);
-      const files = (await vscode.workspace.findFiles(new vscode.RelativePattern(target, '**/*.py'), '**/{node_modules,.venv,venv,env,__pycache__,.git}/**'))
-        .filter((u) => !matchesAny(vscode.workspace.asRelativePath(u, false), exclude));
+      let files: vscode.Uri[];
+      try {
+        const stat = await vscode.workspace.fs.stat(target);
+        if ((stat.type & vscode.FileType.Directory) === 0) {
+          files = [target];
+        } else {
+          files = (await vscode.workspace.findFiles(new vscode.RelativePattern(target, '**/*.py'), '**/{node_modules,.venv,venv,env,__pycache__,.git}/**'))
+            .filter((u) => !matchesAny(vscode.workspace.asRelativePath(u, false), exclude));
+        }
+      } catch {
+        return;
+      }
+      const engine = vscode.workspace.getConfiguration('openpython.format', target).get<string>('engine', 'openpython');
       const edit = new vscode.WorkspaceEdit();
       let count = 0;
-      for (const uri of files) {
-        const doc = await workspace.docAt(uri.toString());
-        if (!doc || doc.errors.length > 0) continue;
-        const edits = builtinFormat(doc.src);
-        if (edits && edits.length > 0) {
-          for (const e of edits) {
-            edit.replace(uri, rangeOf(doc, e), e.text);
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: vscode.l10n.t('Formatting Python files...'),
+          cancellable: true,
+        },
+        async (_progress, token) => {
+          for (const uri of files) {
+            if (token.isCancellationRequested) break;
+            if (engine !== 'openpython') {
+              const textDoc = await vscode.workspace.openTextDocument(uri);
+              const extEdits = await tools.format(textDoc, token);
+              if (extEdits && extEdits.length > 0) {
+                for (const e of extEdits) {
+                  edit.replace(uri, e.range, e.newText);
+                }
+                count++;
+              }
+              continue;
+            }
+            const doc = await workspace.docAt(uri.toString());
+            if (!doc || doc.errors.length > 0) continue;
+            const edits = builtinFormat(doc.src);
+            if (edits && edits.length > 0) {
+              for (const e of edits) {
+                edit.replace(uri, rangeOf(doc, e), e.text);
+              }
+              count++;
+            }
           }
-          count++;
-        }
-      }
+        },
+      );
       if (count === 0) {
         void vscode.window.showInformationMessage(vscode.l10n.t('All Python files are already formatted.'));
         return;
@@ -1233,7 +1281,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
             return [];
           }
           const contained = external.filter((e) => range.contains(e.range));
-          if (contained.length === external.length) {
+          if (contained.length > 0) {
             return contained;
           }
         }

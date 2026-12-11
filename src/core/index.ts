@@ -73,13 +73,21 @@ export class Index {
     const indexSym = (sym: Sym): void => {
       const fqnList = this.byFqn.get(sym.fqn);
       if (fqnList) {
-        fqnList.push(sym);
+        if (info.isStub) {
+          fqnList.unshift(sym);
+        } else {
+          fqnList.push(sym);
+        }
       } else {
         this.byFqn.set(sym.fqn, [sym]);
       }
       const shortList = this.byShort.get(sym.name);
       if (shortList) {
-        shortList.push(sym);
+        if (info.isStub) {
+          shortList.unshift(sym);
+        } else {
+          shortList.push(sym);
+        }
       } else {
         this.byShort.set(sym.name, [sym]);
       }
@@ -246,6 +254,13 @@ export class Index {
           }
         }
       }
+      for (const star of file.starImports) {
+        const targetMod = this.resolveImportModule(file, star.module, star.level);
+        const found = this.moduleMember(targetMod, name, visited);
+        if (found) {
+          return found;
+        }
+      }
     }
     return undefined;
   }
@@ -266,32 +281,68 @@ export class Index {
     return modulePath ? [...prefix, modulePath].join('.') : prefix.join('.');
   }
 
-  /** Iterative, cycle-safe linearization of a class and its base classes. */
+  /** Cycle-safe C3 MRO linearization of a class and its base classes (with DFS fallback). */
   hierarchy(fqn: string): Sym[] {
-    const out: Sym[] = [];
-    const seen = new Set<string>();
-    const queue: string[] = [fqn];
-    for (let i = 0; i < queue.length; i++) {
-      const current = queue[i];
-      if (seen.has(current)) {
-        continue;
-      }
-      seen.add(current);
+    const visiting = new Set<string>();
+    const memo = new Map<string, Sym[]>();
+
+    const linearize = (current: string): Sym[] => {
+      const cached = memo.get(current);
+      if (cached) return cached;
+      if (visiting.has(current)) return [];
       const cls = this.lookup(current).find((s) => s.kind === 'class');
-      if (!cls) {
-        continue;
-      }
-      out.push(cls);
+      if (!cls) return [];
+      visiting.add(current);
       const file = this.files.get(cls.uri);
+      const parentFqns: string[] = [];
       for (const rawBase of cls.bases ?? []) {
         const baseName = rawBase.replace(/\[.*\]$/, '').trim();
         const resolved = this.resolveClassName(file, baseName);
-        if (resolved && !seen.has(resolved)) {
-          queue.push(resolved);
+        if (resolved && !parentFqns.includes(resolved)) {
+          parentFqns.push(resolved);
         }
       }
-    }
-    return out;
+      const parentLists = parentFqns.map((p) => linearize(p)).filter((l) => l.length > 0);
+      const directParents = parentFqns
+        .map((p) => this.lookup(p).find((s) => s.kind === 'class'))
+        .filter((s): s is Sym => s !== undefined);
+      const seqs: Sym[][] = [...parentLists.map((l) => [...l]), ...(directParents.length > 0 ? [directParents] : [])];
+
+      const merged: Sym[] = [cls];
+      const seen = new Set<string>([cls.fqn]);
+      while (seqs.length > 0) {
+        let picked: Sym | undefined;
+        for (const seq of seqs) {
+          const head = seq[0];
+          const inTail = seqs.some((other) => other.slice(1).some((s) => s.fqn === head.fqn));
+          if (!inTail) {
+            picked = head;
+            break;
+          }
+        }
+        if (!picked) {
+          // Fallback if hierarchy is inconsistent: pick the first remaining head.
+          picked = seqs[0][0];
+        }
+        if (!seen.has(picked.fqn)) {
+          seen.add(picked.fqn);
+          merged.push(picked);
+        }
+        for (let i = seqs.length - 1; i >= 0; i--) {
+          if (seqs[i][0].fqn === picked.fqn) {
+            seqs[i].shift();
+          }
+          if (seqs[i].length === 0) {
+            seqs.splice(i, 1);
+          }
+        }
+      }
+      visiting.delete(current);
+      memo.set(current, merged);
+      return merged;
+    };
+
+    return linearize(fqn);
   }
 
   /** Resolves a base class or type name written inside `file` to an indexed class FQN. */
@@ -326,6 +377,12 @@ export class Index {
           const candidate = rest.length > 0 ? `${targetMod}.${rest.join('.')}` : targetMod;
           if (this.byFqn.has(candidate)) {
             return candidate;
+          }
+          if (rest.length > 0) {
+            const resolved = this.moduleMember(targetMod, rest[0]);
+            if (resolved) {
+              return rest.length > 1 ? `${resolved.fqn}.${rest.slice(1).join('.')}` : resolved.fqn;
+            }
           }
         }
       }
@@ -389,14 +446,28 @@ export class Index {
   /** Fuzzy camelCase, dotted-qualified, and substring workspace symbol search. */
   searchSymbols(query: string, limit = 100, topLevelOnly = false): Sym[] {
     const q = query.trim();
+    const visit = (cb: (sym: Sym) => boolean): void => {
+      if (topLevelOnly) {
+        const seenFqn = new Set<string>();
+        for (const file of this.files.values()) {
+          for (const sym of file.symbols) {
+            if (sym.container || seenFqn.has(sym.fqn)) continue;
+            seenFqn.add(sym.fqn);
+            if (!cb(sym)) return;
+          }
+        }
+      } else {
+        for (const syms of this.byFqn.values()) {
+          if (!cb(syms[0])) return;
+        }
+      }
+    };
     if (!q) {
       const out: Sym[] = [];
-      for (const syms of this.byFqn.values()) {
-        const sym = syms[0];
-        if (topLevelOnly && sym.container) continue;
+      visit((sym) => {
         out.push(sym);
-        if (out.length >= limit) break;
-      }
+        return out.length < limit;
+      });
       return out;
     }
     const lower = q.toLowerCase();
@@ -409,11 +480,7 @@ export class Index {
     };
     const exact: Sym[] = [];
     const fuzzy: Sym[] = [];
-    for (const syms of this.byFqn.values()) {
-      const sym = syms[0];
-      if (topLevelOnly && sym.container) {
-        continue;
-      }
+    visit((sym) => {
       const nameL = sym.name.toLowerCase();
       const fqnL = sym.fqn.toLowerCase();
       if (nameL.includes(lower) || fqnL.includes(lower)) {
@@ -421,10 +488,8 @@ export class Index {
       } else if (isSubseq(lower, nameL) || isSubseq(lower, fqnL)) {
         fuzzy.push(sym);
       }
-      if (exact.length >= limit) {
-        break;
-      }
-    }
+      return exact.length < limit;
+    });
     return [...exact, ...fuzzy].slice(0, limit);
   }
 }

@@ -13,6 +13,7 @@
   "debuggers.openpython.launch.cwd.description": "Working directory for the Python process.",
   "debuggers.openpython.launch.python.description": "Python executable override for this debug session.",
   "debuggers.openpython.launch.stopOnEntry.description": "Pause execution on the first executable line.",
+  "debuggers.openpython.launch.env.description": "Environment variables added to the debugged Python process.",
   "debuggers.openpython.launch.skipFiles.description": "Glob patterns of files to skip while stepping.",
   "debuggers.openpython.launch.pathMappings.description": "Remote/container path prefix mapped to local workspace folder.",
   "debuggers.openpython.attach.host.description": "Host address to listen on for remote debugger connections (default 127.0.0.1).",
