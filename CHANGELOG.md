@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.0
+
+Major reliability, accuracy, and performance release across the Python language engine and VS Code adapters:
+
+- **Parser, Lexer, and Compile-Time Accuracy**:
+  - Full PEP 701 nested same-quote f-strings, f-string format-specifier interpolations (`f"{x:{width}.{prec}f}"`), `\N{...}` Unicode escape handling, and multiline `#` comments inside f-strings.
+  - Stack-safe iterative parsing and AST walking for deep `elif` chains, unary operator chains, and large generated files.
+  - Accurate parenthesized tuple `with` statements (`with (a, b)[0]:`, `with (a, b).ctx():`, `with (a, b), c:`), PEP 696 starred `TypeVarTuple` defaults, PEP 750 t-string duplicate-key handling, and PEP 758 `except A, B:` version gating.
+  - Expanded CPython compile-time rules: `await` in generator expressions, `async for` outside async functions, `return <value>` in async generators (including `yield` inside loops and `try`), call argument ordering, and `from __future__` import placement.
+- **Type Intelligence, Resolution, and Refactoring**:
+  - Cross-module return and attribute type qualification (including dotted types like `-> m.User` and star imports), generic-preserving `is not None` narrowing, branch-isolated `assert` narrowing, and enclosing-scope resolution for function headers (`def f(date: date = date.today()) -> date:`).
+  - Accurate Find All References, Document Highlights, Call Hierarchy, and Rename for reassigned locals/parameters, nested `def`/`class` bindings, aliased `from ... import ... as ...` usages, PEP 695 `type` aliases, and class methods.
+  - Safer, smarter code actions and completions: `Inline variable` (int-literal attribute parens, `match`/`case` captures, `nonlocal` guards, multi-clause comprehensions), `Extract to variable` / `Extract to function` (`async def`/`await` support, control-flow guards, semicolon-line safety), override method completion (`kwOnly`, `*args`/`**kwargs`, `@staticmethod`, `async def`), and `dataclass` `__init__` synthesis.
+- **Performance and Responsiveness**:
+  - O(1) cached class member lookups (`Index.member`), single-pass batched CodeLens reference scanning (`referencesBatch`), per-URI CodeLens scan cancellation, linear-time `folds()` on long single-line files, zero-allocation comment folding, and O(N) non-open index clearing.
+  - Eliminated workspace symbol (`Ctrl+T`) starvation from external stubs, debounced file-watcher cascades, guarded `provideCodeActions` against redundant `runChecks`, and prevented indefinite indexing status in the status bar.
+- **Debugger, Test Explorer, Profiler, and Multi-Root/Remote Polish**:
+  - Working "Raised Exceptions" breakpoints during `continue`, non-blocking breakpoint/evaluate handling while running, `sys.path[0]` sibling-import support for script debugging/profiling, UTF-8 stream decoding, high container-reference base (depth >= 500), and relative `launch.json` `python` resolution.
+  - Per-line editor coverage decorations (`loadDetailedCoverage`), accurate `pytest` outcome reporting in `Profile` mode, parametrized parent outcome roll-ups, and clean cancellation of `Debug` test sessions.
+  - Direct `ProcessExecution` for `pyproject.toml` scripts and tasks, multi-root Settings webview targeting, `vscode-remote://` workspace module resolution, abnormal-exit protection for Ruff/Mypy/Flake8, and non-intrusive bulk folder formatting (`openpython.formatFiles`).
+
 ## 1.0.3
 
 - Improved Python interpreter discovery and fallback probing:
