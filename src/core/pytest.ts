@@ -121,7 +121,7 @@ export interface PytestResult {
 /** Parses `pytest -v --tb=short` lines into per-test outcomes. */
 export function parsePytestOutput(stdout: string): PytestResult[] {
   const out: PytestResult[] = [];
-  const re = /^([^\s:]+\.py::[^\s]+)\s+(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b/;
+  const re = /^(.+?\.py::.+?)\s+(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b/;
   for (const raw of stdout.split(/\r?\n/)) {
     const m = re.exec(raw.trim());
     if (!m) continue;
@@ -138,15 +138,21 @@ export function parsePytestOutput(stdout: string): PytestResult[] {
 export function parseCoberturaXml(xml: string): Map<string, Map<number, number>> {
   const files = new Map<string, Map<number, number>>();
   const classRe = /<class\b[^>]*filename="([^"]+)"[^>]*>([\s\S]*?)<\/class>/g;
-  const lineRe = /<line\b[^>]*number="(\d+)"[^>]*hits="(\d+)"/g;
+  const lineTagRe = /<line\b([^>]*)/g;
+  const numRe = /\bnumber="(\d+)"/;
+  const hitsRe = /\bhits="(\d+)"/;
   let cm: RegExpExecArray | null;
   while ((cm = classRe.exec(xml)) !== null) {
     const filename = cm[1];
     const lines = files.get(filename) ?? new Map<number, number>();
     let lm: RegExpExecArray | null;
-    lineRe.lastIndex = 0;
-    while ((lm = lineRe.exec(cm[2])) !== null) {
-      lines.set(Number(lm[1]), Number(lm[2]));
+    lineTagRe.lastIndex = 0;
+    while ((lm = lineTagRe.exec(cm[2])) !== null) {
+      const numMatch = numRe.exec(lm[1]);
+      const hitsMatch = hitsRe.exec(lm[1]);
+      if (numMatch && hitsMatch) {
+        lines.set(Number(numMatch[1]), Number(hitsMatch[1]));
+      }
     }
     files.set(filename, lines);
   }

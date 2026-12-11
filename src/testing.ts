@@ -14,7 +14,6 @@ import { localFile, words } from './tools';
 import { rangeOf, type Workspace } from './workspace';
 
 const SYNC_DELAY_MS = 300;
-const COVERAGE_FILE = '.openpython-coverage.xml';
 
 export type Outcome = 'passed' | 'failed' | 'skipped' | 'errored';
 export type Mode = 'run' | 'debug' | 'coverage' | 'profile';
@@ -31,7 +30,7 @@ export function registerTesting(workspace: Workspace): Testing {
   const syncFile = async (uriStr: string): Promise<void> => {
     const uri = vscode.Uri.parse(uriStr);
     const folder = vscode.workspace.getWorkspaceFolder(uri);
-    if (!folder || workspace.isStub(uriStr)) {
+    if (!folder || workspace.isExternal(uriStr)) {
       return;
     }
     const rel = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
@@ -76,7 +75,7 @@ export function registerTesting(workspace: Workspace): Testing {
   const syncAll = async (): Promise<void> => {
     const active = new Set<string>();
     for (const uriStr of index.files.keys()) {
-      if (workspace.isStub(uriStr)) continue;
+      if (workspace.isExternal(uriStr)) continue;
       const uri = vscode.Uri.parse(uriStr);
       const rel = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
       const info = index.files.get(uriStr);
@@ -90,6 +89,11 @@ export function registerTesting(workspace: Workspace): Testing {
         controller.items.delete(item.id);
       }
     });
+  };
+
+  controller.refreshHandler = async () => {
+    await workspace.scan();
+    await syncAll();
   };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -117,17 +121,23 @@ export function registerTesting(workspace: Workspace): Testing {
       return;
     }
     const run = controller.createTestRun(request);
+    const excluded = new Set((request.exclude ?? []).map((i) => i.id));
     const roots: vscode.TestItem[] = [];
     if (request.include) {
-      request.include.forEach((i) => roots.push(i));
+      request.include.forEach((i) => {
+        if (!excluded.has(i.id)) roots.push(i);
+      });
     } else {
-      controller.items.forEach((i) => roots.push(i));
+      controller.items.forEach((i) => {
+        if (!excluded.has(i.id)) roots.push(i);
+      });
     }
-    const leaves = collectLeaves(roots);
+    const leaves = collectLeaves(roots).filter((item) => !excluded.has(item.id));
     const byId = new Map(leaves.map((item) => [item.id, item]));
     leaves.forEach((item) => run.enqueued(item));
 
-    const folder = vscode.workspace.workspaceFolders?.[0];
+    const folder = (roots[0]?.uri && vscode.workspace.getWorkspaceFolder(roots[0].uri))
+      ?? vscode.workspace.workspaceFolders?.[0];
     if (!folder || leaves.length === 0) {
       run.end();
       return;
@@ -138,12 +148,16 @@ export function registerTesting(workspace: Workspace): Testing {
       ? words(configured).map((w) => w.replaceAll('${workspaceFolder}', folder.uri.fsPath))
       : [pythonExecutable(folder.uri), '-m', 'pytest'];
 
+    const covDir = join(tmpdir(), 'openpython-coverage');
+    const covPath = join(covDir, `coverage.${Date.now()}.xml`);
+    const covDataPath = join(covDir, `.coverage.${Date.now()}`);
     const args = ['-v', '--tb=short'];
     if (mode === 'coverage') {
-      args.push('--cov=.', `--cov-report=xml:${COVERAGE_FILE}`);
+      mkdirSync(covDir, { recursive: true });
+      args.push('--cov=.', `--cov-report=xml:${covPath}`);
     }
-    if (request.include) {
-      args.push(...roots.map((r) => r.id));
+    if (request.include || excluded.size > 0) {
+      args.push(...leaves.map((l) => l.id));
     }
 
     if (mode === 'debug') {
@@ -154,7 +168,7 @@ export function registerTesting(workspace: Workspace): Testing {
           request: 'launch',
           name: 'Debug Python Tests',
           module: 'pytest',
-          args: ['-v', ...roots.map((r) => r.id)],
+          args: ['-v', ...leaves.map((l) => l.id)],
           cwd: folder.uri.fsPath,
         });
       }
@@ -171,12 +185,29 @@ export function registerTesting(workspace: Workspace): Testing {
         await new Promise<void>((resolve) => {
           const child = spawn(pythonExecutable(folder.uri), ['-c', PROFILE_SCRIPT], {
             cwd: folder.uri.fsPath,
-            env: { ...process.env, OPENPYTHON_PROFILE_TARGET: target, OPENPYTHON_PROFILE_OUT: outFile },
+            stdio: 'ignore',
+            windowsHide: true,
+            env: {
+              ...process.env,
+              OPENPYTHON_PROFILE_TARGET: target,
+              OPENPYTHON_PROFILE_OUT: outFile,
+              OPENPYTHON_PROFILE_MODE: 'pytest',
+              OPENPYTHON_PROFILE_ARGS: JSON.stringify(leaves.map((l) => l.id)),
+            },
           });
+          const cancel = token.onCancellationRequested(() => child.kill());
           child.on('close', () => {
+            cancel.dispose();
+            if (token.isCancellationRequested) {
+              resolve();
+              return;
+            }
             void vscode.commands.executeCommand('openpython.openProfile', vscode.Uri.file(outFile)).then(() => resolve(), () => resolve());
           });
-          child.on('error', () => resolve());
+          child.on('error', () => {
+            cancel.dispose();
+            resolve();
+          });
         });
       }
       run.end();
@@ -187,7 +218,11 @@ export function registerTesting(workspace: Workspace): Testing {
 
     const runCmd = (cmd: string[], cmdArgs: string[]): Promise<{ stdout: string; stderr: string; code: number | null }> =>
       new Promise((resolve) => {
-        const child = spawn(cmd[0], [...cmd.slice(1), ...cmdArgs], { cwd: folder.uri.fsPath });
+        const child = spawn(cmd[0], [...cmd.slice(1), ...cmdArgs], {
+          cwd: folder.uri.fsPath,
+          windowsHide: true,
+          env: mode === 'coverage' ? { ...process.env, COVERAGE_FILE: covDataPath } : process.env,
+        });
         const out: Buffer[] = [];
         const err: Buffer[] = [];
         const cancel = token.onCancellationRequested(() => child.kill());
@@ -209,53 +244,63 @@ export function registerTesting(workspace: Workspace): Testing {
         });
       });
 
-    const first = await runCmd(baseCmd, args);
-    if (!configured && first.stderr.includes('No module named pytest')) {
-      // Automatic `python -m unittest discover` fallback when pytest is not installed.
-      const fallback = await runCmd([pythonExecutable(folder.uri), '-m', 'unittest', 'discover', '-v'], []);
-      const ok = fallback.code === 0;
-      leaves.forEach((item) => (ok ? run.passed(item) : run.failed(item, new vscode.TestMessage('unittest reported failures'))));
-    } else {
-      for (const res of parsePytestOutput(first.stdout)) {
-        let item = byId.get(res.nodeId);
-        // Handle `@pytest.mark.parametrize` sub-rows (e.g. `tests/test_x.py::test_add[1-2]`).
-        if (!item && res.nodeId.includes('[')) {
-          const bracket = res.nodeId.indexOf('[');
-          const parent = byId.get(res.nodeId.slice(0, bracket));
-          if (parent) {
-            const paramLabel = res.nodeId.slice(bracket);
-            item = parent.children.get(res.nodeId);
-            if (!item) {
-              item = controller.createTestItem(res.nodeId, paramLabel, parent.uri);
-              item.range = parent.range;
-              parent.children.add(item);
+    try {
+      const first = await runCmd(baseCmd, args);
+      if (!configured && first.stderr.includes('No module named pytest')) {
+        // Automatic `python -m unittest discover` fallback when pytest is not installed.
+        const fallback = await runCmd([pythonExecutable(folder.uri), '-m', 'unittest', 'discover', '-v'], []);
+        const ok = fallback.code === 0;
+        leaves.forEach((item) => (ok ? run.passed(item) : run.failed(item, new vscode.TestMessage('unittest reported failures'))));
+      } else {
+        const parsed = parsePytestOutput(first.stdout);
+        for (const res of parsed) {
+          let item = byId.get(res.nodeId);
+          // Handle `@pytest.mark.parametrize` sub-rows (e.g. `tests/test_x.py::test_add[1-2]`).
+          if (!item && res.nodeId.includes('[')) {
+            const bracket = res.nodeId.indexOf('[');
+            const parent = byId.get(res.nodeId.slice(0, bracket));
+            if (parent) {
+              const paramLabel = res.nodeId.slice(bracket);
+              item = parent.children.get(res.nodeId);
+              if (!item) {
+                item = controller.createTestItem(res.nodeId, paramLabel, parent.uri);
+                item.range = parent.range;
+                parent.children.add(item);
+              }
             }
           }
+          if (!item) continue;
+          if (res.outcome === 'passed') run.passed(item);
+          else if (res.outcome === 'failed') run.failed(item, new vscode.TestMessage(res.message ?? 'Test failed'));
+          else if (res.outcome === 'skipped') run.skipped(item);
+          else run.errored(item, new vscode.TestMessage(res.message ?? 'Test error'));
         }
-        if (!item) continue;
-        if (res.outcome === 'passed') run.passed(item);
-        else if (res.outcome === 'failed') run.failed(item, new vscode.TestMessage(res.message ?? 'Test failed'));
-        else if (res.outcome === 'skipped') run.skipped(item);
-        else run.errored(item, new vscode.TestMessage(res.message ?? 'Test error'));
-      }
-    }
-
-    if (mode === 'coverage') {
-      const covUri = vscode.Uri.file(join(folder.uri.fsPath, COVERAGE_FILE));
-      const xml = await Promise.resolve(vscode.workspace.fs.readFile(covUri))
-        .then((bytes) => new TextDecoder().decode(bytes), () => undefined);
-      if (xml) {
-        await Promise.resolve(vscode.workspace.fs.delete(covUri)).catch(() => undefined);
-        for (const [file, lines] of parseCoberturaXml(xml)) {
-          const uri = localFile(file, folder);
-          if (!uri) continue;
-          const details = [...lines].map(([line, hits]) => new vscode.StatementCoverage(hits, new vscode.Position(Math.max(0, line - 1), 0)));
-          run.addCoverage(vscode.FileCoverage.fromDetails(uri, details));
+        if (parsed.length === 0 && first.code !== 0 && !token.isCancellationRequested) {
+          const msg = new vscode.TestMessage((first.stderr || first.stdout || 'pytest failed during collection').trim().slice(0, 500));
+          leaves.forEach((item) => run.errored(item, msg));
         }
       }
-    }
 
-    run.end();
+      if (mode === 'coverage') {
+        const covUri = vscode.Uri.file(covPath);
+        const xml = await Promise.resolve(vscode.workspace.fs.readFile(covUri))
+          .then((bytes) => new TextDecoder().decode(bytes), () => undefined);
+        if (xml) {
+          for (const [file, lines] of parseCoberturaXml(xml)) {
+            const uri = localFile(file, folder);
+            if (!uri) continue;
+            const details = [...lines].map(([line, hits]) => new vscode.StatementCoverage(hits, new vscode.Position(Math.max(0, line - 1), 0)));
+            run.addCoverage(vscode.FileCoverage.fromDetails(uri, details));
+          }
+        }
+      }
+    } finally {
+      if (mode === 'coverage') {
+        await Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(covPath))).catch(() => undefined);
+        await Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(covDataPath))).catch(() => undefined);
+      }
+      run.end();
+    }
   };
 
   controller.createRunProfile('Run', vscode.TestRunProfileKind.Run, (req, tok) => runHandler(req, tok, 'run'), true);

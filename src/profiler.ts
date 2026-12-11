@@ -82,7 +82,13 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
   const markAll = (): void => vscode.window.visibleTextEditors.forEach(mark);
 
   const loadProfile = async (uri: vscode.Uri): Promise<void> => {
-    const bytes = await vscode.workspace.fs.readFile(uri);
+    let bytes: Uint8Array;
+    try {
+      bytes = await vscode.workspace.fs.readFile(uri);
+    } catch {
+      void vscode.window.showWarningMessage(vscode.l10n.t('Could not read OpenPython profile.'));
+      return;
+    }
     const parsed = parseProfileJson(new TextDecoder().decode(bytes));
     if (!parsed) {
       void vscode.window.showWarningMessage(vscode.l10n.t('Could not read OpenPython profile.'));
@@ -154,16 +160,31 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
     const folder = vscode.workspace.getWorkspaceFolder(uri);
 
     await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Profiling {0}...', vscode.workspace.asRelativePath(uri, false)) },
-      () => new Promise<void>((resolve) => {
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: vscode.l10n.t('Profiling {0}...', vscode.workspace.asRelativePath(uri, false)),
+        cancellable: true,
+      },
+      (_progress, token) => new Promise<void>((resolve) => {
         const child = spawn(exe, ['-c', PROFILE_SCRIPT], {
           cwd: folder?.uri.fsPath,
+          stdio: 'ignore',
+          windowsHide: true,
           env: { ...process.env, OPENPYTHON_PROFILE_TARGET: uri.fsPath, OPENPYTHON_PROFILE_OUT: outFile },
         });
+        const cancel = token.onCancellationRequested(() => child.kill());
         child.on('close', () => {
+          cancel.dispose();
+          if (token.isCancellationRequested) {
+            resolve();
+            return;
+          }
           void loadProfile(vscode.Uri.file(outFile)).then(resolve, () => resolve());
         });
-        child.on('error', () => resolve());
+        child.on('error', () => {
+          cancel.dispose();
+          resolve();
+        });
       }),
     );
   };

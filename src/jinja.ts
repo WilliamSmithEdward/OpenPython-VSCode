@@ -63,12 +63,15 @@ export function registerJinja(): vscode.Disposable[] {
     }, ' ', '%'),
 
     vscode.languages.registerDocumentLinkProvider(JINJA_SELECTOR, {
-      async provideDocumentLinks(document) {
+      async provideDocumentLinks(document, token) {
         if (!isJinjaDocument(document)) return [];
         const { links } = analyzeJinja(document.getText());
         const out: vscode.DocumentLink[] = [];
         for (const l of links) {
-          const found = await vscode.workspace.findFiles(`**/${l.template}`, '**/node_modules/**', 1);
+          if (token.isCancellationRequested) break;
+          const clean = l.template.replace(/^\/+/, '');
+          if (!clean) continue;
+          const found = await vscode.workspace.findFiles(`**/${clean}`, '**/{node_modules,.venv,venv,env}/**', 1, token);
           if (found[0]) {
             const range = new vscode.Range(document.positionAt(l.start), document.positionAt(l.end));
             out.push(new vscode.DocumentLink(range, found[0]));

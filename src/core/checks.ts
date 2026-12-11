@@ -6,7 +6,7 @@
  * and inline `# openpython-ignore` / `# noqa` comments.
  */
 import { walk, type DictExpr, type Expr, type FunctionDef, type Span, type Stmt } from './ast';
-import type { Doc, Service } from './service';
+import type { Doc, LocalBinding, Service } from './service';
 
 export type ProblemCode =
   | 'unused-import'
@@ -51,7 +51,7 @@ function buildLineLookup(src: string): (offset: number) => number {
 function silencedLines(doc: Doc, lineAt: (offset: number) => number): Map<number, Set<string> | 'all'> {
   const map = new Map<number, Set<string> | 'all'>();
   for (const c of doc.comments) {
-    const m = /^#\s*(?:openpython-ignore(?:-next-line)?|noqa)\b(?::?\s*([\w,-]+))?/i.exec(c.text);
+    const m = /^#\s*(?:openpython-ignore(?:-next-line)?|noqa)\b(?:\s*:\s*([\w-]+(?:\s*,\s*[\w-]+)*))?/i.exec(c.text);
     if (!m) {
       continue;
     }
@@ -113,8 +113,13 @@ function literalKeyOf(expr: Expr): string | undefined {
     return undefined;
   }
   if (expr.type === 'int') {
-    const n = Number(expr.raw.replace(/_/g, ''));
-    return Number.isNaN(n) ? undefined : `num:${n}`;
+    const cleaned = expr.raw.replace(/_/g, '');
+    try {
+      return `num:${BigInt(cleaned).toString()}`;
+    } catch {
+      const n = Number(cleaned);
+      return Number.isNaN(n) ? undefined : `num:${n}`;
+    }
   }
   if (expr.type === 'bool') {
     // In Python, True == 1 and False == 0 as dict keys.
@@ -126,10 +131,12 @@ function literalKeyOf(expr: Expr): string | undefined {
   if (expr.type === 'str') {
     const q = expr.raw.search(/['"]/);
     if (q < 0) return undefined;
+    const prefix = expr.raw.slice(0, q).toLowerCase();
+    const isRaw = prefix.includes('r');
     const quote = expr.raw[q];
     const triple = expr.raw[q + 1] === quote && expr.raw[q + 2] === quote;
     const inner = triple ? expr.raw.slice(q + 3, -3) : expr.raw.slice(q + 1, -1);
-    return `str:${inner}`;
+    return `${isRaw && inner.includes('\\') ? 'rstr' : 'str'}:${inner}`;
   }
   return undefined;
 }
@@ -208,7 +215,14 @@ function checkUnusedLocals(fn: FunctionDef, out: Problem[]): void {
       }
       return false;
     }
+    if (node.kind === 'Global' || node.kind === 'Nonlocal') {
+      for (const id of node.names) {
+        read.add(id.name);
+      }
+      return false;
+    }
     if (node.kind === 'AnnAssign') {
+      markReads(node.annotation);
       if (node.value) {
         markReads(node.value);
       }
@@ -223,6 +237,8 @@ function checkUnusedLocals(fn: FunctionDef, out: Problem[]): void {
             scalarOnly: prev ? prev.scalarOnly && isScalar : isScalar,
           });
         }
+      } else if (node.target.kind !== 'Name') {
+        markReads(node.target);
       }
       return false;
     }
@@ -269,11 +285,12 @@ export function check(doc: Doc, service: Service): Problem[] {
 
   // 2. Collect all referenced identifiers across the module (including type annotations & f-string parts).
   const usedNames = new Set<string>(doc.info.exports ?? []);
-  walk(doc.module, (node) => {
+  const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+  walk(doc.module, (node, ancestors) => {
     if (node.kind === 'Name') {
       usedNames.add(node.name);
       if (service.hasDeprecatedName(node.name)) {
-        const res = service.resolve(doc, node.start);
+        const res = service.resolveNode(doc, node, ancestors, localsCache);
         if (res?.syms[0]?.deprecated && res.syms[0].uri !== doc.uri) {
           out.push({
             code: 'deprecated',
@@ -287,7 +304,7 @@ export function check(doc: Doc, service: Service): Problem[] {
       }
     } else if (node.kind === 'Attribute' && node.name.name) {
       if (service.hasDeprecatedName(node.name.name)) {
-        const res = service.resolve(doc, node.name.start);
+        const res = service.resolveNode(doc, node, ancestors, localsCache);
         if (res?.syms[0]?.deprecated && res.syms[0].uri !== doc.uri) {
           out.push({
             code: 'deprecated',
@@ -303,7 +320,7 @@ export function check(doc: Doc, service: Service): Problem[] {
       checkDuplicateDictKeys(node, out);
     } else if (node.kind === 'FunctionDef') {
       checkUnusedLocals(node, out);
-      // Flag mutable literal defaults (`def f(x=[], y={}):`) — a classic Python pitfall.
+      // Flag mutable literal defaults (`def f(x=[], y={}):`), a classic Python pitfall.
       for (const p of node.params) {
         if (p.default && (p.default.kind === 'List' || p.default.kind === 'Dict' || p.default.kind === 'Set')) {
           out.push({
@@ -318,7 +335,7 @@ export function check(doc: Doc, service: Service): Problem[] {
     } else if (node.kind === 'Call' && !node.args.some((a) => a.star)) {
       // Conservative arity check on statically resolved, undecorated, single-definition direct function calls.
       if (node.callee.kind === 'Name') {
-        const res = service.resolve(doc, node.callee.start);
+        const res = service.resolveNode(doc, node.callee, ancestors, localsCache);
         const sym = res?.syms.length === 1 ? res.syms[0] : undefined;
         if (
           sym &&

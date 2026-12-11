@@ -56,11 +56,18 @@ import cProfile, json, os, pstats, runpy, sys
 
 target = os.environ["OPENPYTHON_PROFILE_TARGET"]
 out_file = os.environ["OPENPYTHON_PROFILE_OUT"]
-sys.argv = [target]
+mode = os.environ.get("OPENPYTHON_PROFILE_MODE", "script")
+extra_args = json.loads(os.environ.get("OPENPYTHON_PROFILE_ARGS", "[]"))
+sys.argv = [target] + extra_args
 pr = cProfile.Profile()
 pr.enable()
 try:
-    runpy.run_path(target, run_name="__main__")
+    if mode == "pytest":
+        runpy.run_module("pytest", run_name="__main__")
+    else:
+        runpy.run_path(target, run_name="__main__")
+except SystemExit:
+    pass
 finally:
     pr.disable()
     stats = pstats.Stats(pr)
