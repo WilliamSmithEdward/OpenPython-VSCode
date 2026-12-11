@@ -16,7 +16,7 @@ export function words(command: string): string[] {
   return [...command.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
 }
 
-/** Finds a tool binary inside `.venv`/`venv` or falls back to the bare command name. */
+/** Finds a tool binary inside custom Python venv, `.venv`/`venv`/`env`, or falls back to the bare command name. */
 export function toolCommand(folder: vscode.WorkspaceFolder, section: string, bin: string): string[] {
   const configured = vscode.workspace.getConfiguration(`openpython.${section}`, folder).get<string>('command', '').trim();
   if (configured) {
@@ -24,8 +24,16 @@ export function toolCommand(folder: vscode.WorkspaceFolder, section: string, bin
   }
   const isWin = process.platform === 'win32';
   const exe = isWin ? `${bin}.exe` : bin;
-  for (const venv of ['.venv', 'venv']) {
-    const candidate = join(folder.uri.fsPath, venv, isWin ? 'Scripts' : 'bin', exe);
+  const binDir = isWin ? 'Scripts' : 'bin';
+  const pyExe = vscode.workspace.getConfiguration('openpython.python', folder).get<string>('executable', '').trim();
+  if (pyExe) {
+    const customCandidate = join(resolve(folder.uri.fsPath, pyExe), '..', exe);
+    if (existsSync(customCandidate)) {
+      return [customCandidate];
+    }
+  }
+  for (const venv of ['.venv', 'venv', 'env']) {
+    const candidate = join(folder.uri.fsPath, venv, binDir, exe);
     if (existsSync(candidate)) {
       return [candidate];
     }
@@ -180,7 +188,7 @@ const SEVERITY = {
 
 export interface Tools {
   disposables: vscode.Disposable[];
-  format(document: vscode.TextDocument, token?: vscode.CancellationToken): Promise<vscode.TextEdit[] | undefined>;
+  format(document: vscode.TextDocument, token?: vscode.CancellationToken, range?: vscode.Range): Promise<vscode.TextEdit[] | undefined>;
   analyseWorkspace(): Promise<void>;
 }
 
@@ -254,7 +262,11 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
   };
 
-  const format = async (document: vscode.TextDocument, token?: vscode.CancellationToken): Promise<vscode.TextEdit[] | undefined> => {
+  const format = async (
+    document: vscode.TextDocument,
+    token?: vscode.CancellationToken,
+    range?: vscode.Range,
+  ): Promise<vscode.TextEdit[] | undefined> => {
     const engine = vscode.workspace.getConfiguration('openpython.format', document).get<string>('engine', 'openpython');
     const tool = FORMATTERS[engine];
     if (!tool) {
@@ -265,11 +277,19 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     if (!folder) {
       return undefined; // Fall back to built-in formatter for untitled/standalone files.
     }
+    if (range && engine !== 'ruff') {
+      return undefined; // Only Ruff supports `--range`; let callers fall back to built-in range formatting.
+    }
     if (!vscode.workspace.isTrusted || openDoc(document.uri.toString(), src).errors.length > 0) {
       return [];
     }
     const cmd = toolCommand(folder, tool.section, tool.bin);
-    const ran = await run(cmd, tool.args(fromFolder(document.uri)), folder.uri.fsPath, src, token);
+    const args = tool.args(fromFolder(document.uri));
+    if (range && engine === 'ruff') {
+      const rangeSpec = `${range.start.line + 1}:${range.start.character + 1}-${range.end.line + 1}:${range.end.character + 1}`;
+      args.splice(args.length - 1, 0, '--range', rangeSpec);
+    }
+    const ran = await run(cmd, args, folder.uri.fsPath, src, token);
     if (ran.failed || ran.code !== 0) {
       log.warn(`${tool.name} format failed: ${ran.failed ?? ran.stderr.trim()}`);
       return [];
@@ -285,10 +305,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     const folders = vscode.workspace.workspaceFolders ?? [];
     let ranAny = false;
     for (const folder of folders) {
-      const active = ANALYZERS.filter((tool) => {
-        const mode = vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('run', 'onSave');
-        return mode !== 'off' && hasAnalyzer(folder, tool);
-      });
+      const active = ANALYZERS.filter((tool) => hasAnalyzer(folder, tool));
       if (active.length > 0) {
         ranAny = true;
         await Promise.all(active.map((tool) => analyse(tool, folder)));

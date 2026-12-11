@@ -374,3 +374,75 @@ describe('pass-2 language, intelligence, and DX fixes', () => {
     expect(organizeImports(doc)).toEqual([]);
   });
 });
+
+describe('pass-3 adversarial bug-hunt regressions', () => {
+  it('inlineVariable rejects self-reference and preserves comprehension/lambda shadowing', () => {
+    const selfRef = 'def f():\n    x = x + 1\n    return x\n';
+    const env1 = makeEnv({ 'file:///a.py': selfRef });
+    const start1 = selfRef.indexOf('x = x + 1');
+    expect(codeActions(env1.docs.get('file:///a.py')!, { start: start1, end: start1 + 1 }, [], env1.index)
+      .some((a) => a.title.includes('Inline'))).toBe(false);
+
+    const compShadow = 'def f(items):\n    x = 1\n    y = [x for x in items]\n    return x\n';
+    const env2 = makeEnv({ 'file:///b.py': compShadow });
+    const start2 = compShadow.indexOf('x = 1');
+    const inline = codeActions(env2.docs.get('file:///b.py')!, { start: start2, end: start2 + 1 }, [], env2.index)
+      .find((a) => a.title.includes('Inline'));
+    expect(inline).toBeDefined();
+    // Only deletes `x = 1` and replaces `return x`; does not touch `[x for x in items]`.
+    expect(inline!.edits.length).toBe(2);
+    expect(inline!.edits[1].start).toBe(compShadow.lastIndexOf('x'));
+  });
+
+  it('extractToFunction includes self-updated outer variables in parameters', () => {
+    const src = 'def f(x):\n    x = x + 1\n    return x\n';
+    const { docs, index } = makeEnv({ 'file:///a.py': src });
+    const start = src.indexOf('x = x + 1');
+    const end = start + 'x = x + 1'.length;
+    const extract = codeActions(docs.get('file:///a.py')!, { start, end }, [], index)
+      .find((a) => a.title === 'Extract to function');
+    expect(extract).toBeDefined();
+    expect(extract!.edits[0].text).toContain('def extracted(x) -> None:');
+  });
+
+  it('unwrapTypeName handles unions of wrapped/generic types without stray brackets', () => {
+    expect(unwrapTypeName('Optional[User] | list[int]')).toBe('User');
+    expect(unwrapTypeName('Optional[int] | Optional[str]')).toBe('int');
+  });
+
+  it('cachedLocals does not poison outer scope with comprehension targets and handles nested classes + closure signatureHelp', () => {
+    const src = [
+      'class User:',
+      '    def greet(self, msg: str) -> str: ...',
+      'def outer(u: User, items: list[User]):',
+      '    names = [x for x in items]',
+      '    class Inner:',
+      '        val: int',
+      '        def method(self):',
+      '            return self.val',
+      '    def inner():',
+      '        u.greet(',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    // Nested class inside function types `self` as `Inner`.
+    expect(service.hover(doc, src.indexOf('self.val'))?.signature).toBe('(parameter) self: Inner');
+    // Closure signatureHelp resolves outer parameter `u.greet(`.
+    const sig = service.signatureHelp(doc, src.indexOf('u.greet(') + 'u.greet('.length);
+    expect(sig?.params[0]?.label).toBe('msg: str');
+  });
+
+  it('parseFStringParts ignores # comments containing } in PEP 701 multiline f-strings', () => {
+    const src = 'x = f"""{\n    foo  # } in comment\n    + bar\n}"""\n';
+    const doc = openDoc('file:///a.py', src, 'a', false);
+    expect(doc.errors).toEqual([]);
+  });
+
+  it('formatter spaces binary minus after variable named case and parseDocstring preserves reST :param continuations with colons', () => {
+    expect(applyFormat('x = case-1\n')).toBe('x = case - 1\n');
+    const parsed = parseDocstring('"""Summary.\n\n:param x: First line\n    Note: second line.\n"""');
+    expect(Object.keys(parsed.notes.params ?? {})).toEqual(['x']);
+    expect(parsed.notes.params?.x).toContain('Note: second line.');
+  });
+});

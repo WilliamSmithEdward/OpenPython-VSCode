@@ -93,8 +93,9 @@ class PythonDebugSession implements vscode.DebugAdapter {
       return;
     }
     this.started = true;
-    for (const [file, bps] of this.pendingBreakpoints) {
-      this.sendPy({ cmd: 'setBreakpoints', file, breakpoints: bps });
+    for (const [localFile, bps] of this.pendingBreakpoints) {
+      const remote = toRemotePath(localFile, this.config.pathMappings);
+      this.sendPy({ cmd: 'setBreakpoints', file: remote, breakpoints: bps });
     }
     if (this.breakOnExceptions) {
       this.sendPy({ cmd: 'setExceptionBreakpoints', enabled: true });
@@ -138,9 +139,9 @@ class PythonDebugSession implements vscode.DebugAdapter {
       case 'setBreakpoints': {
         const source = (req.arguments?.source as { path?: string } | undefined)?.path ?? '';
         const bps = ((req.arguments?.breakpoints as { line: number; condition?: string; hitCondition?: string; logMessage?: string }[] | undefined) ?? []);
-        const remote = toRemotePath(source, this.config.pathMappings);
-        this.pendingBreakpoints.set(remote, bps);
-        if (this.socket) {
+        this.pendingBreakpoints.set(source, bps);
+        if (this.socket && this.started) {
+          const remote = toRemotePath(source, this.config.pathMappings);
           const reply = await this.askPy({ cmd: 'setBreakpoints', file: remote, breakpoints: bps });
           this.sendResponse(req, { breakpoints: reply.breakpoints ?? bps.map((b) => ({ line: b.line, verified: true })) });
         } else {
@@ -325,6 +326,7 @@ class PythonDebugSession implements vscode.DebugAdapter {
     this.child.on('error', (err) => {
       this.sendEvent('output', { category: 'stderr', output: `Failed to start Python: ${err.message}\n` });
       this.sendEvent('terminated');
+      this.cleanup();
     });
     this.child.on('close', () => {
       this.sendEvent('terminated');
@@ -372,6 +374,10 @@ class PythonDebugSession implements vscode.DebugAdapter {
         resolve({ error: 'Debug session ended' });
       }
       this.waiters.clear();
+      if (!this.child) {
+        this.sendEvent('terminated');
+        this.cleanup();
+      }
     });
     sock.on('data', (chunk: Buffer) => {
       this.buf += chunk.toString('utf8');

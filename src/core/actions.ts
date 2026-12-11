@@ -1,7 +1,7 @@
 /**
  * Quick fixes, Organize Imports, and safe refactorings as pure text edits.
  */
-import { pathAt, walk, type ClassDef, type Expr, type FunctionDef, type Span } from './ast';
+import { pathAt, walk, type ClassDef, type Expr, type FunctionDef, type Node, type Span } from './ast';
 import type { Problem } from './checks';
 import type { Index } from './index';
 import type { Doc } from './service';
@@ -383,11 +383,11 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
 
   // Extract selected expression to a local variable, or selected statement(s) to a function.
   if (range.end > range.start) {
-    const expr = [...path].reverse().find((n): n is Expr =>
-      n.start === range.start && n.end === range.end && n.kind !== 'Name' && n.kind !== 'Missing',
-    );
     const enclosingStmt = [...path].reverse().find((n) =>
       n.kind === 'Assign' || n.kind === 'AnnAssign' || n.kind === 'Return' || n.kind === 'ExprStmt',
+    );
+    const expr = [...path].reverse().find((n): n is Expr =>
+      n !== enclosingStmt && n.start === range.start && n.end === range.end && n.kind !== 'Name' && n.kind !== 'Missing',
     );
     const isAssignTarget = expr && enclosingStmt && (
       (enclosingStmt.kind === 'Assign' && enclosingStmt.targets.some((t) => expr.start >= t.start && expr.end <= t.end))
@@ -436,15 +436,39 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
         const assignedInSelection = new Set<string>();
         const freeParams: string[] = [];
         const freeSeen = new Set<string>();
-        for (const s of selected) {
-          walk(s, (n) => {
-            if (n.kind === 'Assign') n.targets.forEach((t) => collectNames(t, assignedInSelection));
-            else if (n.kind === 'AnnAssign' || n.kind === 'For') collectNames(n.target, assignedInSelection);
-            if (n.kind === 'Name' && fnLocals.has(n.name) && !assignedInSelection.has(n.name) && !freeSeen.has(n.name)) {
-              freeSeen.add(n.name);
-              freeParams.push(n.name);
+        const visitFree = (node: Node): void => {
+          if (node.kind === 'Assign') {
+            visitFree(node.value);
+            node.targets.forEach((t) => collectNames(t, assignedInSelection));
+            return;
+          }
+          if (node.kind === 'AnnAssign') {
+            if (node.value) visitFree(node.value);
+            collectNames(node.target, assignedInSelection);
+            return;
+          }
+          if (node.kind === 'For') {
+            visitFree(node.iter);
+            collectNames(node.target, assignedInSelection);
+            node.body.forEach(visitFree);
+            node.orelse.forEach(visitFree);
+            return;
+          }
+          if (node.kind === 'Name') {
+            if (fnLocals.has(node.name) && !assignedInSelection.has(node.name) && !freeSeen.has(node.name)) {
+              freeSeen.add(node.name);
+              freeParams.push(node.name);
             }
+            return;
+          }
+          walk(node, (child) => {
+            if (child === node) return;
+            visitFree(child);
+            return false;
           });
+        };
+        for (const s of selected) {
+          visitFree(s);
         }
         let fnName = 'extracted';
         for (let i = 2; doc.info.symbolsByName.has(fnName); i++) {
@@ -486,42 +510,81 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
         if (target.kind === 'Tuple' || target.kind === 'List') return target.items.some(targetContains);
         return false;
       };
-      walk(fn, (n) => {
-        if (n !== fn && (n.kind === 'FunctionDef' || n.kind === 'ClassDef')) {
-          // If an inner closure references this variable without shadowing it, abort to avoid NameError.
-          let innerBound = false;
-          let innerRead = false;
-          walk(n, (inner) => {
-            if (inner.kind === 'Param' && inner.name.name === leaf.name) innerBound = true;
-            else if (inner.kind === 'Assign' && inner.targets.some(targetContains)) innerBound = true;
-            else if (inner.kind === 'Name' && inner.name === leaf.name) innerRead = true;
-          });
-          if (innerRead && !innerBound) {
-            mutatedOrReassigned = true;
-          }
+      // Reject self-referencing assignments like `x = x + 1` (would create overlapping edits).
+      let selfReferenced = false;
+      walk(assign.value, (v) => {
+        if (v.kind === 'Name' && v.name === leaf.name) {
+          selfReferenced = true;
           return false;
-        }
-        if (n.kind === 'AugAssign' && targetContains(n.target)) {
-          mutatedOrReassigned = true;
-          return false;
-        }
-        if (n.kind === 'Assign' && n !== assign && n.targets.some(targetContains)) {
-          mutatedOrReassigned = true;
-          return false;
-        }
-        if ((n.kind === 'AnnAssign' || n.kind === 'For' || n.kind === 'NamedExpr') && targetContains(n.target)) {
-          mutatedOrReassigned = true;
-          return false;
-        }
-        if (n.kind === 'With' && n.items.some((it) => it.optionalVars && targetContains(it.optionalVars))) {
-          mutatedOrReassigned = true;
-          return false;
-        }
-        if (n.kind === 'Name' && n.name === leaf.name && n.start !== assign.targets[0].start) {
-          uses.push({ start: n.start, end: n.end });
         }
       });
-      if (!mutatedOrReassigned && uses.length > 0 && !rhsRaw.includes('\n')) {
+      if (!selfReferenced) {
+        walk(fn, (n) => {
+          if (n === assign) {
+            return false;
+          }
+          if (n !== fn && (n.kind === 'FunctionDef' || n.kind === 'ClassDef')) {
+            // If an inner closure references this variable without shadowing it, abort to avoid NameError.
+            let innerBound = false;
+            let innerRead = false;
+            walk(n, (inner) => {
+              if (inner.kind === 'Param' && inner.name.name === leaf.name) innerBound = true;
+              else if (inner.kind === 'Assign' && inner.targets.some(targetContains)) innerBound = true;
+              else if (inner.kind === 'Name' && inner.name === leaf.name) innerRead = true;
+            });
+            if (innerRead && !innerBound) {
+              mutatedOrReassigned = true;
+            }
+            return false;
+          }
+          if (n.kind === 'Lambda' && n.params.some((p) => p.name.name === leaf.name)) {
+            return false;
+          }
+          if (n.kind === 'Comprehension' && n.clauses.some((c) => targetContains(c.target))) {
+            // Only the first clause's `iter` is evaluated in the outer scope.
+            if (n.clauses[0]) {
+              walk(n.clauses[0].iter, (it) => {
+                if (it.kind === 'Name' && it.name === leaf.name) {
+                  uses.push({ start: it.start, end: it.end });
+                }
+              });
+            }
+            return false;
+          }
+          if (n.kind === 'AugAssign' && targetContains(n.target)) {
+            mutatedOrReassigned = true;
+            return false;
+          }
+          if (n.kind === 'Assign' && n.targets.some(targetContains)) {
+            mutatedOrReassigned = true;
+            return false;
+          }
+          if ((n.kind === 'AnnAssign' || n.kind === 'For' || n.kind === 'NamedExpr') && targetContains(n.target)) {
+            mutatedOrReassigned = true;
+            return false;
+          }
+          if (n.kind === 'With' && n.items.some((it) => it.optionalVars && targetContains(it.optionalVars))) {
+            mutatedOrReassigned = true;
+            return false;
+          }
+          if (n.kind === 'ExceptHandler' && n.name?.name === leaf.name) {
+            mutatedOrReassigned = true;
+            return false;
+          }
+          if ((n.kind === 'Global' || n.kind === 'Nonlocal') && n.names.some((id) => id.name === leaf.name)) {
+            mutatedOrReassigned = true;
+            return false;
+          }
+          if (n.kind === 'Delete' && n.targets.some(targetContains)) {
+            mutatedOrReassigned = true;
+            return false;
+          }
+          if (n.kind === 'Name' && n.name === leaf.name) {
+            uses.push({ start: n.start, end: n.end });
+          }
+        });
+      }
+      if (!selfReferenced && !mutatedOrReassigned && uses.length > 0 && !rhsRaw.includes('\n')) {
         const assignBounds = lineBounds(doc.src, assign.start, assign.end);
         const edits: Edit[] = [
           { start: assignBounds.lineStart, end: assignBounds.lineEnd, text: '' },

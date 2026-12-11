@@ -943,10 +943,6 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
         const selEnd = active instanceof HTMLInputElement ? active.selectionEnd : null;
         const activeVal = active instanceof HTMLInputElement ? active.value : undefined;
         state = event.data.state;
-        // Skip full DOM rebuild while the user is actively typing in a text/number input.
-        if (activeKey && active instanceof HTMLInputElement && document.contains(active)) {
-          return;
-        }
         render();
         if (activeKey) {
           const restored = document.querySelector('input[data-setting-key="' + activeKey + '"]');
@@ -1014,12 +1010,16 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
           const folder = currentScope === 'workspace' ? activeFolder() : undefined;
           const target = folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global;
           const cfg = vscode.workspace.getConfiguration('openpython', folder?.uri);
+          const inspected = cfg.inspect(msg.key);
           try {
             await cfg.update(msg.key, undefined, target);
           } catch {
             if (folder) {
               await cfg.update(msg.key, undefined, vscode.ConfigurationTarget.Workspace);
             }
+          }
+          if (folder && inspected?.workspaceValue !== undefined) {
+            await cfg.update(msg.key, undefined, vscode.ConfigurationTarget.Workspace).then(() => undefined, () => undefined);
           }
           postState();
         } else if (msg.type === 'openJson') {

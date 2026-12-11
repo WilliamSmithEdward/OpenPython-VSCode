@@ -328,6 +328,12 @@ export function parse(src: string): ParseResult {
             j++;
             continue;
           }
+          if (foundColonOrConv < 0 && c === '#') {
+            while (j < endLimit && raw[j] !== '\n') {
+              j++;
+            }
+            continue;
+          }
           if (foundColonOrConv < 0 && (c === "'" || c === '"')) {
             inQuote = c;
             inTriple = raw[j + 1] === c && raw[j + 2] === c;

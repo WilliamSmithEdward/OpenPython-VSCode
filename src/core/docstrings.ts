@@ -91,7 +91,7 @@ export function parseDocstring(raw: string | undefined): DocInfo {
     if (restParam) {
       section = 'args';
       currentParam = restParam[1].replace(/^\*+/, '');
-      paramIndent = -1;
+      paramIndent = 0;
       params[currentParam] = restParam[2].trim();
       continue;
     }

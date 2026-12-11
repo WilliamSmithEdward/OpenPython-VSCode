@@ -44,9 +44,10 @@ export function registerPaste(workspace: Workspace): { disposables: vscode.Dispo
           const imports: CopiedImport[] = [];
           const seen = new Set<string>();
           for (const range of ranges) {
+            const effective = range.isEmpty ? document.lineAt(range.start.line).range : range;
             for (const imp of snapshotCopiedImports(fromDoc, {
-              start: document.offsetAt(range.start),
-              end: document.offsetAt(range.end),
+              start: document.offsetAt(effective.start),
+              end: document.offsetAt(effective.end),
             })) {
               if (!seen.has(imp.local)) {
                 seen.add(imp.local);
@@ -60,7 +61,10 @@ export function registerPaste(workspace: Workspace): { disposables: vscode.Dispo
             imports,
           })));
         },
-        async provideDocumentPasteEdits(document, _ranges, dataTransfer) {
+        async provideDocumentPasteEdits(document, ranges, dataTransfer) {
+          if (ranges.length > 1) {
+            return undefined;
+          }
           if (!vscode.workspace.getConfiguration('openpython.paste', document.uri).get<boolean>('addImports', true)) {
             return undefined;
           }

@@ -13,7 +13,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
       if (mode === 'never') {
         return;
       }
-      const moved: { oldMod: string; newMod: string }[] = [];
+      const moved: { oldMod: string; newMod: string; dirUri?: vscode.Uri }[] = [];
       for (const f of event.files) {
         const bothPy = f.oldUri.path.endsWith('.py') && f.newUri.path.endsWith('.py');
         let isDir = false;
@@ -25,7 +25,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
           const oldMod = workspace.moduleNameFor(f.oldUri);
           const newMod = workspace.moduleNameFor(f.newUri);
           if (oldMod && newMod && oldMod !== newMod) {
-            moved.push({ oldMod, newMod });
+            moved.push({ oldMod, newMod, dirUri: isDir ? f.newUri : undefined });
           }
         }
       }
@@ -36,8 +36,10 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
 
       const edit = new vscode.WorkspaceEdit();
       let editCount = 0;
-      const names = moved.map((m) => m.oldMod.split('.').pop()!);
-      await workspace.eachMentioning(names, undefined, (doc) => {
+      const visitedUris = new Set<string>();
+      const rewriteDoc = (doc: Parameters<typeof rewriteModuleImports>[0]): void => {
+        if (visitedUris.has(doc.uri)) return;
+        visitedUris.add(doc.uri);
         for (const { oldMod, newMod } of moved) {
           const edits = rewriteModuleImports(doc, oldMod, newMod);
           for (const e of edits) {
@@ -45,7 +47,19 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
             editCount++;
           }
         }
-      });
+      };
+
+      const names = moved.map((m) => m.oldMod.split('.').pop()!);
+      await workspace.eachMentioning(names, undefined, rewriteDoc);
+      // Also rewrite intra-package imports inside renamed directories (which may not be re-indexed yet).
+      for (const m of moved) {
+        if (!m.dirUri) continue;
+        const innerFiles = await vscode.workspace.findFiles(new vscode.RelativePattern(m.dirUri, '**/*.py'));
+        for (const uri of innerFiles) {
+          const doc = await workspace.docAt(uri.toString());
+          if (doc) rewriteDoc(doc);
+        }
+      }
 
       if (editCount === 0) {
         return;
