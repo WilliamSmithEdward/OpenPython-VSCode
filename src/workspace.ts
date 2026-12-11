@@ -17,6 +17,8 @@ const BATCH = 64;
 const FOLDER_SETTLE_MS = 1000;
 /** Cap site-packages indexing so massive ML/scientific venvs never stall startup. */
 const MAX_SITE_PACKAGE_FILES = 2000;
+/** Virtualenv directories are indexed separately via bounded `indexSitePackages`. */
+const VENV_EXCLUDES = ['**/.venv/**', '**/venv/**', '**/env/**', '**/site-packages/**'];
 const decoder = new TextDecoder();
 
 export type Text = Pick<Doc, 'src'>;
@@ -181,6 +183,13 @@ export class Workspace implements vscode.Disposable {
         }
         this.changed.fire();
       }),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => void this.scan()),
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration('openpython.index')) {
+          this.excludes.clear();
+          void this.scan();
+        }
+      }),
     );
   }
 
@@ -201,13 +210,21 @@ export class Workspace implements vscode.Disposable {
     return vscode.workspace.getConfiguration('openpython.index', scope).get<number>('maxFileSize', 1_000_000);
   }
 
+  private excludePatterns(scope?: vscode.Uri): string[] {
+    const configured = vscode.workspace.getConfiguration('openpython.index', scope).get<string[]>('exclude', []);
+    return [...new Set([...configured, ...VENV_EXCLUDES])];
+  }
+
   private excludeGlob(): string | null {
-    const exclude = vscode.workspace.getConfiguration('openpython.index').get<string[]>('exclude', []);
-    return exclude.length > 0 ? `{${exclude.join(',')}}` : null;
+    const exclude = this.excludePatterns();
+    if (exclude.length === 0) {
+      return null;
+    }
+    return exclude.length === 1 ? exclude[0] : `{${exclude.join(',')}}`;
   }
 
   private excluded(uri: vscode.Uri): boolean {
-    const globs = vscode.workspace.getConfiguration('openpython.index', uri).get<string[]>('exclude', []);
+    const globs = this.excludePatterns(uri);
     const key = globs.join('\n');
     let compiled = this.excludes.get(key);
     if (!compiled) {
@@ -420,52 +437,57 @@ export class Workspace implements vscode.Disposable {
   }
 
   scan(): Promise<void> {
-    this.ready = this.ready.then(async () => {
+    this.ready = this.ready.catch(() => undefined).then(async () => {
       const started = Date.now();
       this.indexing = true;
       this.changed.fire();
 
-      for (const key of [...this.index.files.keys()]) {
-        if (!this.open.has(key)) {
-          this.forget(key);
-        }
-      }
-
-      // 1. Bundled stdlib stubs.
-      const stubEntries = await Promise.resolve(vscode.workspace.fs.readDirectory(this.stubsFolder)).catch(() => []);
-      const stubItems = stubEntries
-        .filter(([name]) => name.endsWith('.pyi'))
-        .map(([name]) => {
-          const uri = vscode.Uri.joinPath(this.stubsFolder, name);
-          this.stubs.add(uri.toString());
-          return { uri, moduleName: moduleNameFromPath(name) };
-        });
-
-      // 2. Workspace Python files.
-      const wsFiles = (await vscode.workspace.findFiles('**/*.{py,pyi}', this.excludeGlob()))
-        .filter((uri) => !this.open.has(uri.toString()))
-        .map((uri) => ({ uri, moduleName: this.moduleNameFor(uri) }));
-
-      const maxSize = this.maxFileSize();
-      const pending = [...stubItems, ...wsFiles];
-      for (let i = 0; i < pending.length; i += BATCH) {
-        await Promise.all(pending.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize)));
-      }
-
-      // 3. Active virtual environment site-packages (when enabled).
-      if (vscode.workspace.getConfiguration('openpython.index').get<boolean>('sitePackages', true)) {
-        for (const folder of vscode.workspace.workspaceFolders ?? []) {
-          const sp = await this.findSitePackages(folder);
-          if (sp) {
-            await this.indexSitePackages(sp, maxSize);
+      try {
+        for (const key of [...this.index.files.keys()]) {
+          if (!this.open.has(key)) {
+            this.forget(key);
           }
         }
-      }
 
-      this.indexing = false;
-      this.indexed = true;
-      this.log.info(`Indexed ${this.index.files.size} files, ${this.index.symbolCount} symbols, in ${Date.now() - started} ms.`);
-      this.changed.fire();
+        // 1. Bundled stdlib stubs.
+        const stubEntries = await Promise.resolve(vscode.workspace.fs.readDirectory(this.stubsFolder)).catch(() => []);
+        const stubItems = stubEntries
+          .filter(([name]) => name.endsWith('.pyi'))
+          .map(([name]) => {
+            const uri = vscode.Uri.joinPath(this.stubsFolder, name);
+            this.stubs.add(uri.toString());
+            return { uri, moduleName: moduleNameFromPath(name) };
+          });
+
+        // 2. Workspace Python files (virtualenvs excluded here and indexed via step 3).
+        const wsFiles = (await vscode.workspace.findFiles('**/*.{py,pyi}', this.excludeGlob()))
+          .filter((uri) => !this.open.has(uri.toString()))
+          .map((uri) => ({ uri, moduleName: this.moduleNameFor(uri) }));
+
+        const maxSize = this.maxFileSize();
+        const pending = [...stubItems, ...wsFiles];
+        for (let i = 0; i < pending.length; i += BATCH) {
+          await Promise.all(pending.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize)));
+        }
+
+        // 3. Active virtual environment site-packages (when enabled).
+        if (vscode.workspace.getConfiguration('openpython.index').get<boolean>('sitePackages', true)) {
+          for (const folder of vscode.workspace.workspaceFolders ?? []) {
+            const sp = await this.findSitePackages(folder);
+            if (sp) {
+              await this.indexSitePackages(sp, maxSize);
+            }
+          }
+        }
+
+        this.log.info(`Indexed ${this.index.files.size} files, ${this.index.symbolCount} symbols, in ${Date.now() - started} ms.`);
+      } catch (error) {
+        this.log.error(`Workspace indexing failed: ${String(error)}`);
+      } finally {
+        this.indexing = false;
+        this.indexed = true;
+        this.changed.fire();
+      }
     });
     return this.ready;
   }
