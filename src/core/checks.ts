@@ -157,7 +157,8 @@ function literalKeyOf(expr: Expr): string | undefined {
         return undefined;
       }
     }
-    const inner = expr.raw.slice(q + delimLen, endPos);
+    const rawInner = expr.raw.slice(q + delimLen, endPos);
+    const inner = prefix.includes('f') ? rawInner.replace(/\{\{/g, '{').replace(/\}\}/g, '}') : rawInner;
     return `${isRaw && inner.includes('\\') ? 'rstr' : 'str'}:${inner}`;
   }
   return undefined;

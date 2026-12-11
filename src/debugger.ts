@@ -36,7 +36,10 @@ interface FrameInfo {
   line: number;
 }
 
+const CONTAINER_REF_BASE = 1_000_000;
+
 class PythonDebugSession implements vscode.DebugAdapter {
+  constructor(private readonly sessionFolder?: vscode.WorkspaceFolder) {}
   private readonly emitter = new vscode.EventEmitter<vscode.DebugProtocolMessage>();
   readonly onDidSendMessage = this.emitter.event;
 
@@ -223,7 +226,7 @@ class PythonDebugSession implements vscode.DebugAdapter {
           return;
         }
         const ref = Number(req.arguments?.variablesReference ?? 1);
-        const frameId = ref < 1000 ? Math.floor((ref - 1) / 2) : 0;
+        const frameId = ref < CONTAINER_REF_BASE ? Math.floor((ref - 1) / 2) : 0;
         const scope = ref % 2 === 1 ? 'locals' : 'globals';
         const reply = await this.askPy({ cmd: 'variables', ref, frameId, scope });
         const vars = ((reply.variables as { name: string; value: string; type: string; ref?: number }[]) ?? []).map((v) => ({
@@ -242,7 +245,7 @@ class PythonDebugSession implements vscode.DebugAdapter {
           return;
         }
         const ref = Number(req.arguments?.variablesReference ?? 1);
-        if (ref >= 1000) {
+        if (ref >= CONTAINER_REF_BASE) {
           this.sendResponse(req, undefined, false, 'Setting nested container elements is not supported.');
           return;
         }
@@ -344,7 +347,11 @@ class PythonDebugSession implements vscode.DebugAdapter {
     }
 
     const programUri = cfg.program ? vscode.Uri.file(cfg.program) : undefined;
-    const programFolder = (programUri && vscode.workspace.getWorkspaceFolder(programUri)) ?? activeFolder();
+    const cwdUri = cfg.cwd ? vscode.Uri.file(cfg.cwd) : undefined;
+    const programFolder = (programUri && vscode.workspace.getWorkspaceFolder(programUri))
+      ?? (cwdUri && vscode.workspace.getWorkspaceFolder(cwdUri))
+      ?? this.sessionFolder
+      ?? activeFolder();
     const exe = cfg.python || pythonExecutable(programFolder?.uri);
     const cwd = cfg.cwd ?? programFolder?.uri.fsPath;
     const env: NodeJS.ProcessEnv = {
@@ -360,8 +367,10 @@ class PythonDebugSession implements vscode.DebugAdapter {
     };
 
     this.child = spawn(exe, ['-u', '-c', DEBUGGER_SCRIPT], { cwd, env, windowsHide: true });
-    this.child.stdout?.on('data', (d: Buffer) => this.sendEvent('output', { category: 'stdout', output: d.toString('utf8') }));
-    this.child.stderr?.on('data', (d: Buffer) => this.sendEvent('output', { category: 'stderr', output: d.toString('utf8') }));
+    this.child.stdout?.setEncoding('utf8');
+    this.child.stderr?.setEncoding('utf8');
+    this.child.stdout?.on('data', (d: string) => this.sendEvent('output', { category: 'stdout', output: d }));
+    this.child.stderr?.on('data', (d: string) => this.sendEvent('output', { category: 'stderr', output: d }));
     this.child.on('error', (err) => {
       this.sendEvent('output', { category: 'stderr', output: `Failed to start Python: ${err.message}\n` });
       this.terminateOnce();
@@ -418,8 +427,9 @@ class PythonDebugSession implements vscode.DebugAdapter {
         this.cleanup();
       }
     });
-    sock.on('data', (chunk: Buffer) => {
-      this.buf += chunk.toString('utf8');
+    sock.setEncoding('utf8');
+    sock.on('data', (chunk: string) => {
+      this.buf += chunk;
       for (let nl = this.buf.indexOf('\n'); nl >= 0; nl = this.buf.indexOf('\n')) {
         const line = this.buf.slice(0, nl).trim();
         this.buf = this.buf.slice(nl + 1);
@@ -493,7 +503,7 @@ class PythonDebugSession implements vscode.DebugAdapter {
 export function registerDebugger(): vscode.Disposable[] {
   return [
     vscode.debug.registerDebugAdapterDescriptorFactory('openpython', {
-      createDebugAdapterDescriptor: () => new vscode.DebugAdapterInlineImplementation(new PythonDebugSession()),
+      createDebugAdapterDescriptor: (session) => new vscode.DebugAdapterInlineImplementation(new PythonDebugSession(session.workspaceFolder)),
     }),
     vscode.languages.registerInlineValuesProvider({ language: 'python' }, {
       provideInlineValues(document, viewport, context) {

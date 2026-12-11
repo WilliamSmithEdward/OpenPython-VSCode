@@ -279,6 +279,7 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
     while (i < raw.length && raw[i] !== "'" && raw[i] !== '"') {
       i++;
     }
+    const isRawString = raw.slice(0, i).toLowerCase().includes('r');
     const quote = raw[i];
     const triple = raw[i + 1] === quote && raw[i + 2] === quote;
     const delim = triple ? quote.repeat(3) : quote;
@@ -293,6 +294,13 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
         const ch = raw[i];
         if (ch === '\\') {
           const next = raw[i + 1];
+          if (!isRawString && next === 'N' && raw[i + 2] === '{') {
+            const closeBrace = raw.indexOf('}', i + 3);
+            if (closeBrace >= 0 && closeBrace < rangeEnd) {
+              i = closeBrace + 1;
+              continue;
+            }
+          }
           if (next === '\\' || next === "'" || next === '"' || next === '\n' || next === '\r') {
             i += 2;
           } else {

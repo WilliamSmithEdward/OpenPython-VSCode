@@ -54,7 +54,7 @@ class _OpenPythonDebugger(bdb.Bdb):
         self._started = False
         self._frames = []
         self._refs = {}
-        self._next_ref = 1000
+        self._next_ref = 1000000
         self._bp_meta = {}
         self._bp_hits = {}
         self._stepping = False
@@ -200,7 +200,7 @@ class _OpenPythonDebugger(bdb.Bdb):
 
     def _pause(self, reason, frame):
         self._refs.clear()
-        self._next_ref = 1000
+        self._next_ref = 1000000
         self._frames = self._collect_frames(frame)
         self._send({
             "event": "stopped",
@@ -256,7 +256,7 @@ class _OpenPythonDebugger(bdb.Bdb):
                 return
             elif op == "variables":
                 ref = int(cmd.get("ref", 0))
-                if ref >= 1000:
+                if ref >= 1000000:
                     data = self._refs.get(ref, {})
                 else:
                     fid = int(cmd.get("frameId", 0))
@@ -265,7 +265,7 @@ class _OpenPythonDebugger(bdb.Bdb):
                     if 0 <= fid < len(self._frames):
                         f = self._frames[fid]
                         data = f.f_locals if scope == "locals" else f.f_globals
-                self._send({"event": "variables", "seq": cmd.get("seq"), "variables": self._serialize_mapping(data, filter_dunders=(ref < 1000))})
+                self._send({"event": "variables", "seq": cmd.get("seq"), "variables": self._serialize_mapping(data, filter_dunders=(ref < 1000000))})
             elif op == "setVariable":
                 fid = int(cmd.get("frameId", 0))
                 scope = cmd.get("scope", "locals")

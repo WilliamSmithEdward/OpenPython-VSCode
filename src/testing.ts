@@ -309,11 +309,13 @@ export function registerTesting(workspace: Workspace): Testing {
                 OPENPYTHON_PROFILE_ARGS: JSON.stringify(folderLeaves.map(nodeIdOf)),
               },
             });
-            const errChunks: Buffer[] = [];
-            child.stdout.on('data', (chunk: Buffer) => run.appendOutput(chunk.toString('utf8').replace(/\r?\n/g, '\r\n')));
-            child.stderr.on('data', (chunk: Buffer) => {
+            const errChunks: string[] = [];
+            child.stdout.setEncoding('utf8');
+            child.stderr.setEncoding('utf8');
+            child.stdout.on('data', (chunk: string) => run.appendOutput(chunk.replace(/\r?\n/g, '\r\n')));
+            child.stderr.on('data', (chunk: string) => {
               errChunks.push(chunk);
-              run.appendOutput(chunk.toString('utf8').replace(/\r?\n/g, '\r\n'));
+              run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
             const cancel = token.onCancellationRequested(() => child.kill());
             child.on('close', (code) => {
@@ -328,7 +330,7 @@ export function registerTesting(workspace: Workspace): Testing {
               if (code === 0) {
                 folderLeaves.forEach((item) => run.passed(item));
               } else {
-                const errText = Buffer.concat(errChunks).toString('utf8').trim() || `Profile run exited with code ${code ?? 'unknown'}`;
+                const errText = errChunks.join('').trim() || `Profile run exited with code ${code ?? 'unknown'}`;
                 folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage(errText.slice(0, 500))));
               }
               void Promise.resolve(vscode.commands.executeCommand('openpython.openProfile', outUri))
@@ -357,16 +359,18 @@ export function registerTesting(workspace: Workspace): Testing {
               windowsHide: true,
               env: mode === 'coverage' ? { ...process.env, COVERAGE_FILE: covDataPath } : process.env,
             });
-            const out: Buffer[] = [];
-            const err: Buffer[] = [];
+            const out: string[] = [];
+            const err: string[] = [];
+            child.stdout.setEncoding('utf8');
+            child.stderr.setEncoding('utf8');
             const cancel = token.onCancellationRequested(() => child.kill());
-            child.stdout.on('data', (chunk: Buffer) => {
+            child.stdout.on('data', (chunk: string) => {
               out.push(chunk);
-              run.appendOutput(chunk.toString('utf8').replace(/\r?\n/g, '\r\n'));
+              run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
-            child.stderr.on('data', (chunk: Buffer) => {
+            child.stderr.on('data', (chunk: string) => {
               err.push(chunk);
-              run.appendOutput(chunk.toString('utf8').replace(/\r?\n/g, '\r\n'));
+              run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
             child.on('error', (e) => {
               cancel.dispose();
@@ -374,7 +378,7 @@ export function registerTesting(workspace: Workspace): Testing {
             });
             child.on('close', (code) => {
               cancel.dispose();
-              resolve({ stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), code });
+              resolve({ stdout: out.join(''), stderr: err.join(''), code });
             });
           });
 

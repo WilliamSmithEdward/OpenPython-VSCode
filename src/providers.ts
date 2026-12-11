@@ -685,9 +685,6 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         return;
       }
       scheduleCheck(event.document);
-      if (event.document.languageId === 'python') {
-        invalidateLenses();
-      }
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (doc.languageId === 'python') {
@@ -1270,7 +1267,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         const doc = workspace.doc(document);
         const offset = document.offsetAt(position);
         const resolved = service.resolve(doc, offset);
-        if (!resolved || resolved.syms.some((s) => workspace.isExternal(s.uri))) {
+        if (!resolved || (!resolved.local && resolved.syms.length === 0) || resolved.syms.some((s) => workspace.isExternal(s.uri))) {
           throw new Error(vscode.l10n.t('Cannot rename this symbol.'));
         }
         const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z_]\w*/);
@@ -1285,7 +1282,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         }
         const doc = workspace.doc(document);
         const resolved = service.resolve(doc, document.offsetAt(position));
-        if (!resolved || resolved.syms.some((s) => workspace.isExternal(s.uri))) {
+        if (!resolved || (!resolved.local && resolved.syms.length === 0) || resolved.syms.some((s) => workspace.isExternal(s.uri))) {
           return undefined;
         }
         const locs = await referencesTo(doc, resolved, token);

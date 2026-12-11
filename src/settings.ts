@@ -315,9 +315,9 @@ export const SECTIONS: Section[] = [
   },
 ];
 
-function readState(scope: 'workspace' | 'user'): { values: Record<string, unknown>; modified: Record<string, boolean> } {
-  const folder = scope === 'workspace' ? activeFolder() : undefined;
-  const cfg = vscode.workspace.getConfiguration('openpython', folder?.uri);
+function readState(scope: 'workspace' | 'user', folder?: vscode.WorkspaceFolder): { values: Record<string, unknown>; modified: Record<string, boolean> } {
+  const targetFolder = scope === 'workspace' ? (folder ?? activeFolder()) : undefined;
+  const cfg = vscode.workspace.getConfiguration('openpython', targetFolder?.uri);
   const values: Record<string, unknown> = {};
   const modified: Record<string, boolean> = {};
   for (const sec of SECTIONS) {
@@ -986,19 +986,21 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
 
 export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOpen: () => boolean } {
   let panel: vscode.WebviewPanel | undefined;
-  let currentScope: 'workspace' | 'user' = activeFolder() ? 'workspace' : 'user';
+  let targetFolder: vscode.WorkspaceFolder | undefined = activeFolder();
+  let currentScope: 'workspace' | 'user' = targetFolder ? 'workspace' : 'user';
 
   const postState = (): void => {
-    panel?.webview.postMessage({ type: 'state', state: readState(currentScope) });
+    panel?.webview.postMessage({ type: 'state', state: readState(currentScope, targetFolder) });
   };
 
   const open = (): void => {
+    targetFolder = activeFolder() ?? targetFolder;
     if (panel) {
       panel.reveal(vscode.ViewColumn.One);
       postState();
       return;
     }
-    const hasWorkspace = Boolean(activeFolder());
+    const hasWorkspace = Boolean(targetFolder);
     currentScope = hasWorkspace ? 'workspace' : 'user';
     panel = vscode.window.createWebviewPanel(
       'openpython.settings',
@@ -1017,7 +1019,7 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
         if (msg.type === 'load') {
           postState();
         } else if (msg.type === 'update' && msg.key) {
-          const folder = currentScope === 'workspace' ? activeFolder() : undefined;
+          const folder = currentScope === 'workspace' ? (targetFolder ?? activeFolder()) : undefined;
           const target = folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global;
           const cfg = vscode.workspace.getConfiguration('openpython', folder?.uri);
           try {
@@ -1030,7 +1032,7 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
             }
           }
         } else if (msg.type === 'reset' && msg.key) {
-          const folder = currentScope === 'workspace' ? activeFolder() : undefined;
+          const folder = currentScope === 'workspace' ? (targetFolder ?? activeFolder()) : undefined;
           const target = folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global;
           const cfg = vscode.workspace.getConfiguration('openpython', folder?.uri);
           const inspected = cfg.inspect(msg.key);
@@ -1049,7 +1051,7 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
           postState();
         } else if (msg.type === 'openJson') {
           await vscode.commands.executeCommand(
-            currentScope === 'workspace' && activeFolder()
+            currentScope === 'workspace' && (targetFolder ?? activeFolder())
               ? 'workbench.action.openWorkspaceSettingsFile'
               : 'workbench.action.openSettingsJson',
           );

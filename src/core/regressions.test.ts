@@ -941,3 +941,123 @@ describe('pass-8 bug & perf regressions', () => {
     expect(src.slice(commentFolds[0].start, commentFolds[0].end)).toBe('# one\r\n# two');
   });
 });
+
+describe('pass-9 bug & perf regressions', () => {
+  it('does not shadow comprehension iterables in semanticTokens, outgoingCalls, or incomingCalls', () => {
+    const src = [
+      'ITEMS: list[int] = [1, 2]',
+      'def foo() -> list[int]:',
+      '    return [1, 2]',
+      'def caller():',
+      '    a = [ITEMS for ITEMS in ITEMS]',
+      '    return [foo for foo in foo()]',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const fooSym = doc.info.symbolsByName.get('foo')!;
+    const callerSym = doc.info.symbolsByName.get('caller')!;
+
+    expect(service.outgoingCalls(doc, callerSym).map((c) => c.callee.name)).toContain('foo');
+    expect(service.incomingCalls(doc, fooSym).map((c) => c.caller?.name)).toContain('caller');
+
+    const iterItemsOff = src.indexOf('in ITEMS') + 3;
+    const tok = service.semanticTokens(doc).find((t) => t.start === iterItemsOff);
+    expect(tok?.type).toBe('variable');
+    expect(tok?.modifiers).toContain('readonly');
+  });
+
+  it('qualifies cross-module return and attribute types so chained member access resolves without importing the return type', () => {
+    const { docs, service } = makeEnv({
+      'file:///models.py': [
+        'class Address:',
+        '    city: str',
+        'class User:',
+        '    address: Address',
+        '    def get_address(self) -> Address:',
+        '        return self.address',
+        '',
+      ].join('\n'),
+      'file:///app.py': [
+        'from models import User',
+        'def show(u: User):',
+        '    a = u.get_address()',
+        '    x = a.city',
+        '    y = u.address.city',
+        '    return x, y',
+        '',
+      ].join('\n'),
+    });
+    const appDoc = docs.get('file:///app.py')!;
+    expect(service.resolve(appDoc, appDoc.src.indexOf('a.city') + 2)?.syms[0]?.fqn).toBe('models.Address.city');
+    expect(service.resolve(appDoc, appDoc.src.indexOf('u.address.city') + 'u.address.'.length)?.syms[0]?.fqn).toBe('models.Address.city');
+  });
+
+  it('unescapes f-string doubled braces in duplicate-key checks', () => {
+    const { docs, service } = makeEnv({
+      'file:///ok.py': 'd = {f"{{a}}": 1, "{{a}}": 2}\n',
+      'file:///dup.py': 'd = {f"{{a}}": 1, "{a}": 2}\n',
+    });
+    expect(check(docs.get('file:///ok.py')!, service).filter((p) => p.code === 'duplicate-key')).toEqual([]);
+    expect(check(docs.get('file:///dup.py')!, service).filter((p) => p.code === 'duplicate-key').length).toBe(1);
+  });
+
+  it('outgoingCalls ignores nested functions and decorators', () => {
+    const src = [
+      'def helper():',
+      '    pass',
+      'def dec(fn):',
+      '    return fn',
+      '@dec(helper())',
+      'def outer():',
+      '    def inner():',
+      '        helper()',
+      '    return inner',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const outerSym = doc.info.symbolsByName.get('outer')!;
+    expect(service.outgoingCalls(doc, outerSym)).toEqual([]);
+  });
+
+  it('override method completion handles kwOnly, *args/**kwargs, @staticmethod, and async def', () => {
+    const src = [
+      'class Base:',
+      '    async def connect(self, host: str, *args, port: int = 80, **kwargs) -> None:',
+      '        pass',
+      '    @staticmethod',
+      '    def make(x: int) -> int:',
+      '        return x',
+      'class Sub(Base):',
+      '    def con',
+      '    pass',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const items = service.complete(doc, src.indexOf('    def con') + '    def con'.length);
+    const connect = items.find((i) => i.label === 'connect');
+    const make = items.find((i) => i.label === 'make');
+    expect(connect?.insertText).toContain('await super().connect(host, *args, port=port, **kwargs)');
+    expect(make?.insertText).toContain('return super().make(x)');
+  });
+
+  it('does not parse \\N{...} unicode escapes in non-raw f-strings as expressions', () => {
+    const src = 'from unicodedata import LATIN\ns = f"\\N{LATIN SMALL LETTER A}"\nprint(s)\n';
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    expect(doc.errors).toEqual([]);
+    const problems = check(doc, service);
+    expect(problems.some((p) => p.code === 'unused-import')).toBe(true);
+  });
+
+  it('Index.member provides O(1) lookup for own and inherited class members', () => {
+    const { index } = makeEnv({
+      'file:///a.py': 'class Base:\n    def ping(self): ...\nclass Sub(Base):\n    def pong(self): ...\n',
+    });
+    expect(index.member('a.Sub', 'pong')?.fqn).toBe('a.Sub.pong');
+    expect(index.member('a.Sub', 'ping')?.fqn).toBe('a.Base.ping');
+    expect(index.member('a.Sub', 'missing')).toBeUndefined();
+  });
+});
