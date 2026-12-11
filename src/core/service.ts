@@ -403,11 +403,10 @@ export class Service {
     }
     const exprScope = path[exprScopeIdx];
     const nextNode = path[exprScopeIdx + 1];
-    // Only reuse the cached exprScope overlay when inside its shadowed body (not a lambda default or first-clause iter).
+    // Only reuse the cached exprScope overlay when inside its shadowed body (not a lambda default or a CompClause).
     const cacheable = exprScope.kind === 'Lambda'
       ? nextNode === exprScope.body
-      : exprScope.kind === 'Comprehension' && nextNode !== undefined
-        && !(exprScope.clauses[0] && nextNode === exprScope.clauses[0].iter);
+      : exprScope.kind === 'Comprehension' && nextNode !== undefined && nextNode.kind !== 'CompClause';
     if (cacheable) {
       const hit = cache.get(exprScope);
       if (hit) {
@@ -890,7 +889,10 @@ export class Service {
     if (declared) {
       return { syms: [declared] };
     }
-    const { fn, locals } = this.cachedLocals(doc, ancestors, localsCache);
+    const lookupPath = ancestors.some((n) => n.kind === 'Comprehension' || n.kind === 'Lambda')
+      ? [...ancestors, node]
+      : ancestors;
+    const { fn, locals } = this.cachedLocals(doc, lookupPath, localsCache);
     if (node.kind === 'Name') {
       const local = locals?.get(node.name);
       if (local?.isParam && fn?.name.name.startsWith('test') && !local.type) {
@@ -1312,6 +1314,14 @@ export class Service {
     }
 
     const localsCache = new Map<Node, Map<string, LocalBinding>>();
+    const candidateNames = new Set<string>([targetName]);
+    if (targetSym) {
+      for (const imp of doc.info.imports) {
+        if (imp.importedName === targetSym.name) {
+          candidateNames.add(imp.local);
+        }
+      }
+    }
     // Scope function-local reference searches to the enclosing FunctionDef instead of walking the entire file.
     let root: Node = doc.module;
     let baseAncestors: Node[] = [];
@@ -1327,7 +1337,7 @@ export class Service {
       }
     }
     const visitNode = (node: Node, ancestors: readonly Node[]): void => {
-      if (node.kind === 'Name' && node.name === targetName) {
+      if (node.kind === 'Name' && candidateNames.has(node.name)) {
         const res = this.resolveNode(doc, node, ancestors, localsCache);
         if (targetSym && res?.syms.some((s) => s.fqn === targetSym.fqn)) {
           spans.push({ start: node.start, end: node.end });
@@ -1372,6 +1382,75 @@ export class Service {
     walk(root, visitNode, baseAncestors.length > 0 ? [...baseAncestors] : undefined);
 
     return spans;
+  }
+
+  /** Finds reference spans in `doc` for multiple target symbols in a single AST pass. */
+  referencesBatch(doc: Doc, syms: readonly Sym[]): Map<string, Span[]> {
+    const out = new Map<string, Span[]>();
+    if (syms.length === 0) {
+      return out;
+    }
+    const targetFqns = new Set<string>();
+    const symNames = new Set<string>();
+    for (const s of syms) {
+      targetFqns.add(s.fqn);
+      symNames.add(s.name);
+    }
+    const candidateNames = new Set<string>(symNames);
+    for (const imp of doc.info.imports) {
+      if (imp.importedName && symNames.has(imp.importedName)) {
+        candidateNames.add(imp.local);
+      }
+    }
+    const pushSpan = (fqn: string, span: Span): void => {
+      let list = out.get(fqn);
+      if (!list) {
+        list = [];
+        out.set(fqn, list);
+      }
+      list.push(span);
+    };
+    const localsCache = new Map<Node, Map<string, LocalBinding>>();
+    walk(doc.module, (node, ancestors) => {
+      if (node.kind === 'Name' && candidateNames.has(node.name)) {
+        const res = this.resolveNode(doc, node, ancestors, localsCache);
+        if (res) {
+          for (const s of res.syms) {
+            if (targetFqns.has(s.fqn)) {
+              pushSpan(s.fqn, { start: node.start, end: node.end });
+            }
+          }
+        }
+      } else if (node.kind === 'Attribute' && symNames.has(node.name.name)) {
+        const res = this.resolveNode(doc, node, ancestors, localsCache);
+        if (res) {
+          for (const s of res.syms) {
+            if (targetFqns.has(s.fqn)) {
+              pushSpan(s.fqn, { start: node.name.start, end: node.name.end });
+            }
+          }
+        }
+      } else if ((node.kind === 'FunctionDef' || node.kind === 'ClassDef' || node.kind === 'TypeAlias') && symNames.has(node.name.name)) {
+        const decl = doc.info.byStart.get(node.name.start);
+        if (decl && targetFqns.has(decl.fqn)) {
+          pushSpan(decl.fqn, { start: node.name.start, end: node.name.end });
+        }
+      } else if (node.kind === 'Alias' && !node.star) {
+        const impStmt = ancestors[ancestors.length - 1];
+        if (impStmt?.kind === 'ImportFrom') {
+          const imported = node.name[0];
+          if (imported && symNames.has(imported.name)) {
+            const modPath = impStmt.module.map((id) => id.name).join('.');
+            const targetMod = this.index.resolveImportModule(doc.info, modPath, impStmt.level);
+            const sym = this.index.moduleMember(targetMod, imported.name);
+            if (sym && targetFqns.has(sym.fqn)) {
+              pushSpan(sym.fqn, { start: imported.start, end: imported.end });
+            }
+          }
+        }
+      }
+    });
+    return out;
   }
 
   /** Document highlights distinguishing write targets from reads. */

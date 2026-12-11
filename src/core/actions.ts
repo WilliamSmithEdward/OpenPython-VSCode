@@ -637,6 +637,10 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
               let innerRead = false;
               for (const innerStmt of n.body) {
                 walk(innerStmt, (inner) => {
+                  if (inner.kind === 'Nonlocal' && inner.names.some((id) => id.name === leaf.name)) {
+                    mutatedOrReassigned = true;
+                    return false;
+                  }
                   if (inner.kind === 'Assign' && inner.targets.some(targetContains)) innerBound = true;
                   else if (inner.kind === 'Name' && inner.name === leaf.name) innerRead = true;
                 });

@@ -190,7 +190,11 @@ export class Workspace implements vscode.Disposable {
         this.stale.delete(document);
         const key = document.uri.toString();
         if (this.open.delete(key) && !this.isExternal(key)) {
-          fromDisk(document.uri);
+          if (document.uri.scheme === 'untitled' || this.excluded(document.uri)) {
+            this.forget(key);
+          } else {
+            fromDisk(document.uri);
+          }
         }
       }),
       vscode.workspace.onDidDeleteFiles((event) => {

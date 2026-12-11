@@ -235,12 +235,22 @@ export function registerTesting(workspace: Workspace): Testing {
         if (mode === 'debug') {
           folderLeaves.forEach((item) => run.started(item));
           const sessionName = `Debug Python Tests (${Date.now()})`;
+          let activeSession: vscode.DebugSession | undefined;
           let resolveEnded!: () => void;
           const ended = new Promise<void>((resolve) => {
             resolveEnded = resolve;
           });
+          const startSub = vscode.debug.onDidStartDebugSession((s) => {
+            if (s.name === sessionName) {
+              activeSession = s;
+              if (token.isCancellationRequested) {
+                void vscode.debug.stopDebugging(s);
+              }
+            }
+          });
           const termSub = vscode.debug.onDidTerminateDebugSession((s) => {
             if (s.name === sessionName) {
+              startSub.dispose();
               termSub.dispose();
               resolveEnded();
             }
@@ -254,14 +264,27 @@ export function registerTesting(workspace: Workspace): Testing {
             cwd: folder.uri.fsPath,
           });
           if (started) {
-            const cancelSub = token.onCancellationRequested(() => {
+            if (token.isCancellationRequested) {
+              if (activeSession) {
+                void vscode.debug.stopDebugging(activeSession);
+              }
+              startSub.dispose();
               termSub.dispose();
-              resolveEnded();
-            });
-            await ended;
-            cancelSub.dispose();
+            } else {
+              const cancelSub = token.onCancellationRequested(() => {
+                if (activeSession) {
+                  void vscode.debug.stopDebugging(activeSession);
+                }
+                startSub.dispose();
+                termSub.dispose();
+                resolveEnded();
+              });
+              await ended;
+              cancelSub.dispose();
+            }
             folderLeaves.forEach((item) => run.skipped(item));
           } else {
+            startSub.dispose();
             termSub.dispose();
             folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage('Failed to start debug session')));
           }

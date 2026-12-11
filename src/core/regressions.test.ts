@@ -10,7 +10,7 @@ import { rewriteModuleImports } from './move';
 import { pasteImportEditsFromSnapshot, snapshotCopiedImports } from './paste';
 import { dependencyRefs } from './pyproject';
 import { parseCoberturaXml, parsePytestOutput } from './pytest';
-import { todos } from './ranges';
+import { folds, todos } from './ranges';
 import { openDoc, Service, unwrapTypeName } from './service';
 import { flake8Report } from './tools';
 import { versionErrors } from './versions';
@@ -873,5 +873,71 @@ describe('pass-7 bug & perf regressions', () => {
       returnTypes: true,
     });
     expect(hints).toEqual([]);
+  });
+});
+
+describe('pass-8 bug & perf regressions', () => {
+  it('compileErrors flags return-with-value in async generator when yield is inside for/while/try', () => {
+    const src = [
+      'async def gen():',
+      '    for i in range(3):',
+      '        yield i',
+      '    return 1',
+      '',
+    ].join('\n');
+    const errs = compileErrors(openDoc('file:///g.py', src, 'g', false).module);
+    expect(errs.map((e) => e.message)).toContain("'return' with value in async generator");
+  });
+
+  it('resolves shadowed comprehension loop iterables to outer parameter in references', () => {
+    const src = 'def f(x: list[int]):\n    return [x for x in x]\n';
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const paramRes = service.resolve(doc, src.indexOf('x: list'))!;
+    const refs = service.references(doc, paramRes);
+    // Param `x` and `in x` iterable (not the shadowed loop target or element `x`).
+    expect(refs.length).toBe(2);
+    expect(refs[1].start).toBe(src.lastIndexOf('x'));
+  });
+
+  it('references, highlights, and referencesBatch find aliased import usages', () => {
+    const { docs, service } = makeEnv({
+      'file:///a.py': 'def foo():\n    pass\n',
+      'file:///b.py': 'from a import foo as bar\nx = bar()\n',
+    });
+    const docA = docs.get('file:///a.py')!;
+    const docB = docs.get('file:///b.py')!;
+    const fooRes = service.resolve(docA, docA.src.indexOf('foo'))!;
+    expect(service.references(docB, fooRes).map((s) => docB.src.slice(s.start, s.end))).toEqual(['foo', 'bar']);
+    expect(service.highlights(docB, docB.src.indexOf('bar()')).length).toBe(2);
+
+    const batch = service.referencesBatch(docB, [fooRes.syms[0]]);
+    expect(batch.get(fooRes.syms[0].fqn)?.map((s) => docB.src.slice(s.start, s.end))).toEqual(['foo', 'bar']);
+  });
+
+  it('Inline variable rejects variables bound via nonlocal in nested functions', () => {
+    const src = [
+      'def f():',
+      '    x = 1',
+      '    def inc():',
+      '        nonlocal x',
+      '        x = 2',
+      '    inc()',
+      '    return x',
+      '',
+    ].join('\n');
+    const { docs, index, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const xOff = src.indexOf('x = 1');
+    const acts = codeActions(doc, { start: xOff, end: xOff + 1 }, check(doc, service), index);
+    expect(acts.some((a) => a.title.startsWith('Inline variable'))).toBe(false);
+  });
+
+  it('folds groups consecutive full-line comments with LF and CRLF without folding separated comments', () => {
+    const src = '# one\r\n# two\r\nx = 1\r\n# three\r\n';
+    const doc = openDoc('file:///c.py', src, 'c', false);
+    const commentFolds = folds(doc).filter((f) => f.kind === 'comment');
+    expect(commentFolds.length).toBe(1);
+    expect(src.slice(commentFolds[0].start, commentFolds[0].end)).toBe('# one\r\n# two');
   });
 });

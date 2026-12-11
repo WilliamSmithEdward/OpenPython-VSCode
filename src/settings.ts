@@ -1022,9 +1022,11 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
           const cfg = vscode.workspace.getConfiguration('openpython', folder?.uri);
           try {
             await cfg.update(msg.key, msg.value, target);
-          } catch {
+          } catch (err) {
             if (folder) {
               await cfg.update(msg.key, msg.value, vscode.ConfigurationTarget.Workspace);
+            } else {
+              throw err;
             }
           }
         } else if (msg.type === 'reset' && msg.key) {
@@ -1034,9 +1036,11 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
           const inspected = cfg.inspect(msg.key);
           try {
             await cfg.update(msg.key, undefined, target);
-          } catch {
+          } catch (err) {
             if (folder) {
               await cfg.update(msg.key, undefined, vscode.ConfigurationTarget.Workspace);
+            } else {
+              throw err;
             }
           }
           if (folder && inspected?.workspaceValue !== undefined) {

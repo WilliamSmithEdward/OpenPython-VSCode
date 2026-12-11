@@ -122,8 +122,24 @@ export function folds(doc: Doc): FoldRange[] {
       continue;
     }
 
-    const between = prevEnd >= 0 ? src.slice(prevEnd, c.start) : '';
-    const consecutive = prevEnd >= 0 && /^[\r\n][ \t]*$/.test(between.replace(/\r\n/g, '\n'));
+    let consecutive = false;
+    if (prevEnd >= 0 && prevEnd < c.start) {
+      let idx = prevEnd;
+      if (src[idx] === '\r') {
+        idx++;
+        if (idx < c.start && src[idx] === '\n') idx++;
+        consecutive = true;
+      } else if (src[idx] === '\n') {
+        idx++;
+        consecutive = true;
+      }
+      while (consecutive && idx < c.start) {
+        const ch = src[idx++];
+        if (ch !== ' ' && ch !== '\t') {
+          consecutive = false;
+        }
+      }
+    }
     if (consecutive) {
       blockEnd = c.end;
       blockCount++;
