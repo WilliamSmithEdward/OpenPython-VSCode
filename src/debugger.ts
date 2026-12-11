@@ -47,10 +47,13 @@ class PythonDebugSession implements vscode.DebugAdapter {
   private config: LaunchConfig = {};
   private frames: FrameInfo[] = [];
   private readonly pendingBreakpoints = new Map<string, { line: number; condition?: string; hitCondition?: string; logMessage?: string }[]>();
+  private readonly dirtyBreakpoints = new Set<string>();
   private breakOnExceptions = false;
+  private dirtyExceptions = false;
   private configured = false;
   private pyReady = false;
   private started = false;
+  private paused = false;
   private terminated = false;
   private disposed = false;
   private readonly waiters = new Map<number, (msg: Record<string, unknown>) => void>();
@@ -107,9 +110,12 @@ class PythonDebugSession implements vscode.DebugAdapter {
       const remote = toRemotePath(localFile, this.config.pathMappings);
       this.sendPy({ cmd: 'setBreakpoints', file: remote, breakpoints: bps });
     }
+    this.dirtyBreakpoints.clear();
     if (this.breakOnExceptions) {
       this.sendPy({ cmd: 'setExceptionBreakpoints', enabled: true });
     }
+    this.dirtyExceptions = false;
+    this.paused = false;
     this.sendPy({ cmd: 'continue' });
   }
 
@@ -150,11 +156,15 @@ class PythonDebugSession implements vscode.DebugAdapter {
         const source = (req.arguments?.source as { path?: string } | undefined)?.path ?? '';
         const bps = ((req.arguments?.breakpoints as { line: number; condition?: string; hitCondition?: string; logMessage?: string }[] | undefined) ?? []);
         this.pendingBreakpoints.set(source, bps);
-        if (this.socket && this.started) {
+        if (this.socket && this.started && this.paused) {
+          this.dirtyBreakpoints.delete(source);
           const remote = toRemotePath(source, this.config.pathMappings);
           const reply = await this.askPy({ cmd: 'setBreakpoints', file: remote, breakpoints: bps });
           this.sendResponse(req, { breakpoints: reply.breakpoints ?? bps.map((b) => ({ line: b.line, verified: true })) });
         } else {
+          if (this.started) {
+            this.dirtyBreakpoints.add(source);
+          }
           this.sendResponse(req, { breakpoints: bps.map((b) => ({ line: b.line, verified: true })) });
         }
         return;
@@ -163,8 +173,11 @@ class PythonDebugSession implements vscode.DebugAdapter {
       case 'setExceptionBreakpoints': {
         const filters = (req.arguments?.filters as string[] | undefined) ?? [];
         this.breakOnExceptions = filters.includes('raised');
-        if (this.socket) {
+        if (this.socket && this.started && this.paused) {
+          this.dirtyExceptions = false;
           await this.askPy({ cmd: 'setExceptionBreakpoints', enabled: this.breakOnExceptions });
+        } else if (this.started) {
+          this.dirtyExceptions = true;
         }
         this.sendResponse(req);
         return;
@@ -255,21 +268,25 @@ class PythonDebugSession implements vscode.DebugAdapter {
       }
 
       case 'continue':
+        this.paused = false;
         this.sendPy({ cmd: 'continue' });
         this.sendResponse(req, { allThreadsContinued: true });
         return;
 
       case 'next':
+        this.paused = false;
         this.sendPy({ cmd: 'next' });
         this.sendResponse(req);
         return;
 
       case 'stepIn':
+        this.paused = false;
         this.sendPy({ cmd: 'stepIn' });
         this.sendResponse(req);
         return;
 
       case 'stepOut':
+        this.paused = false;
         this.sendPy({ cmd: 'stepOut' });
         this.sendResponse(req);
         return;
@@ -414,8 +431,22 @@ class PythonDebugSession implements vscode.DebugAdapter {
     }
     if (msg.event === 'ready') {
       this.pyReady = true;
+      this.paused = true;
       this.flushStart();
     } else if (msg.event === 'stopped') {
+      this.paused = true;
+      if (this.dirtyBreakpoints.size > 0) {
+        for (const localFile of this.dirtyBreakpoints) {
+          const bps = this.pendingBreakpoints.get(localFile) ?? [];
+          const remote = toRemotePath(localFile, this.config.pathMappings);
+          this.sendPy({ cmd: 'setBreakpoints', file: remote, breakpoints: bps });
+        }
+        this.dirtyBreakpoints.clear();
+      }
+      if (this.dirtyExceptions) {
+        this.sendPy({ cmd: 'setExceptionBreakpoints', enabled: this.breakOnExceptions });
+        this.dirtyExceptions = false;
+      }
       this.frames = (msg.frames as FrameInfo[]) ?? [];
       this.sendEvent('stopped', { reason: String(msg.reason ?? 'step'), threadId: 1, allThreadsStopped: true });
     } else if (msg.event === 'output') {

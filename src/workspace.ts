@@ -261,9 +261,13 @@ export class Workspace implements vscode.Disposable {
   }
 
   moduleNameFor(uri: vscode.Uri): string {
-    const fileUri = uri.scheme === 'file' ? uri : uri.fsPath ? vscode.Uri.file(uri.fsPath) : uri;
-    const folder = vscode.workspace.getWorkspaceFolder(fileUri);
-    const rel = folder ? relative(folder.uri.fsPath, fileUri.fsPath) : uri.path.split('/').pop() ?? '';
+    let target = uri;
+    let folder = vscode.workspace.getWorkspaceFolder(target);
+    if (!folder && uri.scheme !== 'file' && uri.fsPath) {
+      target = vscode.Uri.file(uri.fsPath);
+      folder = vscode.workspace.getWorkspaceFolder(target);
+    }
+    const rel = folder ? relative(folder.uri.fsPath, target.fsPath) : uri.path.split('/').pop() ?? '';
     return moduleNameFromPath(rel);
   }
 
@@ -488,8 +492,12 @@ export class Workspace implements vscode.Disposable {
       }
     };
     await walkDir(sitePackages, 0);
-    // Prioritize `.pyi` stubs first.
+    // Prioritize `.pyi` stubs first and register all paths as external before indexing
+    // so open site-packages documents remain marked external across rescans.
     collected.sort((a, b) => Number(b.uri.path.endsWith('.pyi')) - Number(a.uri.path.endsWith('.pyi')));
+    for (const item of collected) {
+      this.sitePackages.add(item.uri.toString());
+    }
     for (let i = 0; i < collected.length; i += BATCH) {
       await Promise.all(collected.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize, true)));
     }

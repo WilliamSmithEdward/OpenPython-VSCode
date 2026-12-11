@@ -565,10 +565,19 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
         case 'ImportFrom':
           analyzeImportFrom(stmt);
           break;
-        case 'If':
-          analyzeTopLevel(stmt.body, true);
-          analyzeTopLevel(stmt.orelse, true);
+        case 'If': {
+          let cur: Stmt | undefined = stmt;
+          while (cur?.kind === 'If') {
+            analyzeTopLevel(cur.body, true);
+            if (cur.orelse.length === 1 && cur.orelse[0].kind === 'If') {
+              cur = cur.orelse[0];
+            } else {
+              analyzeTopLevel(cur.orelse, true);
+              break;
+            }
+          }
           break;
+        }
         case 'Try':
           analyzeTopLevel(stmt.body, true);
           for (const h of stmt.handlers) analyzeTopLevel(h.body, true);

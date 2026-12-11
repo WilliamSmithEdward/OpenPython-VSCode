@@ -389,15 +389,36 @@ export function children(node: Node): Node[] {
 
 /** Visits `node` and all descendants. Return `false` to skip a node's children. */
 export function walk(node: Node, visit: (node: Node, ancestors: Node[]) => boolean | void, ancestors: Node[] = []): void {
-  const descend = (current: Node): void => {
-    if (visit(current, ancestors) === false) {
-      return;
+  const stack: (Node | null)[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current === null) {
+      ancestors.pop();
+      continue;
     }
-    ancestors.push(current);
-    eachChild(current, descend);
-    ancestors.pop();
-  };
-  descend(node);
+    if (visit(current, ancestors) === false) {
+      continue;
+    }
+    const markerIdx = stack.length;
+    stack.push(null);
+    eachChild(current, (child) => {
+      stack.push(child);
+    });
+    if (stack.length === markerIdx + 1) {
+      stack.pop();
+    } else {
+      ancestors.push(current);
+      let lo = markerIdx + 1;
+      let hi = stack.length - 1;
+      while (lo < hi) {
+        const tmp = stack[lo];
+        stack[lo] = stack[hi];
+        stack[hi] = tmp;
+        lo++;
+        hi--;
+      }
+    }
+  }
 }
 
 /**

@@ -22,6 +22,7 @@ import { rangeOf, type Workspace } from './workspace';
 const SELECTOR: vscode.DocumentSelector = { language: 'python' };
 const LEGEND = new vscode.SemanticTokensLegend([...TOKEN_TYPES], [...TOKEN_MODIFIERS]);
 const DIAGNOSTIC_DELAY_MS = 200;
+const LENS_REFRESH_DELAY_MS = 1000;
 const WORKSPACE_CHECK_DELAY_MS = 1500;
 const WORKSPACE_CHECK_SLICE_MS = 16;
 
@@ -208,12 +209,12 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
   pyVersionWatcher.onDidCreate(clearPyVersionCache);
   pyVersionWatcher.onDidDelete(clearPyVersionCache);
 
-  const targetPythonVersion = (document: vscode.TextDocument): Promise<string | undefined> => {
-    const configured = vscode.workspace.getConfiguration('openpython.python', document.uri).get<string>('version', '').trim();
+  const targetPythonVersionForUri = (uri: vscode.Uri): Promise<string | undefined> => {
+    const configured = vscode.workspace.getConfiguration('openpython.python', uri).get<string>('version', '').trim();
     if (/^\d+\.\d+$/.test(configured)) {
       return Promise.resolve(configured);
     }
-    const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+    const folder = vscode.workspace.getWorkspaceFolder(uri);
     if (!folder) {
       return Promise.resolve(undefined);
     }
@@ -225,6 +226,9 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     }
     return pending;
   };
+
+  const targetPythonVersion = (document: vscode.TextDocument): Promise<string | undefined> =>
+    targetPythonVersionForUri(document.uri);
 
   const locationOf = async (sym: Sym): Promise<vscode.Location | undefined> => {
     const doc = await workspace.textAt(sym.uri);
@@ -362,6 +366,16 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
           d.code = 'compile-error';
           items.push(d);
         }
+        const pyVer = await targetPythonVersionForUri(uri);
+        if (gen !== wsCheckGen) return;
+        if (pyVer) {
+          for (const err of versionErrors(doc.module, pyVer)) {
+            const d = new vscode.Diagnostic(rangeOf(doc, err), err.message, vscode.DiagnosticSeverity.Error);
+            d.source = 'OpenPython';
+            d.code = 'python-version';
+            items.push(d);
+          }
+        }
         if (cfg.get<boolean>('problems', true)) {
           const overrides = cfg.get<Record<string, string>>('severity', {});
           for (const p of runChecks(doc, service)) {
@@ -382,6 +396,19 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       if (performance.now() - sliceStart >= WORKSPACE_CHECK_SLICE_MS) {
         await new Promise((r) => setTimeout(r, 0));
         sliceStart = performance.now();
+      }
+    }
+    if (gen === wsCheckGen) {
+      const liveOpen = new Set(vscode.workspace.textDocuments.map((d) => d.uri.toString()));
+      const stale: vscode.Uri[] = [];
+      diagnostics.forEach((uri) => {
+        const key = uri.toString();
+        if (!index.files.has(key) && !liveOpen.has(key)) {
+          stale.push(uri);
+        }
+      });
+      for (const uri of stale) {
+        diagnostics.delete(uri);
       }
     }
   };
@@ -486,13 +513,17 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
   const codeLensEmitter = new vscode.EventEmitter<void>();
   let lensIndexGen = 0;
   let lensRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let lensCts: vscode.CancellationTokenSource | undefined;
   const lensRefCache = new Map<string, { key: string; promise: Promise<Map<string, vscode.Location[]>> }>();
 
   const invalidateLenses = (): void => {
     lensIndexGen++;
     lensRefCache.clear();
+    lensCts?.cancel();
+    lensCts?.dispose();
+    lensCts = undefined;
     clearTimeout(lensRefreshTimer);
-    lensRefreshTimer = setTimeout(() => codeLensEmitter.fire(), DIAGNOSTIC_DELAY_MS);
+    lensRefreshTimer = setTimeout(() => codeLensEmitter.fire(), LENS_REFRESH_DELAY_MS);
   };
 
   const lensReferencesForDoc = (
@@ -521,9 +552,13 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         return byFqn;
       }
       const names = [...new Set(syms.map((s) => s.name))];
-      // Do not bind a single lens's cancellation token to the shared document pass,
-      // otherwise cancelling one off-screen lens truncates counts for visible siblings.
-      await workspace.eachMentioning(names, undefined, (other) => {
+      if (!lensCts) {
+        lensCts = new vscode.CancellationTokenSource();
+      }
+      const token = lensCts.token;
+      // Use the shared invalidation token so typing cancels stale workspace scans
+      // without letting one off-screen lens cancel its visible siblings.
+      await workspace.eachMentioning(names, token, (other) => {
         for (const sym of syms) {
           if (!other.src.includes(sym.name)) {
             continue;
@@ -553,7 +588,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     diagnostics,
     pyVersionWatcher,
     codeLensEmitter,
-    { dispose: () => { timers.forEach((t) => clearTimeout(t)); clearTimeout(wsCheckTimer); clearTimeout(lensRefreshTimer); wsCheckGen++; lensRefCache.clear(); } },
+    { dispose: () => { timers.forEach((t) => clearTimeout(t)); clearTimeout(wsCheckTimer); clearTimeout(lensRefreshTimer); wsCheckGen++; lensCts?.cancel(); lensCts?.dispose(); lensCts = undefined; lensRefCache.clear(); } },
     workspace.onDidChange(() => {
       if (!workspace.indexing) {
         invalidateLenses();
@@ -618,6 +653,9 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     }),
     vscode.workspace.onDidOpenTextDocument((doc) => void checkDocument(doc)),
     vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.contentChanges.length === 0) {
+        return;
+      }
       scheduleCheck(event.document);
       if (event.document.languageId === 'python') {
         invalidateLenses();
@@ -635,7 +673,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       cachedProblems.delete(key);
       lensRefCache.delete(key);
       const scope = vscode.workspace.getConfiguration('openpython.diagnostics', doc.uri).get<string>('scope', 'open');
-      if (scope !== 'workspace') {
+      if (scope !== 'workspace' || doc.uri.scheme === 'untitled' || !workspace.isIndexable(doc.uri)) {
         diagnostics.delete(doc.uri);
       }
     }),
@@ -908,7 +946,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     vscode.languages.registerWorkspaceSymbolProvider({
       async provideWorkspaceSymbols(query, token) {
         workspace.flush();
-        const syms = index.searchSymbols(query, 100).filter((s) => !workspace.isExternal(s.uri));
+        const syms = index.searchSymbols(query, 100, false, (uri) => workspace.isExternal(uri));
         const textMemo = new Map<string, Promise<Awaited<ReturnType<typeof workspace.textAt>>>>();
         const getText = (uri: string) => {
           let p = textMemo.get(uri);

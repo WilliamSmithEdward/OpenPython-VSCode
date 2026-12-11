@@ -84,15 +84,17 @@ export class Index {
       } else {
         this.byFqn.set(sym.fqn, [sym]);
       }
-      const shortList = this.byShort.get(sym.name);
-      if (shortList) {
-        if (info.isStub) {
-          shortList.unshift(sym);
+      if (!sym.container) {
+        const shortList = this.byShort.get(sym.name);
+        if (shortList) {
+          if (info.isStub) {
+            shortList.unshift(sym);
+          } else {
+            shortList.push(sym);
+          }
         } else {
-          shortList.push(sym);
+          this.byShort.set(sym.name, [sym]);
         }
-      } else {
-        this.byShort.set(sym.name, [sym]);
       }
       if (sym.deprecated) {
         this.deprecatedCounts.set(sym.name, (this.deprecatedCounts.get(sym.name) ?? 0) + 1);
@@ -143,7 +145,9 @@ export class Index {
     const shorts = new Set<string>();
     const collect = (sym: Sym): void => {
       fqns.add(sym.fqn);
-      shorts.add(sym.name);
+      if (!sym.container) {
+        shorts.add(sym.name);
+      }
       if (sym.deprecated) {
         const next = (this.deprecatedCounts.get(sym.name) ?? 0) - 1;
         if (next > 0) {
@@ -449,7 +453,7 @@ export class Index {
   }
 
   /** Fuzzy camelCase, dotted-qualified, and substring workspace symbol search. */
-  searchSymbols(query: string, limit = 100, topLevelOnly = false): Sym[] {
+  searchSymbols(query: string, limit = 100, topLevelOnly = false, exclude?: (uri: string) => boolean): Sym[] {
     const q = query.trim();
     const getTopLevel = (): { sym: Sym; nameL: string; fqnL: string }[] => {
       if (!this.topLevelCache) {
@@ -468,11 +472,19 @@ export class Index {
     };
     if (!q) {
       if (topLevelOnly) {
-        return getTopLevel().slice(0, limit).map((e) => e.sym);
+        const out: Sym[] = [];
+        for (const entry of getTopLevel()) {
+          if (exclude?.(entry.sym.uri)) continue;
+          out.push(entry.sym);
+          if (out.length >= limit) break;
+        }
+        return out;
       }
       const out: Sym[] = [];
       for (const syms of this.byFqn.values()) {
-        out.push(syms[0]);
+        const sym = exclude ? syms.find((s) => !exclude(s.uri)) : syms[0];
+        if (!sym) continue;
+        out.push(sym);
         if (out.length >= limit) break;
       }
       return out;
@@ -489,6 +501,7 @@ export class Index {
     const fuzzy: Sym[] = [];
     if (topLevelOnly) {
       for (const entry of getTopLevel()) {
+        if (exclude?.(entry.sym.uri)) continue;
         if (entry.nameL.includes(lower) || entry.fqnL.includes(lower)) {
           exact.push(entry.sym);
           if (exact.length >= limit) break;
@@ -498,7 +511,8 @@ export class Index {
       }
     } else {
       for (const syms of this.byFqn.values()) {
-        const sym = syms[0];
+        const sym = exclude ? syms.find((s) => !exclude(s.uri)) : syms[0];
+        if (!sym) continue;
         const nameL = sym.name.toLowerCase();
         const fqnL = sym.fqn.toLowerCase();
         if (nameL.includes(lower) || fqnL.includes(lower)) {

@@ -21,11 +21,18 @@ async function pathExists(p: string): Promise<boolean> {
   }
 }
 
-async function readInstalledPackages(folderPath: string): Promise<Map<string, string>> {
+async function readInstalledPackages(folder: vscode.WorkspaceFolder): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const isWin = process.platform === 'win32';
+  const roots: string[] = [];
+  const configured = vscode.workspace.getConfiguration('openpython.python', folder.uri).get<string>('executable', '').trim();
+  if (configured && (configured.includes('/') || configured.includes('\\'))) {
+    roots.push(dirname(dirname(configured)));
+  }
   for (const venv of ['.venv', 'venv', 'env']) {
-    const base = join(folderPath, venv);
+    roots.push(join(folder.uri.fsPath, venv));
+  }
+  for (const base of new Set(roots)) {
     if (!(await pathExists(base))) continue;
     let sp: string | undefined;
     if (isWin) {
@@ -35,10 +42,13 @@ async function readInstalledPackages(folderPath: string): Promise<Map<string, st
       const lib = join(base, 'lib');
       try {
         const dirs = await readdir(lib);
-        const py = dirs.find((d) => d.startsWith('python'));
-        if (py) {
+        for (const py of dirs) {
+          if (!py.startsWith('python')) continue;
           const candidate = join(lib, py, 'site-packages');
-          if (await pathExists(candidate)) sp = candidate;
+          if (await pathExists(candidate)) {
+            sp = candidate;
+            break;
+          }
         }
       } catch {
         // Ignore unreadable venv lib dir
@@ -78,7 +88,7 @@ function installedPackages(folder: vscode.WorkspaceFolder): Promise<Map<string, 
   if (existing) {
     return existing;
   }
-  const pending = readInstalledPackages(key)
+  const pending = readInstalledPackages(folder)
     .then((map) => {
       pkgCache.set(key, { at: Date.now(), map });
       return map;
@@ -153,7 +163,9 @@ export function registerPyproject(): vscode.Disposable[] {
         const folder = vscode.workspace.getWorkspaceFolder(document.uri);
         if (!folder) return undefined;
         const isToml = document.uri.path.endsWith('.toml');
-        const dep = dependencyRefs(document.getText(), isToml).find((d) => d.line === position.line);
+        const refs = dependencyRefs(document.getText(), isToml);
+        const dep = refs.find((d) => d.line === position.line && position.character >= d.startCol && position.character <= d.endCol)
+          ?? refs.find((d) => d.line === position.line);
         if (!dep) return undefined;
         const ver = (await installedPackages(folder)).get(dep.normalized);
         if (!ver) return undefined;
