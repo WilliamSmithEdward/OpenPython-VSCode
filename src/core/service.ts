@@ -376,13 +376,29 @@ export class Service {
     return { fn: fns[fns.length - 1], fns, cls };
   }
 
+  private isInFunctionHeader(fn: FunctionDef, next: Node | undefined, afterNext: Node | undefined): boolean {
+    if (!next) return false;
+    if (next.kind === 'Decorator' || next.kind === 'TypeParam' || next === fn.returns) return true;
+    if (next.kind === 'Param') return afterNext !== next.name;
+    return false;
+  }
+
   /** Computes and caches full-function locals once per `FunctionDef`, overlaying path-local lambda/comprehension scopes. */
   private cachedLocals(
     doc: Doc,
     path: readonly Node[],
     cache: Map<Node, Map<string, LocalBinding>>,
   ): { fn?: FunctionDef; cls?: ClassDef; locals?: Map<string, LocalBinding> } {
-    const { fn, cls } = this.enclosing(path);
+    let fn: FunctionDef | undefined;
+    let cls: ClassDef | undefined;
+    for (let i = 0; i < path.length; i++) {
+      const n = path[i];
+      if (n.kind === 'ClassDef') {
+        cls = n;
+      } else if (n.kind === 'FunctionDef' && !this.isInFunctionHeader(n, path[i + 1], path[i + 2])) {
+        fn = n;
+      }
+    }
     let base: Map<string, LocalBinding> | undefined;
     if (fn) {
       base = cache.get(fn);
@@ -431,11 +447,14 @@ export class Service {
     let locals = new Map<string, LocalBinding>();
     const fnEntries: { fn: FunctionDef; cls?: ClassDef }[] = [];
     let activeCls: ClassDef | undefined;
-    for (const n of path) {
+    for (let i = 0; i < path.length; i++) {
+      const n = path[i];
       if (n.kind === 'ClassDef') {
         activeCls = n;
       } else if (n.kind === 'FunctionDef') {
-        fnEntries.push({ fn: n, cls: activeCls });
+        if (!this.isInFunctionHeader(n, path[i + 1], path[i + 2])) {
+          fnEntries.push({ fn: n, cls: activeCls });
+        }
         activeCls = undefined;
       }
     }
@@ -690,9 +709,13 @@ export class Service {
   }
 
   private pathForNode(ancestors: readonly Node[], node: Node): readonly Node[] {
-    return ancestors.some((n) => n.kind === 'Comprehension' || n.kind === 'Lambda')
-      ? [...ancestors, node]
-      : ancestors;
+    if (
+      ancestors[ancestors.length - 1]?.kind === 'FunctionDef'
+      || ancestors.some((n) => n.kind === 'Comprehension' || n.kind === 'Lambda')
+    ) {
+      return [...ancestors, node];
+    }
+    return ancestors;
   }
 
   /** Qualifies class names in a cross-module symbol's type string against its defining file. */
@@ -701,7 +724,7 @@ export class Service {
     if (sym.uri === doc.uri) return sym.type;
     const defFile = this.index.files.get(sym.uri);
     if (!defFile) return sym.type;
-    return sym.type.replace(/(?<![.\w])([A-Za-z_]\w*)(?!\s*=)/g, (tok) => {
+    return sym.type.replace(/(?<![.\w])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?!\s*=)/g, (tok) => {
       if (tok === 'None' || tok === 'Any' || tok === 'Self' || tok === 'Optional' || tok === 'Union') {
         return tok;
       }
@@ -861,6 +884,12 @@ export class Service {
       const subMod = `${objResolved.moduleName}.${attr.name.name}`;
       if (this.index.moduleFiles(subMod).length > 0) {
         return { syms: [], moduleName: subMod };
+      }
+      for (const f of this.index.moduleFiles(objResolved.moduleName)) {
+        const imp = f.importsByLocal.get(attr.name.name);
+        if (imp && !imp.star && !imp.importedName) {
+          return { syms: [], moduleName: this.index.resolveImportModule(f, imp.boundModule ?? imp.module, imp.level) };
+        }
       }
       return undefined;
     }
@@ -1153,8 +1182,13 @@ export class Service {
       if (rawType) {
         const baseType = unwrapTypeName(rawType);
         const classFqn = this.index.resolveClassName(doc.info, baseType);
-        if (classFqn) {
-          return this.index.members(classFqn).map((m) => ({
+        const members = classFqn
+          ? this.index.members(classFqn)
+          : (!this.index.files.has(doc.uri) && doc.info.symbolsByName.get(baseType)?.kind === 'class'
+            ? (doc.info.symbolsByName.get(baseType)?.members ?? [])
+            : []);
+        if (members.length > 0) {
+          return members.map((m) => ({
             label: m.name,
             kind: m.kind,
             detail: formatSignature(m),
@@ -1854,7 +1888,12 @@ export class Service {
       if (node.end < fnSym.start || node.start > fnSym.end) {
         return false;
       }
-      if ((node.kind === 'FunctionDef' || node.kind === 'ClassDef') && node.name.start !== fnSym.nameStart) {
+      if (
+        (node.kind === 'FunctionDef' || node.kind === 'ClassDef')
+        && node.start >= fnSym.start
+        && node.end <= fnSym.end
+        && node.name.start !== fnSym.nameStart
+      ) {
         return false;
       }
       if (node.kind === 'Decorator') {

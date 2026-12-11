@@ -4,6 +4,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as net from 'node:net';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { DEBUGGER_SCRIPT, toLocalPath, toRemotePath, type PathMappings } from './core/dap';
 import { KEYWORDS } from './core/lexer';
@@ -352,8 +353,14 @@ class PythonDebugSession implements vscode.DebugAdapter {
       ?? (cwdUri && vscode.workspace.getWorkspaceFolder(cwdUri))
       ?? this.sessionFolder
       ?? activeFolder();
-    const exe = cfg.python || pythonExecutable(programFolder?.uri);
-    const cwd = cfg.cwd ?? programFolder?.uri.fsPath;
+    const cwd = cfg.cwd ?? programFolder?.uri.fsPath ?? (cfg.program ? dirname(cfg.program) : undefined);
+    let exe = cfg.python || pythonExecutable(programFolder?.uri);
+    if (cfg.python && !isAbsolute(cfg.python) && (cfg.python.includes('/') || cfg.python.includes('\\'))) {
+      const base = cwd ?? programFolder?.uri.fsPath;
+      if (base) {
+        exe = resolve(base, cfg.python);
+      }
+    }
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(cfg.env ?? {}),

@@ -5,7 +5,7 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import * as vscode from 'vscode';
 import { formatDuration, parseProfileJson, PROFILE_SCRIPT, type Profile, type ProfiledFunction } from './core/profile';
 import { pythonExecutable, pythonFileOf } from './launchpad';
@@ -175,7 +175,7 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
       },
       (_progress, token) => new Promise<void>((resolve) => {
         const child = spawn(exe, ['-c', PROFILE_SCRIPT], {
-          cwd: folder?.uri.fsPath,
+          cwd: folder?.uri.fsPath ?? dirname(uri.fsPath),
           stdio: 'ignore',
           windowsHide: true,
           env: { ...process.env, OPENPYTHON_PROFILE_TARGET: uri.fsPath, OPENPYTHON_PROFILE_OUT: outFile },
@@ -197,8 +197,10 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
               resolve();
             });
         });
-        child.on('error', () => {
+        child.on('error', (err) => {
           cancel.dispose();
+          void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
+          void vscode.window.showWarningMessage(vscode.l10n.t('Failed to start Python profiler: {0}', err.message));
           resolve();
         });
       }),

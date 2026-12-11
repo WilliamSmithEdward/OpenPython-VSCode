@@ -13,6 +13,21 @@ export interface FoldRange {
 export function folds(doc: Doc): FoldRange[] {
   const out: FoldRange[] = [];
   const src = doc.src;
+  const nlOffsets: number[] = [];
+  for (let i = src.indexOf('\n'); i !== -1; i = src.indexOf('\n', i + 1)) {
+    nlOffsets.push(i);
+  }
+  const spansNewline = (start: number, end: number): boolean => {
+    if (nlOffsets.length === 0) return false;
+    let lo = 0;
+    let hi = nlOffsets.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (nlOffsets[mid] < start) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < nlOffsets.length && nlOffsets[lo] < end;
+  };
 
   // 1. AST block and multi-line container folds.
   walk(doc.module, (node) => {
@@ -33,18 +48,14 @@ export function folds(doc: Doc): FoldRange[] {
       case 'Tuple':
       case 'Comprehension':
       case 'Call': {
-        const nl = src.indexOf('\n', node.start);
-        if (nl !== -1 && nl < node.end) {
+        if (spansNewline(node.start, node.end)) {
           out.push({ start: node.start, end: node.end });
         }
         break;
       }
       case 'Literal':
-        if (node.type === 'str') {
-          const nl = src.indexOf('\n', node.start);
-          if (nl !== -1 && nl < node.end) {
-            out.push({ start: node.start, end: node.end, kind: 'comment' });
-          }
+        if (node.type === 'str' && spansNewline(node.start, node.end)) {
+          out.push({ start: node.start, end: node.end, kind: 'comment' });
         }
         break;
     }

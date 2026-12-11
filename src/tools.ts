@@ -192,6 +192,7 @@ const SEVERITY = {
 export interface Tools {
   disposables: vscode.Disposable[];
   format(document: vscode.TextDocument, token?: vscode.CancellationToken, range?: vscode.Range): Promise<vscode.TextEdit[] | undefined>;
+  formatText(uri: vscode.Uri, src: string, token?: vscode.CancellationToken): Promise<{ edits: { start: number; end: number; text: string }[]; failed?: string } | undefined>;
   analyseWorkspace(): Promise<void>;
 }
 
@@ -279,6 +280,44 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
         void analyse(tool, folder, [...queued].map((u) => vscode.Uri.parse(u)));
       }
     }
+  };
+
+  const formatText = async (
+    uri: vscode.Uri,
+    src: string,
+    token?: vscode.CancellationToken,
+  ): Promise<{ edits: { start: number; end: number; text: string }[]; failed?: string } | undefined> => {
+    const engine = vscode.workspace.getConfiguration('openpython.format', uri).get<string>('engine', 'openpython');
+    const tool = FORMATTERS[engine];
+    if (!tool) {
+      return undefined;
+    }
+    const folder = vscode.workspace.getWorkspaceFolder(uri);
+    if (!folder) {
+      return undefined;
+    }
+    if (!vscode.workspace.isTrusted) {
+      return { edits: [], failed: 'Workspace is untrusted' };
+    }
+    if (openDoc(uri.toString(), src).errors.length > 0) {
+      return { edits: [] };
+    }
+    const cmd = toolCommand(folder, tool.section, tool.bin);
+    const args = tool.args(fromFolder(uri));
+    const ran = await run(cmd, args, folder.uri.fsPath, src, token);
+    if (token?.isCancellationRequested) {
+      return { edits: [] };
+    }
+    if (ran.failed || ran.code !== 0) {
+      const reason = (ran.failed ?? ran.stderr.trim()) || `exit code ${ran.code ?? 'unknown'}`;
+      log.warn(`${tool.name} format failed: ${reason}`);
+      return { edits: [], failed: `${tool.name}: ${reason}` };
+    }
+    const edits = tool.read(ran.stdout, src);
+    if (!edits || (edits.length > 0 && openDoc(uri.toString(), ran.stdout).errors.length > 0)) {
+      return { edits: [] };
+    }
+    return { edits };
   };
 
   const format = async (
@@ -390,6 +429,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
   return {
     disposables: [saveSub, deleteSub, renameSub, ...collections.values()],
     format,
+    formatText,
     analyseWorkspace,
   };
 }
