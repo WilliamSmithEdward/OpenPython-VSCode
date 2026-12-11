@@ -51,15 +51,25 @@ class PythonDebugSession implements vscode.DebugAdapter {
   private configured = false;
   private pyReady = false;
   private started = false;
+  private terminated = false;
+  private disposed = false;
   private readonly waiters = new Map<number, (msg: Record<string, unknown>) => void>();
   private cmdSeq = 1;
   private buf = '';
 
   private sendEvent(event: string, body?: Record<string, unknown>): void {
+    if (this.disposed) return;
     this.emitter.fire({ seq: this.seq++, type: 'event', event, body });
   }
 
+  private terminateOnce(): void {
+    if (this.terminated || this.disposed) return;
+    this.terminated = true;
+    this.sendEvent('terminated');
+  }
+
   private sendResponse(req: DapRequest, body?: Record<string, unknown>, success = true, message?: string): void {
+    if (this.disposed) return;
     this.emitter.fire({
       seq: this.seq++,
       type: 'response',
@@ -325,11 +335,11 @@ class PythonDebugSession implements vscode.DebugAdapter {
     this.child.stderr?.on('data', (d: Buffer) => this.sendEvent('output', { category: 'stderr', output: d.toString('utf8') }));
     this.child.on('error', (err) => {
       this.sendEvent('output', { category: 'stderr', output: `Failed to start Python: ${err.message}\n` });
-      this.sendEvent('terminated');
+      this.terminateOnce();
       this.cleanup();
     });
     this.child.on('close', () => {
-      this.sendEvent('terminated');
+      this.terminateOnce();
       this.cleanup();
     });
 
@@ -375,7 +385,7 @@ class PythonDebugSession implements vscode.DebugAdapter {
       }
       this.waiters.clear();
       if (!this.child) {
-        this.sendEvent('terminated');
+        this.terminateOnce();
         this.cleanup();
       }
     });
@@ -411,7 +421,7 @@ class PythonDebugSession implements vscode.DebugAdapter {
     } else if (msg.event === 'output') {
       this.sendEvent('output', { category: 'console', output: String(msg.text ?? '') });
     } else if (msg.event === 'terminated') {
-      this.sendEvent('terminated');
+      this.terminateOnce();
     }
   }
 
@@ -431,6 +441,7 @@ class PythonDebugSession implements vscode.DebugAdapter {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.cleanup();
     this.emitter.dispose();
   }
@@ -449,31 +460,35 @@ export function registerDebugger(): vscode.Disposable[] {
         let inTriple = '';
         for (let line = 0; line <= endLine; line++) {
           const raw = document.lineAt(line).text;
+          const inViewport = line >= viewport.start.line;
+          if (!inViewport && !inTriple && !raw.includes('"""') && !raw.includes("'''")) {
+            continue;
+          }
           let sanitized = '';
           let inQuote = '';
           for (let i = 0; i < raw.length; i++) {
             const ch = raw[i];
             if (inTriple) {
               if (ch === '\\') {
-                sanitized += '  ';
+                if (inViewport) sanitized += '  ';
                 i++;
               } else if (raw.startsWith(inTriple, i)) {
                 inTriple = '';
-                sanitized += '   ';
+                if (inViewport) sanitized += '   ';
                 i += 2;
-              } else {
+              } else if (inViewport) {
                 sanitized += ' ';
               }
               continue;
             }
             if (inQuote) {
               if (ch === '\\') {
-                sanitized += '  ';
+                if (inViewport) sanitized += '  ';
                 i++;
               } else if (ch === inQuote) {
                 inQuote = '';
-                sanitized += ' ';
-              } else {
+                if (inViewport) sanitized += ' ';
+              } else if (inViewport) {
                 sanitized += ' ';
               }
               continue;
@@ -483,18 +498,18 @@ export function registerDebugger(): vscode.Disposable[] {
             }
             if ((ch === '"' || ch === "'") && raw[i + 1] === ch && raw[i + 2] === ch) {
               inTriple = ch.repeat(3);
-              sanitized += '   ';
+              if (inViewport) sanitized += '   ';
               i += 2;
               continue;
             }
             if (ch === '"' || ch === "'") {
               inQuote = ch;
-              sanitized += ' ';
+              if (inViewport) sanitized += ' ';
               continue;
             }
-            sanitized += ch;
+            if (inViewport) sanitized += ch;
           }
-          if (line < viewport.start.line) {
+          if (!inViewport) {
             continue;
           }
           for (const m of sanitized.matchAll(/\b([a-zA-Z_]\w*)\b/g)) {

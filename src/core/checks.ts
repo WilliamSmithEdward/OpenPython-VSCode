@@ -375,6 +375,7 @@ export function check(doc: Doc, service: Service): Problem[] {
           sym.kind === 'function' &&
           !sym.isDecorated &&
           !sym.isFixture &&
+          !sym.isRedefined &&
           sym.params &&
           !sym.params.some((p) => p.star) &&
           !sym.uri.endsWith('.pyi')

@@ -223,8 +223,15 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
         return;
       }
       const found = new Map<string, vscode.Diagnostic[]>();
+      const fileCache = new Map<string, vscode.Uri | undefined>();
       for (const p of report.problems) {
-        const uri = localFile(p.file, folder);
+        let uri: vscode.Uri | undefined;
+        if (fileCache.has(p.file)) {
+          uri = fileCache.get(p.file);
+        } else {
+          uri = localFile(p.file, folder);
+          fileCache.set(p.file, uri);
+        }
         if (!uri) continue;
         const line = Math.max(p.line - 1, 0);
         const startCol = p.column ? Math.max(p.column - 1, 0) : 0;
@@ -235,7 +242,13 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
         const diag = new vscode.Diagnostic(new vscode.Range(line, startCol, endLine, endCol), p.message, SEVERITY[p.severity]);
         diag.source = tool.name;
         diag.code = p.code;
-        found.set(uri.toString(), [...(found.get(uri.toString()) ?? []), diag]);
+        const key = uri.toString();
+        let list = found.get(key);
+        if (!list) {
+          list = [];
+          found.set(key, list);
+        }
+        list.push(diag);
       }
       const folderPrefix = folder.uri.toString().endsWith('/') ? folder.uri.toString() : `${folder.uri.toString()}/`;
       const settled = new Set(

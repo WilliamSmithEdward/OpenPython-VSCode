@@ -374,8 +374,14 @@ export class Service {
 
   /** Overlays `Lambda` parameters and `Comprehension` loop targets along `path` into `locals`. */
   private overlayPathExprScopes(doc: Doc, path: readonly Node[], locals: Map<string, LocalBinding>): void {
-    for (const n of path) {
+    for (let i = 0; i < path.length; i++) {
+      const n = path[i];
+      const next = path[i + 1];
       if (n.kind === 'Lambda') {
+        // Parameter defaults evaluate in the enclosing scope; only bind params inside `n.body`.
+        if (next && next !== n.body) {
+          continue;
+        }
         for (const p of n.params) {
           if (p.name.name) {
             locals.set(p.name.name, { name: p.name.name, start: p.name.start, end: p.name.end, isParam: true });
@@ -391,7 +397,13 @@ export class Service {
             addCompTarget(target.value);
           }
         };
-        for (const cl of n.clauses) {
+        const nextClauseIdx = next?.kind === 'CompClause' ? n.clauses.indexOf(next) : -1;
+        const inClauseIter = nextClauseIdx >= 0 && path[i + 2] === n.clauses[nextClauseIdx].iter;
+        for (let ci = 0; ci < n.clauses.length; ci++) {
+          if (inClauseIter && ci >= nextClauseIdx) {
+            break;
+          }
+          const cl = n.clauses[ci];
           const iterType = this.inferExprType(doc, cl.iter, path, locals);
           addCompTarget(cl.target, containerElementType(iterType, false));
         }
@@ -1185,7 +1197,20 @@ export class Service {
     }
 
     const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
-    walk(doc.module, (node, ancestors) => {
+    // Scope function-local reference searches to the enclosing FunctionDef instead of walking the entire file.
+    let root: Node = doc.module;
+    let baseAncestors: Node[] = [];
+    if (target.local && !targetSym) {
+      const declPath = pathAt(doc.module, target.local.start);
+      for (let i = declPath.length - 1; i >= 0; i--) {
+        if (declPath[i].kind === 'FunctionDef') {
+          root = declPath[i];
+          baseAncestors = declPath.slice(0, i);
+          break;
+        }
+      }
+    }
+    const visitNode = (node: Node, ancestors: readonly Node[]): void => {
       if (node.kind === 'Name' && node.name === targetName) {
         const res = this.resolveNode(doc, node, ancestors, localsCache);
         if (targetSym && res?.syms.some((s) => s.fqn === targetSym.fqn)) {
@@ -1225,7 +1250,12 @@ export class Service {
           }
         }
       }
-    });
+    };
+    if (baseAncestors.length > 0) {
+      walk(root, (node, relAncestors) => visitNode(node, [...baseAncestors, ...relAncestors]));
+    } else {
+      walk(root, visitNode);
+    }
 
     return spans;
   }
@@ -1240,38 +1270,31 @@ export class Service {
     if (spans.length === 0) {
       return [];
     }
-    const writeStarts = new Set<number>();
-    const markTarget = (expr: Expr): void => {
-      if (expr.kind === 'Name') {
-        writeStarts.add(expr.start);
-      } else if (expr.kind === 'Attribute') {
-        writeStarts.add(expr.name.start);
-      } else if (expr.kind === 'Tuple' || expr.kind === 'List') {
-        expr.items.forEach(markTarget);
-      } else if (expr.kind === 'Starred') {
-        markTarget(expr.value);
-      }
+    const isTargetStart = (expr: Expr, start: number): boolean => {
+      if (expr.kind === 'Name') return expr.start === start;
+      if (expr.kind === 'Attribute') return expr.name.start === start;
+      if (expr.kind === 'Tuple' || expr.kind === 'List') return expr.items.some((it) => isTargetStart(it, start));
+      if (expr.kind === 'Starred') return isTargetStart(expr.value, start);
+      return false;
     };
-    walk(doc.module, (node) => {
-      if (node.kind === 'Assign') {
-        node.targets.forEach(markTarget);
-      } else if (node.kind === 'AnnAssign' || node.kind === 'AugAssign' || node.kind === 'NamedExpr') {
-        markTarget(node.target);
-      } else if (node.kind === 'For') {
-        markTarget(node.target);
-      } else if (node.kind === 'With') {
-        for (const item of node.items) {
-          if (item.optionalVars) markTarget(item.optionalVars);
+    const isWriteSpan = (span: Span): boolean => {
+      const p = pathAt(doc.module, span.start);
+      for (let i = p.length - 1; i >= 0; i--) {
+        const node = p[i];
+        if (node.kind === 'Assign') return node.targets.some((t) => isTargetStart(t, span.start));
+        if (node.kind === 'AnnAssign' || node.kind === 'AugAssign' || node.kind === 'NamedExpr' || node.kind === 'For') {
+          return isTargetStart(node.target, span.start);
         }
-      } else if (node.kind === 'ExceptHandler' && node.name) {
-        writeStarts.add(node.name.start);
-      } else if (node.kind === 'Param' && node.name.name) {
-        writeStarts.add(node.name.start);
-      } else if (node.kind === 'FunctionDef' || node.kind === 'ClassDef' || node.kind === 'TypeAlias') {
-        writeStarts.add(node.name.start);
+        if (node.kind === 'With') return node.items.some((it) => it.optionalVars && isTargetStart(it.optionalVars, span.start));
+        if (node.kind === 'ExceptHandler') return node.name?.start === span.start;
+        if (node.kind === 'Param') return node.name.start === span.start;
+        if (node.kind === 'FunctionDef' || node.kind === 'ClassDef' || node.kind === 'TypeAlias') {
+          return node.name.start === span.start;
+        }
       }
-    });
-    return spans.map((s) => ({ start: s.start, end: s.end, write: writeStarts.has(s.start) }));
+      return false;
+    };
+    return spans.map((s) => ({ start: s.start, end: s.end, write: isWriteSpan(s) }));
   }
 
   /** Go to Type Definition: returns the class symbol(s) for the inferred type at `offset`. */
@@ -1282,7 +1305,9 @@ export class Service {
       return [];
     }
     const { fns, cls } = this.enclosing(path);
-    const locals = fns.length > 0 ? this.localsForPath(doc, fns, cls, path, offset) : undefined;
+    const locals = fns.length > 0 || path.some((n) => n.kind === 'Lambda' || n.kind === 'Comprehension')
+      ? this.localsForPath(doc, fns, cls, path, offset)
+      : undefined;
     let rawType: string | undefined;
     if (leaf.kind === 'Name') {
       rawType = this.inferExprType(doc, leaf, path, locals);
@@ -1469,11 +1494,19 @@ export class Service {
           : calleeSym;
         if (targetSym?.params) {
           const skipFirst = calleeSym?.kind === 'class' || (targetSym.kind === 'method' && !targetSym.isStatic);
-          const params = (skipFirst ? targetSym.params.slice(1) : targetSym.params).filter((p) => !p.star);
-          for (let i = 0; i < node.args.length && i < params.length; i++) {
+          const rawParams = skipFirst ? targetSym.params.slice(1) : targetSym.params;
+          const positional: typeof rawParams = [];
+          for (const p of rawParams) {
+            if (p.star || p.kwOnly) break;
+            positional.push(p);
+          }
+          for (let i = 0; i < node.args.length && i < positional.length; i++) {
             const arg = node.args[i];
-            const param = params[i];
-            if (arg.name || arg.star || !param.name || param.name.startsWith('_')) {
+            if (arg.name || arg.star) {
+              break;
+            }
+            const param = positional[i];
+            if (param.posOnly || !param.name || param.name.startsWith('_')) {
               continue;
             }
             const isLiteral = arg.value.kind === 'Literal';

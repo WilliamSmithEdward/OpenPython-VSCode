@@ -446,3 +446,92 @@ describe('pass-3 adversarial bug-hunt regressions', () => {
     expect(parsed.notes.params?.x).toContain('Note: second line.');
   });
 });
+
+describe('pass-4 bug & perf regressions', () => {
+  it('Extract to variable rejects non-Expr AST nodes like Ident and Arg', () => {
+    const src = 'x = a.b\ny = f(k=1)\n';
+    const { docs, index } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const bStart = src.indexOf('.b') + 1;
+    expect(codeActions(doc, { start: bStart, end: bStart + 1 }, [], index)
+      .some((a) => a.title === 'Extract to variable')).toBe(false);
+    const kStart = src.indexOf('k=1');
+    expect(codeActions(doc, { start: kStart, end: kStart + 3 }, [], index)
+      .some((a) => a.title === 'Extract to variable')).toBe(false);
+  });
+
+  it('Extract to function captures subscript/attribute targets and ignores comprehension locals', () => {
+    const src = 'def f(a, i, items):\n    a[i] = 1\n    y = [i for i in items]\n    return y\n';
+    const { docs, index } = makeEnv({ 'file:///a.py': src });
+    const start = src.indexOf('a[i] = 1');
+    const end = src.indexOf('return y') - 1;
+    const extract = codeActions(docs.get('file:///a.py')!, { start, end }, [], index)
+      .find((a) => a.title === 'Extract to function');
+    expect(extract).toBeDefined();
+    expect(extract!.edits[0].text).toContain('def extracted(a, i, items) -> None:');
+  });
+
+  it('Inline variable ignores fn param defaults, updates shadowed lambda defaults, and parenthesizes tuples', () => {
+    const src1 = 'def f(a=x):\n    x = 1, 2\n    g = lambda x=x: x\n    return f(x)\n';
+    const env1 = makeEnv({ 'file:///a.py': src1 });
+    const xStart = src1.indexOf('x = 1, 2');
+    const inline = codeActions(env1.docs.get('file:///a.py')!, { start: xStart, end: xStart + 1 }, [], env1.index)
+      .find((a) => a.title.includes('Inline'));
+    expect(inline).toBeDefined();
+    // Replaces `=x` in lambda default and `f(x)` with `(1, 2)`, and never touches `def f(a=x):`.
+    expect(inline!.edits.some((e) => e.start === src1.indexOf('a=x') + 2)).toBe(false);
+    expect(inline!.edits.some((e) => e.start === src1.indexOf('x=x') + 2 && e.text === '(1, 2)')).toBe(true);
+    expect(inline!.edits.some((e) => e.start === src1.lastIndexOf('x') && e.text === '(1, 2)')).toBe(true);
+  });
+
+  it('overlayPathExprScopes does not shadow comprehension iter or lambda default with inner binding, and typeDefinition works in module comps', () => {
+    const src = [
+      'class User:',
+      '    name: str',
+      'users: list[User] = []',
+      'res = [users.name for users in users]',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    // `users` in `for users in users` (the iterable) resolves to module `users`, not the loop target.
+    const iterOff = src.lastIndexOf('users');
+    expect(service.resolve(doc, iterOff)?.syms[0]?.fqn).toBe('a.users');
+    // Go to Type Definition on `users` inside `users.name` (the loop variable) resolves to `User`.
+    const eltOff = src.indexOf('users.name');
+    expect(service.typeDefinition(doc, eltOff)[0]?.fqn).toBe('a.User');
+  });
+
+  it('parameter inlay hints skip posOnly, kwOnly after *args, and args after *starred', () => {
+    const src = [
+      'def f(x, /, y, *args, z=1): ...',
+      'f(1, 2, 3, 4)',
+      'f(*xs, 2)',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const hints = service.inlayHints(doc, { start: 0, end: src.length }, {
+      parameterNames: 'all',
+      variableTypes: false,
+      returnTypes: false,
+    });
+    expect(hints.map((h) => h.label)).toEqual(['y=']);
+  });
+
+  it('skips arity diagnostics on conditionally redefined functions and avoids prototype-chain lookups', () => {
+    const src = [
+      'if True:',
+      '    def g(a): ...',
+      'else:',
+      '    def g(a, b): ...',
+      'g(1, 2)',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    expect(check(docs.get('file:///a.py')!, service).filter((p) => p.code.includes('arguments'))).toEqual([]);
+
+    const doc = parseDocstring('"""Doc.\n\nArgs:\n    x: val.\n"""');
+    expect(doc.notes.params?.constructor).toBeUndefined();
+  });
+});

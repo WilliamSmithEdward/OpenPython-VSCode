@@ -68,7 +68,7 @@ export function parseDocstring(raw: string | undefined): DocInfo {
 
   const lines = text.split('\n');
   const summaryLines: string[] = [];
-  const params: Record<string, string> = {};
+  const params: Record<string, string> = Object.create(null);
   const raises: { type: string; text: string }[] = [];
   let returns: string | undefined;
   let deprecated = false;

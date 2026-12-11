@@ -44,6 +44,7 @@ export interface Sym {
   isDataclass?: boolean;
   isFixture?: boolean;
   isDecorated?: boolean;
+  isRedefined?: boolean;
   deprecated?: boolean;
   summary?: string;
   notes?: DocNotes;
@@ -523,11 +524,20 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
   const analyzeTopLevel = (stmts: readonly Stmt[], conditional = false): void => {
     for (const stmt of stmts) {
       switch (stmt.kind) {
-        case 'FunctionDef':
-          if (!conditional || !info.symbolsByName.has(stmt.name.name)) {
+        case 'FunctionDef': {
+          const prev = info.symbolsByName.get(stmt.name.name);
+          if (prev) {
+            prev.isRedefined = true;
+          }
+          if (!conditional || !prev) {
             analyzeFunc(stmt);
+            if (prev) {
+              const added = info.byStart.get(stmt.name.start);
+              if (added) added.isRedefined = true;
+            }
           }
           break;
+        }
         case 'ClassDef':
           if (!conditional || !info.symbolsByName.has(stmt.name.name)) {
             analyzeClass(stmt);
