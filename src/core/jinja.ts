@@ -62,7 +62,8 @@ export function analyzeJinja(src: string): { symbols: JinjaSymbol[]; folds: Span
       for (let i = stack.length - 1; i >= 0; i--) {
         if (stack[i].tag === target) {
           const opened = stack.splice(i, 1)[0];
-          if (src.slice(opened.start, end).includes('\n')) {
+          const nl = src.indexOf('\n', opened.start);
+          if (nl !== -1 && nl < end) {
             folds.push({ start: opened.start, end });
           }
           break;

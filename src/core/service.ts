@@ -335,7 +335,7 @@ export class Service {
     if (fn) {
       base = cache.get(fn);
       if (!base) {
-        base = this.functionChainLocals(doc, path, fn.end);
+        base = this.functionChainLocals(doc, path, fn.end, cache);
         cache.set(fn, base);
       }
     }
@@ -349,8 +349,13 @@ export class Service {
   }
 
   /** Collects locals across enclosing functions on `path`, binding each method to its immediate enclosing `ClassDef`. */
-  private functionChainLocals(doc: Doc, path: readonly Node[], offset: number): Map<string, LocalBinding> {
-    const locals = new Map<string, LocalBinding>();
+  private functionChainLocals(
+    doc: Doc,
+    path: readonly Node[],
+    offset: number,
+    cache?: Map<FunctionDef, Map<string, LocalBinding>>,
+  ): Map<string, LocalBinding> {
+    let locals = new Map<string, LocalBinding>();
     const fnEntries: { fn: FunctionDef; cls?: ClassDef }[] = [];
     let activeCls: ClassDef | undefined;
     for (const n of path) {
@@ -364,10 +369,19 @@ export class Service {
     for (let fi = 0; fi < fnEntries.length; fi++) {
       const { fn, cls } = fnEntries[fi];
       const isInnermost = fi === fnEntries.length - 1;
-      const scoped = this.localsIn(doc, fn, cls, isInnermost ? offset : fn.end, locals);
-      for (const [k, v] of scoped) {
-        locals.set(k, v);
+      const limit = isInnermost ? offset : fn.end;
+      if (cache && limit === fn.end) {
+        const cached = cache.get(fn);
+        if (cached) {
+          locals = new Map<string, LocalBinding>(cached);
+          continue;
+        }
       }
+      const scoped = this.localsIn(doc, fn, cls, limit, locals);
+      if (cache && limit === fn.end) {
+        cache.set(fn, scoped);
+      }
+      locals = isInnermost ? scoped : new Map<string, LocalBinding>(scoped);
     }
     return locals;
   }
@@ -1223,7 +1237,7 @@ export class Service {
         if (targetSym && res?.syms.some((s) => s.fqn === targetSym.fqn)) {
           spans.push({ start: node.name.start, end: node.name.end });
         }
-      } else if ((node.kind === 'FunctionDef' || node.kind === 'ClassDef') && node.name.name === targetName) {
+      } else if ((node.kind === 'FunctionDef' || node.kind === 'ClassDef' || node.kind === 'TypeAlias') && node.name.name === targetName) {
         const decl = doc.info.byStart.get(node.name.start);
         if (targetSym && decl?.fqn === targetSym.fqn) {
           spans.push({ start: node.name.start, end: node.name.end });
@@ -1240,7 +1254,7 @@ export class Service {
         const impStmt = ancestors[ancestors.length - 1];
         if (impStmt?.kind === 'ImportFrom') {
           const imported = node.name[0];
-          if (imported && imported.name === targetName && !node.asname) {
+          if (imported && imported.name === targetName) {
             const modPath = impStmt.module.map((id) => id.name).join('.');
             const targetMod = this.index.resolveImportModule(doc.info, modPath, impStmt.level);
             const sym = this.index.moduleMember(targetMod, imported.name);
@@ -1251,11 +1265,7 @@ export class Service {
         }
       }
     };
-    if (baseAncestors.length > 0) {
-      walk(root, (node, relAncestors) => visitNode(node, [...baseAncestors, ...relAncestors]));
-    } else {
-      walk(root, visitNode);
-    }
+    walk(root, visitNode, baseAncestors.length > 0 ? [...baseAncestors] : undefined);
 
     return spans;
   }
@@ -1418,7 +1428,7 @@ export class Service {
       if (!inRange(node.start, node.end)) {
         return false;
       }
-      if (node.kind === 'FunctionDef' || node.kind === 'ClassDef') {
+      if (node.kind === 'FunctionDef' || node.kind === 'ClassDef' || node.kind === 'TypeAlias') {
         const decl = doc.info.byStart.get(node.name.start);
         if (decl) {
           emit(node.name.start, node.name.end - node.name.start, tokenTypeOf(decl), modsOf(decl, true));
@@ -1545,13 +1555,16 @@ export class Service {
       if (options.returnTypes && node.kind === 'FunctionDef' && !node.returns && node.name.name !== '__init__') {
         const returnTypes = new Set<string>();
         let hasUnknownReturn = false;
+        let hasYield = false;
         const path = [...ancestors, node];
         const { locals } = this.cachedLocals(doc, path, localsCache);
         walk(node, (inner) => {
           if (inner !== node && (inner.kind === 'FunctionDef' || inner.kind === 'ClassDef')) {
             return false;
           }
-          if (inner.kind === 'Return') {
+          if (inner.kind === 'Yield') {
+            hasYield = true;
+          } else if (inner.kind === 'Return') {
             const t = inner.value ? this.inferExprType(doc, inner.value, path, locals) : 'None';
             if (t) {
               returnTypes.add(shortenType(t));
@@ -1560,7 +1573,7 @@ export class Service {
             }
           }
         });
-        if (!hasUnknownReturn && returnTypes.size === 1) {
+        if (!hasYield && !hasUnknownReturn && returnTypes.size === 1) {
           const only = [...returnTypes][0];
           // Place hint right before `:` after the closing `)` of the `def` parameter list.
           const header = doc.src.slice(node.name.end, node.body[0]?.start ?? node.end);

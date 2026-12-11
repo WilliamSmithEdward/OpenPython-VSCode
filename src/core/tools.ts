@@ -85,7 +85,7 @@ export function mypyReport(stdout: string): ToolReport {
 /** Parses `flake8 --format=%(path)s:%(row)d:%(col)d:%(code)s:%(text)s` output. */
 export function flake8Report(stdout: string): ToolReport {
   const problems: ToolProblem[] = [];
-  const re = /^(.+?):(\d+):(\d+):([A-Z]\d+):(.+)$/;
+  const re = /^(.+?):(\d+):(\d+):([A-Z]+\d+):(.+)$/;
   for (const rawLine of stdout.split(/\r?\n/)) {
     const m = re.exec(rawLine.trim());
     if (m) {

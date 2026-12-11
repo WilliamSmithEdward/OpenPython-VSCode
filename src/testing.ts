@@ -133,13 +133,15 @@ export function registerTesting(workspace: Workspace): Testing {
         out.push(item);
         return;
       }
-      // If all children are dynamically created `@pytest.mark.parametrize` sub-items,
-      // clear them and run the parent function so added/removed parameters stay in sync.
+      // If all children are dynamically created `@pytest.mark.parametrize` sub-items
+      // and none are excluded, clear them and run the parent function so parameter edits stay in sync.
       let allDynamic = true;
+      let anyExcluded = false;
       item.children.forEach((child) => {
         if (!dynamicParams.has(child)) allDynamic = false;
+        if (excluded.has(child.id)) anyExcluded = true;
       });
-      if (allDynamic) {
+      if (allDynamic && !anyExcluded) {
         item.children.replace([]);
         out.push(item);
         return;
