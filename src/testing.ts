@@ -29,6 +29,7 @@ export function registerTesting(workspace: Workspace): Testing {
   const controller = vscode.tests.createTestController('openpython', 'Python tests');
   const nodeIds = new WeakMap<vscode.TestItem, string>();
   const dynamicParams = new WeakSet<vscode.TestItem>();
+  const coverageDetails = new WeakMap<vscode.FileCoverage, vscode.StatementCoverage[]>();
   const syncedInfo = new Map<string, FileInfo>();
   let syncGen = 0;
   const fileKey = (uri: vscode.Uri, folder: vscode.WorkspaceFolder): { itemId: string; rel: string } => {
@@ -232,10 +233,59 @@ export function registerTesting(workspace: Workspace): Testing {
           args.push(...folderLeaves.map(nodeIdOf));
         }
 
+        const reportPytestResults = (stdout: string, stderr: string, code: number | null): void => {
+          const parsed = parsePytestOutput(stdout);
+          const outcomeRank: Record<Outcome, number> = { skipped: 0, passed: 1, failed: 2, errored: 3 };
+          const parentOutcomes = new Map<vscode.TestItem, { outcome: Outcome; message?: string }>();
+          for (const res of parsed) {
+            let item = byId.get(res.nodeId);
+            let parentForParam: vscode.TestItem | undefined;
+            if (!item && res.nodeId.includes('[')) {
+              const bracket = res.nodeId.indexOf('[');
+              const parent = byId.get(res.nodeId.slice(0, bracket));
+              if (parent) {
+                parentForParam = parent;
+                const paramLabel = res.nodeId.slice(bracket);
+                const paramId = `${parent.id}${paramLabel}`;
+                item = parent.children.get(paramId);
+                if (!item) {
+                  item = controller.createTestItem(paramId, paramLabel, parent.uri);
+                  item.range = parent.range;
+                  nodeIds.set(item, res.nodeId);
+                  dynamicParams.add(item);
+                  parent.children.add(item);
+                }
+              }
+            }
+            if (!item) continue;
+            if (res.outcome === 'passed') run.passed(item);
+            else if (res.outcome === 'failed') run.failed(item, new vscode.TestMessage(res.message ?? 'Test failed'));
+            else if (res.outcome === 'skipped') run.skipped(item);
+            else run.errored(item, new vscode.TestMessage(res.message ?? 'Test error'));
+            if (parentForParam) {
+              const prev = parentOutcomes.get(parentForParam);
+              if (!prev || outcomeRank[res.outcome] > outcomeRank[prev.outcome]) {
+                parentOutcomes.set(parentForParam, { outcome: res.outcome, message: res.message });
+              }
+            }
+          }
+          for (const [parent, agg] of parentOutcomes) {
+            if (agg.outcome === 'passed') run.passed(parent);
+            else if (agg.outcome === 'failed') run.failed(parent, new vscode.TestMessage(agg.message ?? 'Test failed'));
+            else if (agg.outcome === 'skipped') run.skipped(parent);
+            else run.errored(parent, new vscode.TestMessage(agg.message ?? 'Test error'));
+          }
+          if (parsed.length === 0 && code !== 0 && !token.isCancellationRequested) {
+            const msg = new vscode.TestMessage((stderr || stdout || 'pytest failed during collection').trim().slice(0, 500));
+            folderLeaves.forEach((item) => run.errored(item, msg));
+          }
+        };
+
         if (mode === 'debug') {
           folderLeaves.forEach((item) => run.started(item));
           const sessionName = `Debug Python Tests (${Date.now()})`;
           let activeSession: vscode.DebugSession | undefined;
+          let cancelledEarly = false;
           let resolveEnded!: () => void;
           const ended = new Promise<void>((resolve) => {
             resolveEnded = resolve;
@@ -243,8 +293,10 @@ export function registerTesting(workspace: Workspace): Testing {
           const startSub = vscode.debug.onDidStartDebugSession((s) => {
             if (s.name === sessionName) {
               activeSession = s;
-              if (token.isCancellationRequested) {
+              if (token.isCancellationRequested || cancelledEarly) {
                 void vscode.debug.stopDebugging(s);
+                startSub.dispose();
+                termSub.dispose();
               }
             }
           });
@@ -255,38 +307,49 @@ export function registerTesting(workspace: Workspace): Testing {
               resolveEnded();
             }
           });
-          const started = await vscode.debug.startDebugging(folder, {
-            type: 'openpython',
-            request: 'launch',
-            name: sessionName,
-            module: 'pytest',
-            args: ['-v', ...folderLeaves.map(nodeIdOf)],
-            cwd: folder.uri.fsPath,
-          });
-          if (started) {
-            if (token.isCancellationRequested) {
-              if (activeSession) {
-                void vscode.debug.stopDebugging(activeSession);
-              }
-              startSub.dispose();
-              termSub.dispose();
-            } else {
-              const cancelSub = token.onCancellationRequested(() => {
+          let cancelSub: vscode.Disposable | undefined;
+          let keepStartSubForCancel = false;
+          try {
+            const started = await vscode.debug.startDebugging(folder, {
+              type: 'openpython',
+              request: 'launch',
+              name: sessionName,
+              module: 'pytest',
+              args: ['-v', ...folderLeaves.map(nodeIdOf)],
+              cwd: folder.uri.fsPath,
+            });
+            if (started) {
+              if (token.isCancellationRequested) {
+                cancelledEarly = true;
                 if (activeSession) {
                   void vscode.debug.stopDebugging(activeSession);
+                } else {
+                  keepStartSubForCancel = true;
                 }
-                startSub.dispose();
-                termSub.dispose();
-                resolveEnded();
-              });
-              await ended;
-              cancelSub.dispose();
+              } else {
+                cancelSub = token.onCancellationRequested(() => {
+                  cancelledEarly = true;
+                  if (activeSession) {
+                    void vscode.debug.stopDebugging(activeSession);
+                  } else {
+                    keepStartSubForCancel = true;
+                  }
+                  resolveEnded();
+                });
+                await ended;
+              }
+              folderLeaves.forEach((item) => run.skipped(item));
+            } else {
+              folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage('Failed to start debug session')));
             }
-            folderLeaves.forEach((item) => run.skipped(item));
-          } else {
-            startSub.dispose();
-            termSub.dispose();
-            folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage('Failed to start debug session')));
+          } catch (e) {
+            folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage(String(e))));
+          } finally {
+            cancelSub?.dispose();
+            if (!keepStartSubForCancel) {
+              startSub.dispose();
+              termSub.dispose();
+            }
           }
           continue;
         }
@@ -306,13 +369,17 @@ export function registerTesting(workspace: Workspace): Testing {
                 OPENPYTHON_PROFILE_TARGET: target,
                 OPENPYTHON_PROFILE_OUT: outFile,
                 OPENPYTHON_PROFILE_MODE: 'pytest',
-                OPENPYTHON_PROFILE_ARGS: JSON.stringify(folderLeaves.map(nodeIdOf)),
+                OPENPYTHON_PROFILE_ARGS: JSON.stringify(['-v', '--tb=short', ...folderLeaves.map(nodeIdOf)]),
               },
             });
+            const outChunks: string[] = [];
             const errChunks: string[] = [];
             child.stdout.setEncoding('utf8');
             child.stderr.setEncoding('utf8');
-            child.stdout.on('data', (chunk: string) => run.appendOutput(chunk.replace(/\r?\n/g, '\r\n')));
+            child.stdout.on('data', (chunk: string) => {
+              outChunks.push(chunk);
+              run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
+            });
             child.stderr.on('data', (chunk: string) => {
               errChunks.push(chunk);
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
@@ -327,12 +394,9 @@ export function registerTesting(workspace: Workspace): Testing {
                 resolve();
                 return;
               }
-              if (code === 0) {
-                folderLeaves.forEach((item) => run.passed(item));
-              } else {
-                const errText = errChunks.join('').trim() || `Profile run exited with code ${code ?? 'unknown'}`;
-                folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage(errText.slice(0, 500))));
-              }
+              const stdoutText = outChunks.join('');
+              const stderrText = errChunks.join('');
+              reportPytestResults(stdoutText, stderrText, code);
               void Promise.resolve(vscode.commands.executeCommand('openpython.openProfile', outUri))
                 .then(() => undefined, () => undefined)
                 .finally(() => {
@@ -389,51 +453,7 @@ export function registerTesting(workspace: Workspace): Testing {
             const ok = fallback.code === 0;
             folderLeaves.forEach((item) => (ok ? run.passed(item) : run.failed(item, new vscode.TestMessage('unittest reported failures'))));
           } else {
-            const parsed = parsePytestOutput(first.stdout);
-            const outcomeRank: Record<Outcome, number> = { skipped: 0, passed: 1, failed: 2, errored: 3 };
-            const parentOutcomes = new Map<vscode.TestItem, { outcome: Outcome; message?: string }>();
-            for (const res of parsed) {
-              let item = byId.get(res.nodeId);
-              let parentForParam: vscode.TestItem | undefined;
-              if (!item && res.nodeId.includes('[')) {
-                const bracket = res.nodeId.indexOf('[');
-                const parent = byId.get(res.nodeId.slice(0, bracket));
-                if (parent) {
-                  parentForParam = parent;
-                  const paramLabel = res.nodeId.slice(bracket);
-                  const paramId = `${parent.id}${paramLabel}`;
-                  item = parent.children.get(paramId);
-                  if (!item) {
-                    item = controller.createTestItem(paramId, paramLabel, parent.uri);
-                    item.range = parent.range;
-                    nodeIds.set(item, res.nodeId);
-                    dynamicParams.add(item);
-                    parent.children.add(item);
-                  }
-                }
-              }
-              if (!item) continue;
-              if (res.outcome === 'passed') run.passed(item);
-              else if (res.outcome === 'failed') run.failed(item, new vscode.TestMessage(res.message ?? 'Test failed'));
-              else if (res.outcome === 'skipped') run.skipped(item);
-              else run.errored(item, new vscode.TestMessage(res.message ?? 'Test error'));
-              if (parentForParam) {
-                const prev = parentOutcomes.get(parentForParam);
-                if (!prev || outcomeRank[res.outcome] > outcomeRank[prev.outcome]) {
-                  parentOutcomes.set(parentForParam, { outcome: res.outcome, message: res.message });
-                }
-              }
-            }
-            for (const [parent, agg] of parentOutcomes) {
-              if (agg.outcome === 'passed') run.passed(parent);
-              else if (agg.outcome === 'failed') run.failed(parent, new vscode.TestMessage(agg.message ?? 'Test failed'));
-              else if (agg.outcome === 'skipped') run.skipped(parent);
-              else run.errored(parent, new vscode.TestMessage(agg.message ?? 'Test error'));
-            }
-            if (parsed.length === 0 && first.code !== 0 && !token.isCancellationRequested) {
-              const msg = new vscode.TestMessage((first.stderr || first.stdout || 'pytest failed during collection').trim().slice(0, 500));
-              folderLeaves.forEach((item) => run.errored(item, msg));
-            }
+            reportPytestResults(first.stdout, first.stderr, first.code);
           }
 
           if (mode === 'coverage') {
@@ -445,7 +465,9 @@ export function registerTesting(workspace: Workspace): Testing {
                 const uri = localFile(file, folder);
                 if (!uri) continue;
                 const details = [...lines].map(([line, hits]) => new vscode.StatementCoverage(hits, new vscode.Position(Math.max(0, line - 1), 0)));
-                run.addCoverage(vscode.FileCoverage.fromDetails(uri, details));
+                const fc = vscode.FileCoverage.fromDetails(uri, details);
+                coverageDetails.set(fc, details);
+                run.addCoverage(fc);
               }
             }
           }
@@ -463,7 +485,8 @@ export function registerTesting(workspace: Workspace): Testing {
 
   controller.createRunProfile('Run', vscode.TestRunProfileKind.Run, (req, tok) => runHandler(req, tok, 'run'), true);
   controller.createRunProfile('Debug', vscode.TestRunProfileKind.Debug, (req, tok) => runHandler(req, tok, 'debug'), false);
-  controller.createRunProfile('Coverage', vscode.TestRunProfileKind.Coverage, (req, tok) => runHandler(req, tok, 'coverage'), false);
+  const coverageProfile = controller.createRunProfile('Coverage', vscode.TestRunProfileKind.Coverage, (req, tok) => runHandler(req, tok, 'coverage'), false);
+  coverageProfile.loadDetailedCoverage = (_run, fc) => Promise.resolve(coverageDetails.get(fc) ?? []);
   controller.createRunProfile('Profile', vscode.TestRunProfileKind.Run, (req, tok) => runHandler(req, tok, 'profile'), false);
 
   return {

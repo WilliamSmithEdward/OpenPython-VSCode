@@ -27,6 +27,8 @@
   "Enter interpreter path...": "Enter interpreter path...",
   "Environment": "Environment",
   "Exceptions:": "Exceptions:",
+  "External formatter failed: {0}": "External formatter failed: {0}",
+  "Failed to start Python profiler: {0}": "Failed to start Python profiler: {0}",
   "Failed to update setting: {0}": "Failed to update setting: {0}",
   "Fix All OpenPython Issues": "Fix All OpenPython Issues",
   "Focuses the Testing view.": "Focuses the Testing view.",

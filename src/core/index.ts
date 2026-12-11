@@ -400,6 +400,13 @@ export class Index {
           }
         }
       }
+      for (const star of file.starImports) {
+        const targetMod = this.resolveImportModule(file, star.module, star.level);
+        const resolved = this.moduleMember(targetMod, first);
+        if (resolved) {
+          return rest.length > 0 ? `${resolved.fqn}.${rest.join('.')}` : resolved.fqn;
+        }
+      }
     }
     // Builtins fallback
     const builtinFqn = `builtins.${name}`;

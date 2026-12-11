@@ -1061,3 +1061,97 @@ describe('pass-9 bug & perf regressions', () => {
     expect(index.member('a.Sub', 'missing')).toBeUndefined();
   });
 });
+
+describe('pass-10 bug & perf regressions', () => {
+  it('outgoingCalls finds calls inside class methods while still skipping nested functions', () => {
+    const src = [
+      'def helper():',
+      '    pass',
+      'class Svc:',
+      '    def run(self):',
+      '        def inner():',
+      '            helper()',
+      '        helper()',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const runSym = doc.info.symbolsByName.get('Svc')!.members!.find((m) => m.name === 'run')!;
+    const calls = service.outgoingCalls(doc, runSym);
+    expect(calls.length).toBe(1);
+    expect(calls[0].callee.name).toBe('helper');
+  });
+
+  it('resolves function header annotations, defaults, and return types in the enclosing scope', () => {
+    const src = [
+      'class date:',
+      '    @staticmethod',
+      '    def today(): ...',
+      'def f(date: date = date.today()) -> date:',
+      '    return date',
+      'def outer(x: int):',
+      '    def inner(x=x):',
+      '        return x',
+      '    return inner',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///a.py': src });
+    const doc = docs.get('file:///a.py')!;
+    const annOff = src.indexOf(': date') + 2;
+    const defOff = src.indexOf('= date.today') + 2;
+    const retOff = src.indexOf('-> date') + 3;
+    const bodyOff = src.indexOf('return date') + 7;
+    expect(service.resolve(doc, annOff)?.syms[0]?.fqn).toBe('a.date');
+    expect(service.resolve(doc, defOff)?.syms[0]?.fqn).toBe('a.date');
+    expect(service.resolve(doc, retOff)?.syms[0]?.fqn).toBe('a.date');
+    expect(service.resolve(doc, bodyOff)?.local?.name).toBe('date');
+
+    const outerParamOff = src.indexOf('x: int');
+    const innerDefaultRhsOff = src.indexOf('x=x') + 2;
+    expect(service.resolve(doc, innerDefaultRhsOff)?.local?.start).toBe(outerParamOff);
+  });
+
+  it('qualifies dotted cross-module return types like m.User', () => {
+    const { docs, service } = makeEnv({
+      'file:///models.py': 'class User:\n    def greet(self) -> str: ...\n',
+      'file:///repo.py': 'import models as m\ndef get_user() -> m.User: ...\n',
+      'file:///app.py': 'from repo import get_user\ndef show():\n    u = get_user()\n    return u.greet()\n',
+    });
+    const appDoc = docs.get('file:///app.py')!;
+    expect(service.resolve(appDoc, appDoc.src.indexOf('greet()'))?.syms[0]?.fqn).toBe('models.User.greet');
+  });
+
+  it('resolveClassName follows star imports for attributes and inheritance', () => {
+    const { docs, index, service } = makeEnv({
+      'file:///models.py': 'class User:\n    def greet(self) -> str: ...\n',
+      'file:///app.py': 'from models import *\nclass Admin(User):\n    pass\nu: User\nu.greet()\n',
+    });
+    const appDoc = docs.get('file:///app.py')!;
+    expect(service.resolve(appDoc, appDoc.src.indexOf('greet()'))?.syms[0]?.fqn).toBe('models.User.greet');
+    expect(index.hierarchy('app.Admin').map((s) => s.fqn)).toEqual(['app.Admin', 'models.User']);
+  });
+
+  it('resolveAttribute follows re-exported module aliases and complete works on unindexed docs', () => {
+    const { docs, index, service } = makeEnv({
+      'file:///other.py': 'def foo() -> int:\n    return 1\n',
+      'file:///pkg/__init__.py': 'import other as alias\n',
+      'file:///main.py': 'import pkg\npkg.alias.foo()\n',
+    });
+    const mainDoc = docs.get('file:///main.py')!;
+    expect(service.resolve(mainDoc, mainDoc.src.indexOf('foo()'))?.syms[0]?.fqn).toBe('other.foo');
+
+    const unindexedSrc = 'class LocalOnly:\n    def ping(self): ...\ndef f(u: LocalOnly):\n    u.\n';
+    const unindexedDoc = openDoc('untitled:Untitled-1', unindexedSrc, 'untitled', false);
+    const comps = new Service(index).complete(unindexedDoc, unindexedSrc.indexOf('u.') + 2);
+    expect(comps.map((c) => c.label)).toContain('ping');
+  });
+
+  it('folds handles long single-line generated dicts in linear time', () => {
+    const items = Array.from({ length: 5000 }, (_, i) => `{"k${i}": "${i}"}`).join(', ');
+    const src = `DATA = [${items}]\n`;
+    const doc = openDoc('file:///gen.py', src, 'gen', false);
+    const t0 = performance.now();
+    expect(folds(doc)).toEqual([]);
+    expect(performance.now() - t0).toBeLessThan(200);
+  });
+});
