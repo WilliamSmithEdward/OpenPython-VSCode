@@ -122,9 +122,12 @@ export function registerTesting(workspace: Workspace): Testing {
     }, SYNC_DELAY_MS));
   });
 
-  const collectLeaves = (items: readonly vscode.TestItem[]): vscode.TestItem[] => {
+  const collectLeaves = (items: readonly vscode.TestItem[], excluded: ReadonlySet<string>): vscode.TestItem[] => {
     const out: vscode.TestItem[] = [];
     const visit = (item: vscode.TestItem): void => {
+      if (excluded.has(item.id)) {
+        return;
+      }
       if (item.children.size === 0) {
         out.push(item);
       } else {
@@ -152,7 +155,7 @@ export function registerTesting(workspace: Workspace): Testing {
         if (!excluded.has(i.id)) roots.push(i);
       });
     }
-    const leaves = collectLeaves(roots).filter((item) => !excluded.has(item.id));
+    const leaves = collectLeaves(roots, excluded);
     leaves.forEach((item) => run.enqueued(item));
 
     const byFolder = new Map<vscode.WorkspaceFolder, vscode.TestItem[]>();
@@ -225,14 +228,22 @@ export function registerTesting(workspace: Workspace): Testing {
             const cancel = token.onCancellationRequested(() => child.kill());
             child.on('close', () => {
               cancel.dispose();
+              const outUri = vscode.Uri.file(outFile);
               if (token.isCancellationRequested) {
+                void Promise.resolve(vscode.workspace.fs.delete(outUri)).catch(() => undefined);
                 resolve();
                 return;
               }
-              void vscode.commands.executeCommand('openpython.openProfile', vscode.Uri.file(outFile)).then(() => resolve(), () => resolve());
+              void Promise.resolve(vscode.commands.executeCommand('openpython.openProfile', outUri))
+                .then(() => undefined, () => undefined)
+                .finally(() => {
+                  void Promise.resolve(vscode.workspace.fs.delete(outUri)).catch(() => undefined);
+                  resolve();
+                });
             });
             child.on('error', () => {
               cancel.dispose();
+              void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
               resolve();
             });
           });

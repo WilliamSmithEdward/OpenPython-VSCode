@@ -52,6 +52,7 @@ export function format(src: string): Edit[] | undefined {
   let parenDepth = 0;
   let prev: Token | undefined;
   let prevOnSameLine = false;
+  let prevPrevOnSameLine = false;
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -64,7 +65,8 @@ export function format(src: string): Edit[] | undefined {
       // Only adjust single-line horizontal gaps with no comments.
       if (sameLineWithPrev && !gap.includes('#') && !gap.includes('\\')) {
         const prevPrev = prevOnSameLine ? tokens[i - 2] : undefined;
-        const wanted = spaceBetween(prev, tok, prevPrev, depthBefore);
+        const prevPrevPrev = prevOnSameLine && prevPrevOnSameLine ? tokens[i - 3] : undefined;
+        const wanted = spaceBetween(prev, tok, prevPrev, prevPrevPrev, depthBefore);
         if (wanted !== undefined && gap !== wanted) {
           edits.push({ start: prev.end, end: tok.start, text: wanted });
         }
@@ -78,6 +80,7 @@ export function format(src: string): Edit[] | undefined {
     }
 
     prev = tok;
+    prevPrevOnSameLine = prevOnSameLine;
     prevOnSameLine = sameLineWithPrev;
   }
 
@@ -172,7 +175,7 @@ export function format(src: string): Edit[] | undefined {
   return [{ start: 0, end: src.length, text: finalSrc }];
 }
 
-function spaceBetween(prev: Token, curr: Token, prevPrev: Token | undefined, parenDepth: number): string | undefined {
+function spaceBetween(prev: Token, curr: Token, prevPrev: Token | undefined, prevPrevPrev: Token | undefined, parenDepth: number): string | undefined {
   // Never add space after `(`, `[`, `{` or before `)`, `]`, `}`, `,`, `;`, `.`.
   if (prev.kind === 'OP' && (prev.value === '(' || prev.value === '[' || prev.value === '{')) {
     return '';
@@ -212,7 +215,7 @@ function spaceBetween(prev: Token, curr: Token, prevPrev: Token | undefined, par
     ));
   const isUnaryCurr = (isUnaryOp(curr.value) && isUnaryPrefix(prev, prevPrev))
     || (curr.value === '*' && prev.kind === 'OP' && (prev.value === '(' || prev.value === '[' || prev.value === '{' || prev.value === ','));
-  const isUnaryPrev = (isUnaryOp(prev.value) && (!prevPrev || isUnaryPrefix(prevPrev, undefined)))
+  const isUnaryPrev = (isUnaryOp(prev.value) && (!prevPrev || isUnaryPrefix(prevPrev, prevPrevPrev)))
     || (prev.value === '@' && !prevPrev);
 
   if (!isUnaryCurr && curr.kind === 'OP' && BINARY_SPACED.has(curr.value)) {

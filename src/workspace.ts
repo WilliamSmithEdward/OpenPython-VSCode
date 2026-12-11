@@ -3,7 +3,7 @@
  * active virtual environment site-packages, and open unsaved editors.
  */
 import { access, readdir, readFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import type { Span } from './core/ast';
 import { globToRegExp, matchesAny } from './core/glob';
@@ -372,7 +372,7 @@ export class Workspace implements vscode.Disposable {
     this.reads.set(key, read);
     try {
       const bytes = await this.bytes(uri);
-      if (this.reads.get(key) !== read) {
+      if (this.reads.get(key) !== read || this.open.has(key)) {
         return;
       }
       if (bytes.length > maxSize) {
@@ -413,8 +413,9 @@ export class Workspace implements vscode.Disposable {
     const bases: string[] = [];
     const configured = vscode.workspace.getConfiguration('openpython.python', folder).get<string>('executable', '').trim();
     if (configured) {
-      const binDir = dirname(configured);
-      bases.push(dirname(binDir));
+      const exePath = resolve(folder.uri.fsPath, configured);
+      const binDir = dirname(exePath);
+      bases.push(binDir, dirname(binDir));
     }
     for (const venvName of ['.venv', 'venv', 'env']) {
       bases.push(join(folder.uri.fsPath, venvName));

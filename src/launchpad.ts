@@ -339,13 +339,20 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     if (!chosen) {
       return;
     }
+    const updateExecutable = async (value: string | undefined): Promise<void> => {
+      const cfg = vscode.workspace.getConfiguration('openpython.python', folder?.uri);
+      const target = folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global;
+      try {
+        await cfg.update('executable', value, target);
+      } catch {
+        if (folder) {
+          await cfg.update('executable', value, vscode.ConfigurationTarget.Workspace);
+        }
+      }
+    };
     if (chosen.action === 'reset') {
       resolvedInterpreters.clear();
-      await vscode.workspace.getConfiguration('openpython.python', folder?.uri).update(
-        'executable',
-        undefined,
-        folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global,
-      );
+      await updateExecutable(undefined);
       await refreshStatus();
       return;
     }
@@ -362,11 +369,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       }
     }
     resolvedInterpreters.clear();
-    await vscode.workspace.getConfiguration('openpython.python', folder?.uri).update(
-      'executable',
-      executable,
-      folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Global,
-    );
+    await updateExecutable(executable);
     await refreshStatus();
   };
 

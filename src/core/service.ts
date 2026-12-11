@@ -81,6 +81,26 @@ function splitTopLevel(s: string, sep: string): string[] {
   return parts;
 }
 
+/** Splits `name[args]` only when the trailing `]` matches the first `[`. */
+function matchGeneric(s: string): { head: string; inner: string } | undefined {
+  const open = s.indexOf('[');
+  if (open < 0 || !s.endsWith(']')) {
+    return undefined;
+  }
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    if (s[i] === '[') depth++;
+    else if (s[i] === ']') {
+      depth--;
+      if (depth === 0) {
+        if (i !== s.length - 1) return undefined;
+        return { head: s.slice(0, open).trim(), inner: s.slice(open + 1, -1) };
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
  * Unwraps common type wrappers (`Optional[T]`, `Union[T, None]`, `Annotated[T, ...]`,
  * `Final[T]`, `ClassVar[T]`) and skips `None` in unions (`None | T`) to find the primary class name.
@@ -88,18 +108,18 @@ function splitTopLevel(s: string, sep: string): string[] {
 export function unwrapTypeName(raw: string): string {
   let s = raw.trim();
   for (let depth = 0; depth < 6; depth++) {
-    const wrapped = /^(?:typing\.)?(?:Optional|Union|Annotated|Final|ClassVar)\[(.+)\]$/.exec(s);
-    if (wrapped) {
-      const args = splitTopLevel(wrapped[1], ',').map((p) => p.trim()).filter((p) => p && p !== 'None');
-      if (args.length > 0) {
-        s = args[0];
-        continue;
-      }
-    }
     const unionParts = splitTopLevel(s, '|').map((p) => p.trim()).filter((p) => p && p !== 'None');
     if (unionParts.length > 0 && unionParts[0] !== s) {
       s = unionParts[0];
       continue;
+    }
+    const gen = matchGeneric(s);
+    if (gen && /^(?:typing\.)?(?:Optional|Union|Annotated|Final|ClassVar)$/.test(gen.head)) {
+      const args = splitTopLevel(gen.inner, ',').map((p) => p.trim()).filter((p) => p && p !== 'None');
+      if (args.length > 0) {
+        s = args[0];
+        continue;
+      }
     }
     break;
   }
@@ -115,11 +135,14 @@ function shortenType(raw: string): string {
 /** Extracts element/value type argument from generic container types like `list[T]` or `dict[K, V]`. */
 function containerElementType(rawType: string | undefined, forSubscript: boolean): string | undefined {
   if (!rawType) return undefined;
-  const s = rawType.trim();
-  const m = /^(?:typing\.|collections\.abc\.)?(list|List|set|Set|frozenset|FrozenSet|tuple|Tuple|Sequence|MutableSequence|Iterable|Iterator|Collection|dict|Dict|Mapping|MutableMapping)\[(.+)\]$/.exec(s);
-  if (!m) return undefined;
-  const base = m[1].toLowerCase();
-  const args = splitTopLevel(m[2], ',').map((a) => a.trim()).filter(Boolean);
+  const parts = splitTopLevel(rawType.trim(), '|').map((p) => p.trim()).filter((p) => p && p !== 'None');
+  const s = parts[0] ?? rawType.trim();
+  const gen = matchGeneric(s);
+  if (!gen) return undefined;
+  const headMatch = /^(?:typing\.|collections\.abc\.)?(list|List|set|Set|frozenset|FrozenSet|tuple|Tuple|Sequence|MutableSequence|Iterable|Iterator|Collection|dict|Dict|Mapping|MutableMapping)$/.exec(gen.head);
+  if (!headMatch) return undefined;
+  const base = headMatch[1].toLowerCase();
+  const args = splitTopLevel(gen.inner, ',').map((a) => a.trim()).filter(Boolean);
   if (args.length === 0) return undefined;
   if (base === 'dict' || base === 'mapping' || base === 'mutablemapping') {
     return forSubscript ? args[1] : args[0];
@@ -301,42 +324,56 @@ export class Service {
     return { fn: fns[fns.length - 1], fns, cls };
   }
 
-  /** Computes and caches full-function locals once per `FunctionDef` for file-wide walks. */
+  /** Computes and caches full-function locals once per `FunctionDef`, overlaying path-local lambda/comprehension scopes. */
   private cachedLocals(
     doc: Doc,
     path: readonly Node[],
     cache: Map<FunctionDef, Map<string, LocalBinding>>,
   ): { fn?: FunctionDef; cls?: ClassDef; locals?: Map<string, LocalBinding> } {
-    const { fn, fns, cls } = this.enclosing(path);
-    if (!fn) {
-      return { cls };
+    const { fn, cls } = this.enclosing(path);
+    let base: Map<string, LocalBinding> | undefined;
+    if (fn) {
+      base = cache.get(fn);
+      if (!base) {
+        base = this.functionChainLocals(doc, path, fn.end);
+        cache.set(fn, base);
+      }
     }
-    let locals = cache.get(fn);
-    if (!locals) {
-      locals = this.localsForPath(doc, fns, cls, path, fn.end);
-      cache.set(fn, locals);
+    const hasExprScope = path.some((n) => n.kind === 'Lambda' || n.kind === 'Comprehension');
+    if (!hasExprScope) {
+      return { fn, cls, locals: base };
     }
-    return { fn, cls, locals };
+    const overlaid = new Map<string, LocalBinding>(base);
+    this.overlayPathExprScopes(doc, path, overlaid);
+    return { fn, cls, locals: overlaid };
   }
 
-  /** Collects locals across enclosing functions (for closures) plus lambda/comprehension targets on `path`. */
-  private localsForPath(
-    doc: Doc,
-    fns: readonly FunctionDef[],
-    cls: ClassDef | undefined,
-    path: readonly Node[],
-    offset: number,
-  ): Map<string, LocalBinding> {
+  /** Collects locals across enclosing functions on `path`, binding each method to its immediate enclosing `ClassDef`. */
+  private functionChainLocals(doc: Doc, path: readonly Node[], offset: number): Map<string, LocalBinding> {
     const locals = new Map<string, LocalBinding>();
-    for (let fi = 0; fi < fns.length; fi++) {
-      const fn = fns[fi];
-      const isInnermost = fi === fns.length - 1;
-      const fnCls = fi === 0 ? cls : undefined;
-      const scoped = this.localsIn(doc, fn, fnCls, isInnermost ? offset : fn.end, locals);
+    const fnEntries: { fn: FunctionDef; cls?: ClassDef }[] = [];
+    let activeCls: ClassDef | undefined;
+    for (const n of path) {
+      if (n.kind === 'ClassDef') {
+        activeCls = n;
+      } else if (n.kind === 'FunctionDef') {
+        fnEntries.push({ fn: n, cls: activeCls });
+        activeCls = undefined;
+      }
+    }
+    for (let fi = 0; fi < fnEntries.length; fi++) {
+      const { fn, cls } = fnEntries[fi];
+      const isInnermost = fi === fnEntries.length - 1;
+      const scoped = this.localsIn(doc, fn, cls, isInnermost ? offset : fn.end, locals);
       for (const [k, v] of scoped) {
         locals.set(k, v);
       }
     }
+    return locals;
+  }
+
+  /** Overlays `Lambda` parameters and `Comprehension` loop targets along `path` into `locals`. */
+  private overlayPathExprScopes(doc: Doc, path: readonly Node[], locals: Map<string, LocalBinding>): void {
     for (const n of path) {
       if (n.kind === 'Lambda') {
         for (const p of n.params) {
@@ -360,6 +397,18 @@ export class Service {
         }
       }
     }
+  }
+
+  /** Collects locals across enclosing functions (for closures) plus lambda/comprehension targets on `path`. */
+  private localsForPath(
+    doc: Doc,
+    _fns: readonly FunctionDef[],
+    _cls: ClassDef | undefined,
+    path: readonly Node[],
+    offset: number,
+  ): Map<string, LocalBinding> {
+    const locals = this.functionChainLocals(doc, path, offset);
+    this.overlayPathExprScopes(doc, path, locals);
     return locals;
   }
 
@@ -1045,8 +1094,10 @@ export class Service {
     if (!call) {
       return undefined;
     }
-    const { fn, cls } = this.enclosing(path);
-    const locals = fn ? this.localsIn(doc, fn, cls, offset) : undefined;
+    const { fns, cls } = this.enclosing(path);
+    const locals = fns.length > 0 || path.some((n) => n.kind === 'Lambda' || n.kind === 'Comprehension')
+      ? this.localsForPath(doc, fns, cls, path, offset)
+      : undefined;
     const calleeSym = this.resolveExpr(doc, call.callee, path, locals)?.syms[0];
     if (!calleeSym) {
       return undefined;
