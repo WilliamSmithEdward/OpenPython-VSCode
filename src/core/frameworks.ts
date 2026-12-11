@@ -84,7 +84,9 @@ export function djangoFieldType(value: Expr | undefined, src: string): string | 
     const strModel = stringLiteralValue(firstArg);
     return strModel ? strModel.split('.').pop() : 'object';
   }
-  return DJANGO_FIELD_TYPES[fieldName];
+  return Object.prototype.hasOwnProperty.call(DJANGO_FIELD_TYPES, fieldName)
+    ? DJANGO_FIELD_TYPES[fieldName]
+    : undefined;
 }
 
 /** Returns true if a class definition inherits from a Django `Model` base. */

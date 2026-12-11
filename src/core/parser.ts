@@ -31,9 +31,13 @@ export interface ParseResult {
 }
 
 export function parse(src: string): ParseResult {
+  return parseInternal(src, 0);
+}
+
+function parseInternal(src: string, initialDepth: number): ParseResult {
   const { tokens, comments, errors } = lex(src);
   let idx = 0;
-  let depth = 0;
+  let depth = initialDepth;
   let tooDeep = false;
 
   const peek = (offset = 0): Token => tokens[Math.min(idx + offset, tokens.length - 1)];
@@ -277,8 +281,11 @@ export function parse(src: string): ParseResult {
     }
     const quote = raw[i];
     const triple = raw[i + 1] === quote && raw[i + 2] === quote;
-    const endLimit = raw.length - (triple ? 3 : 1);
-    i += triple ? 3 : 1;
+    const delim = triple ? quote.repeat(3) : quote;
+    const contentStart = i + delim.length;
+    const closed = raw.length >= contentStart + delim.length && raw.endsWith(delim);
+    const endLimit = closed ? raw.length - delim.length : raw.length;
+    i = contentStart;
 
     while (i < endLimit) {
       const ch = raw[i];
@@ -363,6 +370,9 @@ export function parse(src: string): ParseResult {
           j++;
         }
 
+        if (braceDepth > 0) {
+          exprEnd = foundColonOrConv >= 0 ? foundColonOrConv : j;
+        }
         let inner = raw.slice(exprStart, exprEnd);
         // Handle Python 3.8+ f-string debug specifier `f"{x=}"`.
         const eqMatch = /=\s*$/.exec(inner);
@@ -372,7 +382,7 @@ export function parse(src: string): ParseResult {
         const trimmed = inner.trim();
         if (trimmed.length > 0 && depth < MAX_DEPTH - 5) {
           const leadSpaces = inner.length - inner.trimStart().length;
-          const sub = parse(trimmed);
+          const sub = parseInternal(trimmed, depth + 1);
           const offset = baseStart + exprStart + leadSpaces;
           const shift = (n: unknown): void => {
             if (!n || typeof n !== 'object') {

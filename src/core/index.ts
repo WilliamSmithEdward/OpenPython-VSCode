@@ -20,6 +20,8 @@ export class Index {
   private readonly memberCache = new Map<string, Sym[]>();
   /** Cached subtype list per parent class FQN. */
   private children?: Map<string, Sym[]>;
+  /** Cached top-level symbols with pre-lowercased names for fast completion search. */
+  private topLevelCache?: { sym: Sym; nameL: string; fqnL: string }[];
   /** Framework keys (routes, Django URL names, template renders) by `kind:name`. */
   private readonly keyTable = new Map<string, { uri: string; use: FrameworkKeyUse }[]>();
   /** Registered `@pytest.fixture` functions by fixture name. */
@@ -57,6 +59,7 @@ export class Index {
     this.delete(info.uri);
     this.memberCache.clear();
     this.children = undefined;
+    this.topLevelCache = undefined;
     this.files.set(info.uri, info);
 
     if (info.moduleName) {
@@ -125,6 +128,7 @@ export class Index {
     this.files.delete(uri);
     this.memberCache.clear();
     this.children = undefined;
+    this.topLevelCache = undefined;
 
     if (info.moduleName) {
       const rest = this.modules.get(info.moduleName)?.filter((f) => f.uri !== uri);
@@ -202,6 +206,7 @@ export class Index {
     this.deprecatedCounts.clear();
     this.memberCache.clear();
     this.children = undefined;
+    this.topLevelCache = undefined;
     for (const info of kept) {
       this.set(info);
     }
@@ -446,28 +451,30 @@ export class Index {
   /** Fuzzy camelCase, dotted-qualified, and substring workspace symbol search. */
   searchSymbols(query: string, limit = 100, topLevelOnly = false): Sym[] {
     const q = query.trim();
-    const visit = (cb: (sym: Sym) => boolean): void => {
-      if (topLevelOnly) {
+    const getTopLevel = (): { sym: Sym; nameL: string; fqnL: string }[] => {
+      if (!this.topLevelCache) {
+        const list: { sym: Sym; nameL: string; fqnL: string }[] = [];
         const seenFqn = new Set<string>();
         for (const file of this.files.values()) {
           for (const sym of file.symbols) {
             if (sym.container || seenFqn.has(sym.fqn)) continue;
             seenFqn.add(sym.fqn);
-            if (!cb(sym)) return;
+            list.push({ sym, nameL: sym.name.toLowerCase(), fqnL: sym.fqn.toLowerCase() });
           }
         }
-      } else {
-        for (const syms of this.byFqn.values()) {
-          if (!cb(syms[0])) return;
-        }
+        this.topLevelCache = list;
       }
+      return this.topLevelCache;
     };
     if (!q) {
+      if (topLevelOnly) {
+        return getTopLevel().slice(0, limit).map((e) => e.sym);
+      }
       const out: Sym[] = [];
-      visit((sym) => {
-        out.push(sym);
-        return out.length < limit;
-      });
+      for (const syms of this.byFqn.values()) {
+        out.push(syms[0]);
+        if (out.length >= limit) break;
+      }
       return out;
     }
     const lower = q.toLowerCase();
@@ -480,16 +487,28 @@ export class Index {
     };
     const exact: Sym[] = [];
     const fuzzy: Sym[] = [];
-    visit((sym) => {
-      const nameL = sym.name.toLowerCase();
-      const fqnL = sym.fqn.toLowerCase();
-      if (nameL.includes(lower) || fqnL.includes(lower)) {
-        exact.push(sym);
-      } else if (isSubseq(lower, nameL) || isSubseq(lower, fqnL)) {
-        fuzzy.push(sym);
+    if (topLevelOnly) {
+      for (const entry of getTopLevel()) {
+        if (entry.nameL.includes(lower) || entry.fqnL.includes(lower)) {
+          exact.push(entry.sym);
+          if (exact.length >= limit) break;
+        } else if (fuzzy.length < limit && (isSubseq(lower, entry.nameL) || isSubseq(lower, entry.fqnL))) {
+          fuzzy.push(entry.sym);
+        }
       }
-      return exact.length < limit;
-    });
+    } else {
+      for (const syms of this.byFqn.values()) {
+        const sym = syms[0];
+        const nameL = sym.name.toLowerCase();
+        const fqnL = sym.fqn.toLowerCase();
+        if (nameL.includes(lower) || fqnL.includes(lower)) {
+          exact.push(sym);
+          if (exact.length >= limit) break;
+        } else if (fuzzy.length < limit && (isSubseq(lower, nameL) || isSubseq(lower, fqnL))) {
+          fuzzy.push(sym);
+        }
+      }
+    }
     return [...exact, ...fuzzy].slice(0, limit);
   }
 }

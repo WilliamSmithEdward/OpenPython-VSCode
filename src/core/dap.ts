@@ -105,7 +105,7 @@ class _OpenPythonDebugger(bdb.Bdb):
 
     def _serialize_mapping(self, mapping, filter_dunders=False):
         out = []
-        items = itertools.islice(mapping.items(), 100) if isinstance(mapping, dict) else enumerate(itertools.islice(mapping, 100))
+        items = itertools.islice(mapping.items(), 100) if hasattr(mapping, "items") else enumerate(itertools.islice(mapping, 100))
         for k, v in items:
             ks = str(k)
             if filter_dunders and ks.startswith("__") and ks.endswith("__"):

@@ -485,7 +485,15 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
 
   const codeLensEmitter = new vscode.EventEmitter<void>();
   let lensIndexGen = 0;
+  let lensRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   const lensRefCache = new Map<string, { key: string; promise: Promise<Map<string, vscode.Location[]>> }>();
+
+  const invalidateLenses = (): void => {
+    lensIndexGen++;
+    lensRefCache.clear();
+    clearTimeout(lensRefreshTimer);
+    lensRefreshTimer = setTimeout(() => codeLensEmitter.fire(), DIAGNOSTIC_DELAY_MS);
+  };
 
   const lensReferencesForDoc = (
     document: vscode.TextDocument,
@@ -498,8 +506,10 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       return cached.promise;
     }
     const syms: Sym[] = [];
+    const seenFqn = new Set<string>();
     const collect = (sym: Sym): void => {
-      if (sym.kind === 'class' || sym.kind === 'function' || sym.kind === 'method') {
+      if ((sym.kind === 'class' || sym.kind === 'function' || sym.kind === 'method') && !seenFqn.has(sym.fqn)) {
+        seenFqn.add(sym.fqn);
         syms.push(sym);
       }
       sym.members?.forEach(collect);
@@ -543,7 +553,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     diagnostics,
     pyVersionWatcher,
     codeLensEmitter,
-    { dispose: () => { timers.forEach((t) => clearTimeout(t)); clearTimeout(wsCheckTimer); wsCheckGen++; lensRefCache.clear(); } },
+    { dispose: () => { timers.forEach((t) => clearTimeout(t)); clearTimeout(wsCheckTimer); clearTimeout(lensRefreshTimer); wsCheckGen++; lensRefCache.clear(); } },
     workspace.onDidChange(() => {
       lensIndexGen++;
       lensRefCache.clear();
@@ -603,7 +613,17 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       }
     }),
     vscode.workspace.onDidOpenTextDocument((doc) => void checkDocument(doc)),
-    vscode.workspace.onDidChangeTextDocument((event) => scheduleCheck(event.document)),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      scheduleCheck(event.document);
+      if (event.document.languageId === 'python') {
+        invalidateLenses();
+      }
+    }),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (doc.languageId === 'python') {
+        invalidateLenses();
+      }
+    }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       const key = doc.uri.toString();
       clearTimeout(timers.get(key));
@@ -1241,13 +1261,15 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
             if (engine !== 'openpython') {
               const textDoc = await vscode.workspace.openTextDocument(uri);
               const extEdits = await tools.format(textDoc, token);
-              if (extEdits && extEdits.length > 0) {
-                for (const e of extEdits) {
-                  edit.replace(uri, e.range, e.newText);
+              if (extEdits !== undefined) {
+                if (extEdits.length > 0) {
+                  for (const e of extEdits) {
+                    edit.replace(uri, e.range, e.newText);
+                  }
+                  count++;
                 }
-                count++;
+                continue;
               }
-              continue;
             }
             const doc = await workspace.docAt(uri.toString());
             if (!doc || doc.errors.length > 0) continue;
@@ -1297,14 +1319,40 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         if (doc.errors.length > 0) {
           return [];
         }
-        const slice = document.getText(range);
-        const edits = builtinFormat(slice);
+        // Format the full document so paren depth and multiline-string context are preserved,
+        // then emit edits only for the lines overlapping `range`.
+        const edits = builtinFormat(doc.src);
         if (!edits || edits.length === 0) {
           return [];
         }
-        const hadTrailingNewline = /\r?\n$/.test(slice);
-        const text = hadTrailingNewline ? edits[0].text : edits[0].text.replace(/\r?\n$/, '');
-        return text === slice ? [] : [vscode.TextEdit.replace(range, text)];
+        const eol = doc.src.includes('\r\n') ? '\r\n' : '\n';
+        const origLines = doc.src.split(/\r\n|\n/);
+        const fmtLines = edits[0].text.split(/\r\n|\n/);
+        const startLine = range.start.line;
+        const endLine = range.end.character === 0 && range.end.line > range.start.line ? range.end.line - 1 : range.end.line;
+        const outEdits: vscode.TextEdit[] = [];
+        let fi = 0;
+        for (let oi = 0; oi < origLines.length && oi <= endLine; oi++) {
+          const origTrimmed = origLines[oi].replace(/[ \t]+$/, '');
+          let mapped: string;
+          if (origTrimmed === '') {
+            if (fi < fmtLines.length && fmtLines[fi] === '') {
+              mapped = fmtLines[fi++];
+            } else {
+              mapped = '';
+            }
+          } else {
+            while (fi < fmtLines.length && fmtLines[fi] === '') {
+              fi++;
+            }
+            mapped = fi < fmtLines.length ? fmtLines[fi++] : origLines[oi];
+          }
+          if (oi >= startLine && mapped !== origLines[oi]) {
+            outEdits.push(vscode.TextEdit.replace(document.lineAt(oi).range, mapped));
+          }
+        }
+        void eol;
+        return outEdits;
       },
     }),
 

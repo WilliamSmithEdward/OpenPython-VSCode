@@ -655,6 +655,8 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
       toastTimer = setTimeout(() => el.classList.remove('show'), 1200);
     }
 
+    const inputTimers = new Map();
+
     function updateSetting(key, value) {
       state.values[key] = value;
       vscode.postMessage({ type: 'update', scope, key, value });
@@ -773,14 +775,14 @@ function buildHtml(nonce: string, hasWorkspace: boolean): string {
             if (item.min !== undefined) input.min = String(item.min);
             if (item.placeholder) input.placeholder = item.placeholder;
             input.value = val ?? '';
-            let t;
             input.oninput = () => {
-              clearTimeout(t);
-              t = setTimeout(() => {
+              clearTimeout(inputTimers.get(item.key));
+              inputTimers.set(item.key, setTimeout(() => {
+                inputTimers.delete(item.key);
                 const next = item.type === 'number' ? Number(input.value) : input.value;
                 if (item.type === 'number' && Number.isNaN(next)) return;
                 updateSetting(item.key, next);
-              }, 350);
+              }, 350));
             };
             ctrl.appendChild(input);
             if (item.key === 'python.executable') {

@@ -13,7 +13,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
       if (mode === 'never') {
         return;
       }
-      const moved: { oldMod: string; newMod: string; dirUri?: vscode.Uri }[] = [];
+      const moved: { oldMod: string; newMod: string; newUri: vscode.Uri; isDir: boolean }[] = [];
       for (const f of event.files) {
         const bothPy = f.oldUri.path.endsWith('.py') && f.newUri.path.endsWith('.py');
         let isDir = false;
@@ -25,7 +25,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
           const oldMod = workspace.moduleNameFor(f.oldUri);
           const newMod = workspace.moduleNameFor(f.newUri);
           if (oldMod && newMod && oldMod !== newMod) {
-            moved.push({ oldMod, newMod, dirUri: isDir ? f.newUri : undefined });
+            moved.push({ oldMod, newMod, newUri: f.newUri, isDir });
           }
         }
       }
@@ -51,12 +51,16 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
 
       const names = moved.map((m) => m.oldMod.split('.').pop()!);
       await workspace.eachMentioning(names, undefined, rewriteDoc);
-      // Also rewrite intra-package imports inside renamed directories (which may not be re-indexed yet).
+      // Also rewrite imports inside moved files and renamed directories (which may not be re-indexed yet).
       for (const m of moved) {
-        if (!m.dirUri) continue;
-        const innerFiles = await vscode.workspace.findFiles(new vscode.RelativePattern(m.dirUri, '**/*.py'));
-        for (const uri of innerFiles) {
-          const doc = await workspace.docAt(uri.toString());
+        if (m.isDir) {
+          const innerFiles = await vscode.workspace.findFiles(new vscode.RelativePattern(m.newUri, '**/*.py'));
+          for (const uri of innerFiles) {
+            const doc = await workspace.docAt(uri.toString());
+            if (doc) rewriteDoc(doc);
+          }
+        } else {
+          const doc = await workspace.docAt(m.newUri.toString());
           if (doc) rewriteDoc(doc);
         }
       }

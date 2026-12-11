@@ -3,7 +3,7 @@
  * Activity Bar Launchpad view + commands.
  */
 import { execFile } from 'node:child_process';
-import { dirname } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { discoverInterpreterCandidates, parsePythonVersionOutput, type InterpreterCandidate } from './core/interpreters';
 import { counterpartBaseName, starterTestSource } from './core/pytest';
@@ -94,13 +94,20 @@ export function discoverInterpreters(folder?: vscode.WorkspaceFolder): Interpret
   });
 }
 
+function resolveConfiguredExecutable(configured: string, folder?: vscode.WorkspaceFolder): string {
+  if (folder && !isAbsolute(configured) && (configured.includes('/') || configured.includes('\\'))) {
+    return resolve(folder.uri.fsPath, configured);
+  }
+  return configured;
+}
+
 /** Resolves the active Python executable for `scope`. */
 export function pythonExecutable(scope?: vscode.Uri): string {
+  const folder = (scope && vscode.workspace.getWorkspaceFolder(scope)) ?? activeFolder();
   const configured = vscode.workspace.getConfiguration('openpython.python', scope).get<string>('executable', '').trim();
   if (configured) {
-    return configured;
+    return resolveConfiguredExecutable(configured, folder);
   }
-  const folder = (scope && vscode.workspace.getWorkspaceFolder(scope)) ?? activeFolder();
   const cached = resolvedInterpreters.get(folder?.uri.fsPath ?? '');
   if (cached) {
     return cached;
@@ -127,8 +134,9 @@ async function resolveWorkingInterpreter(
   log: vscode.LogOutputChannel,
 ): Promise<{ executable: string; version?: string }> {
   const scope = folder?.uri;
-  const configured = vscode.workspace.getConfiguration('openpython.python', scope).get<string>('executable', '').trim();
-  if (configured) {
+  const configuredRaw = vscode.workspace.getConfiguration('openpython.python', scope).get<string>('executable', '').trim();
+  if (configuredRaw) {
+    const configured = resolveConfiguredExecutable(configuredRaw, folder);
     const version = await probePythonVersion(configured);
     if (!version) {
       log.warn(`Configured Python executable did not respond to --version: ${configured}`);

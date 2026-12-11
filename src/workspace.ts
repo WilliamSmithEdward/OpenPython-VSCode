@@ -108,24 +108,30 @@ export class Workspace implements vscode.Disposable {
       const gone = new Set(deleted);
       deleted.clear();
       for (const key of [...this.index.files.keys()]) {
-        if (within(gone, key) && !this.open.has(key)) {
+        if (!this.isExternal(key) && !this.open.has(key) && within(gone, key)) {
           this.forget(key);
           mutated = true;
         }
       }
       const uris = new Set(created);
       created.clear();
-      for (const uri of [...uris].filter((t) => !within(uris, t)).map((t) => vscode.Uri.parse(t))) {
-        const stat = await Promise.resolve(vscode.workspace.fs.stat(uri)).catch(() => undefined);
-        if (stat && stat.type & vscode.FileType.Directory) {
-          const maxSize = this.maxFileSize(uri);
-          const files = (await vscode.workspace.findFiles(new vscode.RelativePattern(uri, '**/*.{py,pyi}'), this.excludeGlob()))
-            .filter((file) => !this.open.has(file.toString()));
-          for (let i = 0; i < files.length; i += BATCH) {
-            await Promise.all(files.slice(i, i + BATCH).map((f) => this.indexFile(f, this.moduleNameFor(f), maxSize)));
-          }
-          if (files.length > 0) {
-            mutated = true;
+      const topUris = [...uris].filter((t) => !within(uris, t)).map((t) => vscode.Uri.parse(t));
+      for (let idx = 0; idx < topUris.length; idx += BATCH) {
+        const chunk = topUris.slice(idx, idx + BATCH);
+        const stats = await Promise.all(
+          chunk.map((uri) => Promise.resolve(vscode.workspace.fs.stat(uri)).then((stat) => ({ uri, stat }), () => ({ uri, stat: undefined }))),
+        );
+        for (const { uri, stat } of stats) {
+          if (stat && stat.type & vscode.FileType.Directory) {
+            const maxSize = this.maxFileSize(uri);
+            const files = (await vscode.workspace.findFiles(new vscode.RelativePattern(uri, '**/*.{py,pyi}'), this.excludeGlob()))
+              .filter((file) => !this.open.has(file.toString()));
+            for (let i = 0; i < files.length; i += BATCH) {
+              await Promise.all(files.slice(i, i + BATCH).map((f) => this.indexFile(f, this.moduleNameFor(f), maxSize)));
+            }
+            if (files.length > 0) {
+              mutated = true;
+            }
           }
         }
       }
@@ -384,7 +390,7 @@ export class Workspace implements vscode.Disposable {
       this.index.set(openDoc(key, src, moduleName, isStub).info);
       if (external) {
         this.sitePackages.add(key);
-      } else {
+      } else if (!this.stubs.has(key)) {
         this.words.set(key, wordFilter(src));
       }
     } catch (error) {

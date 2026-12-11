@@ -27,6 +27,7 @@ export function registerTesting(workspace: Workspace): Testing {
   const { index } = workspace;
   const controller = vscode.tests.createTestController('openpython', 'Python tests');
   const nodeIds = new WeakMap<vscode.TestItem, string>();
+  const dynamicParams = new WeakSet<vscode.TestItem>();
   const fileKey = (uri: vscode.Uri, folder: vscode.WorkspaceFolder): { itemId: string; rel: string } => {
     const rel = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
     const multi = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
@@ -130,9 +131,20 @@ export function registerTesting(workspace: Workspace): Testing {
       }
       if (item.children.size === 0) {
         out.push(item);
-      } else {
-        item.children.forEach(visit);
+        return;
       }
+      // If all children are dynamically created `@pytest.mark.parametrize` sub-items,
+      // clear them and run the parent function so added/removed parameters stay in sync.
+      let allDynamic = true;
+      item.children.forEach((child) => {
+        if (!dynamicParams.has(child)) allDynamic = false;
+      });
+      if (allDynamic) {
+        item.children.replace([]);
+        out.push(item);
+        return;
+      }
+      item.children.forEach(visit);
     };
     items.forEach(visit);
     return out;
@@ -301,6 +313,7 @@ export function registerTesting(workspace: Workspace): Testing {
                     item = controller.createTestItem(paramId, paramLabel, parent.uri);
                     item.range = parent.range;
                     nodeIds.set(item, res.nodeId);
+                    dynamicParams.add(item);
                     parent.children.add(item);
                   }
                 }
