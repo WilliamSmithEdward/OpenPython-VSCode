@@ -169,12 +169,11 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
 
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBar.command = 'openpython.selectInterpreter';
+  let probeSeq = 0;
 
-  const refreshStatus = async (): Promise<void> => {
-    const folder = activeFolder();
+  /** Synchronously updates the status bar and Launchpad tree without spawning Python. */
+  const renderStatusBar = (): void => {
     if (!vscode.workspace.isTrusted) {
-      activeExe = pythonExecutable(folder?.uri);
-      detectedVersion = undefined;
       const label = vscode.l10n.t('Python (untrusted)');
       statusBar.text = `$(shield) ${label}`;
       statusBar.tooltip = new vscode.MarkdownString(
@@ -186,25 +185,40 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       changed.fire();
       return;
     }
-    const resolved = await resolveWorkingInterpreter(folder, log);
-    activeExe = resolved.executable;
-    detectedVersion = resolved.version;
     const label = detectedVersion ? `Python ${detectedVersion}` : vscode.l10n.t('Python not found');
     const icon = workspace.indexing ? '$(sync~spin)' : detectedVersion ? '$(symbol-misc)' : '$(warning)';
     const indexed = workspace.indexing
       ? vscode.l10n.t('Indexing workspace...')
       : vscode.l10n.t('{0} files, {1} symbols', workspace.index.files.size, workspace.index.symbolCount);
     statusBar.text = `${icon} ${label}`;
-    const tip = new vscode.MarkdownString(
+    statusBar.tooltip = new vscode.MarkdownString(
       `**OpenPython**: ${label}\n\n`
       + `\`${activeExe}\`\n\n`
       + `${indexed}\n\n`
       + `_${vscode.l10n.t('Click to select Python interpreter')}_`,
     );
-    statusBar.tooltip = tip;
     statusBar.show();
     void vscode.commands.executeCommand('setContext', 'openpython.pythonFound', Boolean(detectedVersion));
     changed.fire();
+  };
+
+  const refreshStatus = async (): Promise<void> => {
+    const seq = ++probeSeq;
+    const folder = activeFolder();
+    if (!vscode.workspace.isTrusted) {
+      activeExe = pythonExecutable(folder?.uri);
+      detectedVersion = undefined;
+      renderStatusBar();
+      return;
+    }
+    renderStatusBar();
+    const resolved = await resolveWorkingInterpreter(folder, log);
+    if (seq !== probeSeq) {
+      return;
+    }
+    activeExe = resolved.executable;
+    detectedVersion = resolved.version;
+    renderStatusBar();
   };
 
   void refreshStatus();
@@ -379,11 +393,14 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       }
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => void refreshStatus()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      resolvedInterpreters.clear();
+      lastFolderPath = activeFolder()?.uri.fsPath;
+      void refreshStatus();
+    }),
     workspace.onDidChange(() => {
-      if (detectedVersion || !vscode.workspace.isTrusted) {
-        // Keep status bar index counts fresh without re-spawning Python on every edit.
-        changed.fire();
-      } else {
+      renderStatusBar();
+      if (!detectedVersion && vscode.workspace.isTrusted) {
         void refreshStatus();
       }
     }),
