@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.1
+
+Stability, memory-safety, and anti-freeze hardening release across the Python language engine and VS Code adapters:
+
+- **Eliminated Exponential Freezes, ReDoS, and Quadratic Scans**:
+  - Fixed `O(2^N)` freezes in chained attribute resolution and fluent `-> Self` method chains (`b.step().step()...`), and added recursion depth guards across type inference and MRO linearization.
+  - Replaced backtracking regexes with linear-time implementations in exclude glob matching (Thompson NFA supporting arbitrary `{a,b}` groups), reST `:param` docstring parsing, Cobertura XML coverage parsing, `pytest -v` output parsing, `mypy` report parsing, and Jinja template scanning.
+  - Eliminated quadratic locals map copying inside comprehension clauses, `O(U * N)` unused-import quick-fix walks, `O(D * N)` nested function re-walks in `check()`, and `O(N^2)` leading-blank-line shifts in docstring unquoting.
+- **Stack-Overflow Hardening on Deep / Generated Python Files**:
+  - Converted recursive parser and AST passes to iterative loops and worklist stacks across power/ternary/lambda/f-string parsing, `compileErrors`, `checkUnreachable`, `collectSelfAttrs`, `definitelyTerminates`, `localsIn`, and `Extract to function`, and replaced variadic `push(...items)` calls on large statement lists.
+- **Memory, Resource, `EMFILE`, and Disposal Leak Fixes**:
+  - Capped child-process and DAP output buffers, added process and DAP request timeouts, and tracked active child processes and temp files across external analyzers (`tools.ts`), Test Explorer (`testing.ts`), Profiler (`profiler.ts`), Debugger (`debugger.ts`), and interpreter probing (`launchpad.ts`) for clean termination and cleanup on dispose.
+  - Bounded concurrent file reads (`EMFILE` prevention) in workspace watcher indexing, `.dist-info/METADATA` scanning, Implementations / Type Hierarchy / Workspace Symbols / Definitions providers, and Jinja template link resolution.
+  - Debounced mass file-deletion watcher events, prevented closed documents from re-entering the open/index maps, cleared stale diagnostics and caches when workspace folders are removed, guarded async callbacks against post-dispose execution, and eliminated unhandled promise rejections.
+
 ## 1.1.0
 
 Major reliability, accuracy, and performance release across the Python language engine and VS Code adapters:
