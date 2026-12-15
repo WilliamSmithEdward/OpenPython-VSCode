@@ -41,13 +41,25 @@ export function analyzeJinja(src: string): { symbols: JinjaSymbol[]; folds: Span
   const links: JinjaLink[] = [];
   const stack: { tag: string; start: number }[] = [];
 
-  const tagRe = /\{%-?\s*(\w+)([\s\S]*?)-?%\}/g;
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(src)) !== null) {
+  // Linear indexOf scan avoids O(N^2) regex backtracking on unclosed `{%` tags.
+  let pos = 0;
+  while (pos < src.length) {
+    const start = src.indexOf('{%', pos);
+    if (start < 0) break;
+    const close = src.indexOf('%}', start + 2);
+    if (close < 0) break;
+    const end = close + 2;
+    pos = end;
+
+    let innerStart = start + 2;
+    let innerEnd = close;
+    if (innerStart < innerEnd && src[innerStart] === '-') innerStart++;
+    if (innerEnd > innerStart && src[innerEnd - 1] === '-') innerEnd--;
+    const inner = src.slice(innerStart, innerEnd);
+    const m = /^\s*(\w+)([\s\S]*)$/.exec(inner);
+    if (!m) continue;
     const tag = m[1];
     const rest = m[2];
-    const start = m.index;
-    const end = m.index + m[0].length;
 
     if (OPEN_TAGS.has(tag)) {
       stack.push({ tag, start });
@@ -72,7 +84,8 @@ export function analyzeJinja(src: string): { symbols: JinjaSymbol[]; folds: Span
     } else if (tag === 'extends' || tag === 'include') {
       const strMatch = /["']([^"']+)["']/.exec(rest);
       if (strMatch) {
-        const strStart = m.index + m[0].indexOf(strMatch[0]);
+        const tagSlice = src.slice(start, end);
+        const strStart = start + tagSlice.indexOf(strMatch[0]);
         links.push({ template: strMatch[1], start: strStart, end: strStart + strMatch[0].length });
       }
     }

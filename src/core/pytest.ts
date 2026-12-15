@@ -138,28 +138,51 @@ export function parsePytestOutput(stdout: string): PytestResult[] {
 /** Parses Cobertura XML coverage output (`coverage.xml` from `pytest --cov --cov-report=xml`). */
 export function parseCoberturaXml(xml: string): Map<string, Map<number, number>> {
   const files = new Map<string, Map<number, number>>();
-  const classRe = /<class\b[^>]*filename="([^"]+)"[^>]*?(?:\/>|>([\s\S]*?)<\/class>)/g;
+  const filenameRe = /\bfilename="([^"]+)"/;
   const lineTagRe = /<line\b([^>]*)/g;
   const numRe = /\bnumber="(\d+)"/;
   const hitsRe = /\bhits="(\d+)"/;
-  let cm: RegExpExecArray | null;
-  while ((cm = classRe.exec(xml)) !== null) {
-    const filename = cm[1];
-    const body = cm[2];
-    if (!body) continue;
-    const lines = files.get(filename) ?? new Map<number, number>();
-    let lm: RegExpExecArray | null;
-    lineTagRe.lastIndex = 0;
-    while ((lm = lineTagRe.exec(body)) !== null) {
-      const numMatch = numRe.exec(lm[1]);
-      const hitsMatch = hitsRe.exec(lm[1]);
-      if (numMatch && hitsMatch) {
-        const lineNum = Number(numMatch[1]);
-        const hits = Number(hitsMatch[1]);
-        lines.set(lineNum, Math.max(lines.get(lineNum) ?? 0, hits));
-      }
+  let pos = 0;
+  while (pos < xml.length) {
+    const start = xml.indexOf('<class', pos);
+    if (start < 0) break;
+    const afterName = xml[start + 6];
+    if (afterName && !/[\s>/]/.test(afterName)) {
+      pos = start + 6;
+      continue;
     }
-    files.set(filename, lines);
+    const tagEnd = xml.indexOf('>', start + 6);
+    if (tagEnd < 0) break;
+    if (xml[tagEnd - 1] === '/') {
+      pos = tagEnd + 1;
+      continue;
+    }
+    const closeIdx = xml.indexOf('</class>', tagEnd + 1);
+    if (closeIdx < 0) break;
+    const nextClass = xml.indexOf('<class', tagEnd + 1);
+    if (nextClass >= 0 && nextClass < closeIdx) {
+      pos = nextClass;
+      continue;
+    }
+    const fnMatch = filenameRe.exec(xml.slice(start + 6, tagEnd));
+    if (fnMatch) {
+      const filename = fnMatch[1];
+      const body = xml.slice(tagEnd + 1, closeIdx);
+      const lines = files.get(filename) ?? new Map<number, number>();
+      let lm: RegExpExecArray | null;
+      lineTagRe.lastIndex = 0;
+      while ((lm = lineTagRe.exec(body)) !== null) {
+        const numMatch = numRe.exec(lm[1]);
+        const hitsMatch = hitsRe.exec(lm[1]);
+        if (numMatch && hitsMatch) {
+          const lineNum = Number(numMatch[1]);
+          const hits = Number(hitsMatch[1]);
+          lines.set(lineNum, Math.max(lines.get(lineNum) ?? 0, hits));
+        }
+      }
+      files.set(filename, lines);
+    }
+    pos = closeIdx + 8;
   }
   return files;
 }

@@ -2,7 +2,7 @@
  * Python environment discovery, status bar, and the data-driven OpenPython
  * Activity Bar Launchpad view + commands.
  */
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { discoverInterpreterCandidates, parsePythonVersionOutput, type InterpreterCandidate } from './core/interpreters';
@@ -85,6 +85,7 @@ export function pythonFileOf(resource?: vscode.Uri): vscode.Uri | undefined {
 
 /** Cached verified working executable per workspace folder (or global key ''). */
 const resolvedInterpreters = new Map<string, string>();
+const activeProbeChildren = new Set<ChildProcess>();
 
 /** Discovers candidate Python executables in the workspace (`.venv`, `venv`, `env`) and system PATH. */
 export function discoverInterpreters(folder?: vscode.WorkspaceFolder): InterpreterCandidate[] {
@@ -121,10 +122,12 @@ export function probePythonVersion(executable: string): Promise<string | undefin
     return Promise.resolve(undefined);
   }
   return new Promise((resolve) => {
-    execFile(executable, ['--version'], { timeout: 8000, windowsHide: true }, (error, stdout, stderr) => {
+    const child = execFile(executable, ['--version'], { timeout: 8000, windowsHide: true }, (error, stdout, stderr) => {
+      activeProbeChildren.delete(child);
       const text = `${stdout}\n${stderr}`;
       resolve(error ? undefined : parsePythonVersionOutput(text));
     });
+    activeProbeChildren.add(child);
   });
 }
 
@@ -132,13 +135,14 @@ export function probePythonVersion(executable: string): Promise<string | undefin
 async function resolveWorkingInterpreter(
   folder: vscode.WorkspaceFolder | undefined,
   log: vscode.LogOutputChannel,
+  isCancelled: () => boolean,
 ): Promise<{ executable: string; version?: string }> {
   const scope = folder?.uri;
   const configuredRaw = vscode.workspace.getConfiguration('openpython.python', scope).get<string>('executable', '').trim();
   if (configuredRaw) {
     const configured = resolveConfiguredExecutable(configuredRaw, folder);
     const version = await probePythonVersion(configured);
-    if (!version) {
+    if (!version && !isCancelled()) {
       log.warn(`Configured Python executable did not respond to --version: ${configured}`);
     }
     return { executable: configured, version };
@@ -146,7 +150,13 @@ async function resolveWorkingInterpreter(
 
   const candidates = discoverInterpreters(folder);
   for (const candidate of candidates) {
+    if (isCancelled()) {
+      return { executable: candidate.executable, version: undefined };
+    }
     const version = await probePythonVersion(candidate.executable);
+    if (isCancelled()) {
+      return { executable: candidate.executable, version: undefined };
+    }
     if (version) {
       resolvedInterpreters.set(folder?.uri.fsPath ?? '', candidate.executable);
       log.debug(`Selected Python ${version} at ${candidate.executable}`);
@@ -155,7 +165,9 @@ async function resolveWorkingInterpreter(
   }
   resolvedInterpreters.delete(folder?.uri.fsPath ?? '');
   const fallback = candidates[0]?.executable ?? (process.platform === 'win32' ? 'python' : 'python3');
-  log.warn(`No working Python interpreter found (tried ${candidates.length} candidates)`);
+  if (!isCancelled()) {
+    log.warn(`No working Python interpreter found (tried ${candidates.length} candidates)`);
+  }
   return { executable: fallback, version: undefined };
 }
 
@@ -227,7 +239,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
         return;
       }
       renderStatusBar();
-      const resolved = await resolveWorkingInterpreter(folder, log);
+      const resolved = await resolveWorkingInterpreter(folder, log, () => disposed || seq !== probeSeq);
       if (disposed || seq !== probeSeq) {
         return;
       }
@@ -458,6 +470,15 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     {
       dispose: () => {
         disposed = true;
+        for (const child of activeProbeChildren) {
+          try {
+            child.kill();
+          } catch {
+            // Ignore already-exited probe processes
+          }
+        }
+        activeProbeChildren.clear();
+        resolvedInterpreters.clear();
       },
     },
     changed,

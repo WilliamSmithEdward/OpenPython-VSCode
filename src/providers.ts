@@ -235,6 +235,37 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     return doc ? new vscode.Location(vscode.Uri.parse(sym.uri), rangeOf(doc, { start: sym.nameStart, end: sym.nameEnd })) : undefined;
   };
 
+  /** Batch-loads unique URIs (max 32 concurrent) to avoid EMFILE bursts on widely subclassed bases. */
+  const loadTextsBatched = async (
+    syms: readonly Sym[],
+    token?: vscode.CancellationToken,
+  ): Promise<Map<string, Awaited<ReturnType<Workspace['textAt']>>>> => {
+    const texts = new Map<string, Awaited<ReturnType<Workspace['textAt']>>>();
+    const uniqueUris = [...new Set(syms.map((s) => s.uri))];
+    const BATCH_SIZE = 32;
+    for (let i = 0; i < uniqueUris.length; i += BATCH_SIZE) {
+      if (token?.isCancellationRequested) break;
+      await Promise.all(uniqueUris.slice(i, i + BATCH_SIZE).map(async (uri) => {
+        texts.set(uri, await workspace.textAt(uri));
+      }));
+    }
+    return texts;
+  };
+
+  const locationsOf = async (syms: readonly Sym[], token?: vscode.CancellationToken): Promise<vscode.Location[]> => {
+    if (syms.length === 0) return [];
+    const texts = await loadTextsBatched(syms, token);
+    if (token?.isCancellationRequested) return [];
+    const out: vscode.Location[] = [];
+    for (const sym of syms) {
+      const doc = texts.get(sym.uri);
+      if (doc) {
+        out.push(new vscode.Location(vscode.Uri.parse(sym.uri), rangeOf(doc, { start: sym.nameStart, end: sym.nameEnd })));
+      }
+    }
+    return out;
+  };
+
   const isTemplatePath = (uri: vscode.Uri): boolean => /\{\{.+?\}\}/.test(uri.path);
 
   const checkDocument = async (document: vscode.TextDocument): Promise<void> => {
@@ -328,7 +359,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     }, DIAGNOSTIC_DELAY_MS));
   };
 
-  vscode.workspace.textDocuments.forEach((doc) => void checkDocument(doc));
+  vscode.workspace.textDocuments.forEach((doc) => void checkDocument(doc).catch(() => undefined));
 
   // Background time-sliced workspace-wide diagnostics when `openpython.diagnostics.scope === "workspace"`.
   let wsCheckTimer: ReturnType<typeof setTimeout> | undefined;
@@ -486,6 +517,26 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     );
   };
 
+  const hierarchyItemsOf = async (syms: readonly Sym[]): Promise<vscode.TypeHierarchyItem[]> => {
+    if (syms.length === 0) return [];
+    const texts = await loadTextsBatched(syms);
+    const out: vscode.TypeHierarchyItem[] = [];
+    for (const sym of syms) {
+      const doc = texts.get(sym.uri);
+      if (doc) {
+        out.push(new vscode.TypeHierarchyItem(
+          KINDS[sym.kind][0],
+          sym.name,
+          sym.fqn,
+          vscode.Uri.parse(sym.uri),
+          rangeOf(doc, sym),
+          rangeOf(doc, { start: sym.nameStart, end: sym.nameEnd }),
+        ));
+      }
+    }
+    return out;
+  };
+
   const callItemForSym = (text: Parameters<typeof rangeOf>[0], sym: Sym): vscode.CallHierarchyItem => {
     const uri = vscode.Uri.parse(sym.uri);
     const item = new vscode.CallHierarchyItem(
@@ -632,7 +683,13 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     pyVersionWatcher,
     codeLensEmitter,
     inlayHintsEmitter,
-    { dispose: () => { timers.forEach((t) => clearTimeout(t)); clearTimeout(wsCheckTimer); clearTimeout(lensRefreshTimer); wsCheckGen++; clearLensCache(); } },
+    { dispose: () => { timers.forEach((t) => clearTimeout(t)); clearTimeout(wsCheckTimer); clearTimeout(lensRefreshTimer); wsCheckGen++; clearLensCache(); pyVersionCache.clear(); } },
+    vscode.workspace.onDidChangeWorkspaceFolders((event) => {
+      for (const removed of event.removed) {
+        pyVersionCache.delete(removed.uri.toString());
+        clearDiagnosticsPrefix(removed.uri);
+      }
+    }),
     workspace.onDidChange(() => {
       if (!workspace.indexing) {
         invalidateLenses();
@@ -954,7 +1011,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         if (!sym) {
           return undefined;
         }
-        const locs = (await Promise.all(service.implementations(sym).map(locationOf))).filter((l): l is vscode.Location => l !== undefined);
+        const locs = await locationsOf(service.implementations(sym));
         return locs.length > 0 ? locs : undefined;
       },
     }),
@@ -1063,11 +1120,11 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         const sym = index.lookup(item.detail ?? '').find((s) => s.kind === 'class');
         if (!sym) return [];
         const parents = index.hierarchy(sym.fqn).slice(1);
-        return (await Promise.all(parents.map(hierarchyItem))).filter((i): i is vscode.TypeHierarchyItem => i !== undefined);
+        return hierarchyItemsOf(parents);
       },
       async provideTypeHierarchySubtypes(item) {
         const subs = index.subtypes(item.detail ?? '');
-        return (await Promise.all(subs.map(hierarchyItem))).filter((i): i is vscode.TypeHierarchyItem => i !== undefined);
+        return hierarchyItemsOf(subs);
       },
     }),
 
@@ -1173,7 +1230,8 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         if (lens.kind === 'implementations') {
           const impls = service.implementations(lens.sym);
           if (impls.length === 0) return lens;
-          const locs = (await Promise.all(impls.map(locationOf))).filter((l): l is vscode.Location => l !== undefined);
+          const locs = await locationsOf(impls, token);
+          if (token.isCancellationRequested) return lens;
           lens.command = {
             title: locs.length === 1 ? vscode.l10n.t('1 implementation') : vscode.l10n.t('{0} implementations', locs.length),
             command: 'editor.action.showReferences',

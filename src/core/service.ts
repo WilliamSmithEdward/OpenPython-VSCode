@@ -50,6 +50,7 @@ export interface Resolved {
   syms: Sym[];
   local?: LocalBinding;
   moduleName?: string;
+  receiverType?: string;
 }
 
 export interface HoverInfo {
@@ -435,20 +436,27 @@ export class Service {
     }
     const exprScope = path[exprScopeIdx];
     const nextNode = path[exprScopeIdx + 1];
-    // Only reuse the cached exprScope overlay when inside its shadowed body (not a lambda default or a CompClause).
-    const cacheable = exprScope.kind === 'Lambda'
-      ? nextNode === exprScope.body
-      : exprScope.kind === 'Comprehension' && nextNode !== undefined && nextNode.kind !== 'CompClause';
-    if (cacheable) {
-      const hit = cache.get(exprScope);
+    // Choose a scope-exact cache key so CompClause `iter`/`ifs` and Lambda defaults do not re-copy `base` per node.
+    let cacheKey: Node | undefined;
+    if (exprScope.kind === 'Lambda') {
+      cacheKey = nextNode === exprScope.body ? exprScope : nextNode;
+    } else if (exprScope.kind === 'Comprehension') {
+      if (nextNode?.kind === 'CompClause') {
+        cacheKey = path[exprScopeIdx + 2] === nextNode.iter ? nextNode.iter : nextNode;
+      } else if (nextNode !== undefined) {
+        cacheKey = exprScope;
+      }
+    }
+    if (cacheKey) {
+      const hit = cache.get(cacheKey);
       if (hit) {
         return { fn, cls, locals: hit };
       }
     }
     const overlaid = new Map<string, LocalBinding>(base);
     this.overlayPathExprScopes(doc, path, overlaid);
-    if (cacheable) {
-      cache.set(exprScope, overlaid);
+    if (cacheKey) {
+      cache.set(cacheKey, overlaid);
     }
     return { fn, cls, locals: overlaid };
   }
@@ -820,6 +828,9 @@ export class Service {
           return sym.fqn;
         }
         if (sym.type === 'Self') {
+          if (calleeResolved?.receiverType) {
+            return calleeResolved.receiverType;
+          }
           if (expr.callee.kind === 'Attribute') {
             const recvType = this.inferExprType(doc, expr.callee.object, path, locals, depth + 1);
             if (recvType) return recvType;
@@ -947,14 +958,14 @@ export class Service {
         : doc.info.symbols.find((s) => s.kind === 'class' && classFqn && s.fqn === classFqn);
       const localMember = localClass?.members?.find((m) => m.name === attr.name.name);
       if (localMember) {
-        return { syms: [localMember] };
+        return { syms: [localMember], receiverType: rawType };
       }
     }
     if (!classFqn) {
       return undefined;
     }
     const member = this.index.member(classFqn, attr.name.name);
-    return member ? { syms: [member] } : undefined;
+    return member ? { syms: [member], receiverType: rawType } : undefined;
   }
 
   private resolveExpr(doc: Doc, expr: Expr, path: readonly Node[], locals?: Map<string, LocalBinding>, depth = 0): Resolved | undefined {
@@ -965,7 +976,7 @@ export class Service {
       return this.resolveName(doc, expr.name, path, locals);
     }
     if (expr.kind === 'Attribute') {
-      return this.resolveAttribute(doc, expr, path, locals, depth + 1);
+      return this.resolveAttribute(doc, expr, path, locals, depth);
     }
     return undefined;
   }

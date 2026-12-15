@@ -485,11 +485,20 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
   });
 
+  const folderSub = vscode.workspace.onDidChangeWorkspaceFolders((event) => {
+    for (const col of collections.values()) {
+      for (const removed of event.removed) {
+        clearPrefix(col, removed.uri);
+      }
+    }
+  });
+
   return {
     disposables: [
       saveSub,
       deleteSub,
       renameSub,
+      folderSub,
       {
         dispose: () => {
           disposed = true;

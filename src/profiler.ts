@@ -150,6 +150,7 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
     },
   };
 
+  let disposed = false;
   const activeChildren = new Set<ChildProcess>();
   const activeTempFiles = new Set<string>();
 
@@ -186,21 +187,27 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
         activeChildren.add(child);
         activeTempFiles.add(outFile);
         const cancel = token.onCancellationRequested(() => child.kill());
+        let settled = false;
         const deleteOutFile = (): void => {
           activeTempFiles.delete(outFile);
           void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
         };
         child.on('close', () => {
+          if (settled) return;
+          settled = true;
           activeChildren.delete(child);
           cancel.dispose();
-          if (token.isCancellationRequested) {
+          if (disposed || token.isCancellationRequested) {
             deleteOutFile();
             resolve();
             return;
           }
           const outUri = vscode.Uri.file(outFile);
           void loadProfile(outUri)
-            .then(() => vscode.commands.executeCommand('openpython.profile.focus'))
+            .then(() => {
+              if (!disposed) return vscode.commands.executeCommand('openpython.profile.focus');
+              return undefined;
+            })
             .then(() => undefined, () => undefined)
             .finally(() => {
               deleteOutFile();
@@ -208,10 +215,14 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
             });
         });
         child.on('error', (err) => {
+          if (settled) return;
+          settled = true;
           activeChildren.delete(child);
           cancel.dispose();
           deleteOutFile();
-          void vscode.window.showWarningMessage(vscode.l10n.t('Failed to start Python profiler: {0}', err.message));
+          if (!disposed) {
+            void vscode.window.showWarningMessage(vscode.l10n.t('Failed to start Python profiler: {0}', err.message));
+          }
           resolve();
         });
       }),
@@ -223,6 +234,7 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
     disposables: [
       {
         dispose: () => {
+          disposed = true;
           for (const child of activeChildren) {
             try {
               child.kill();

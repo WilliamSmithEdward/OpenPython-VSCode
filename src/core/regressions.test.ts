@@ -6,6 +6,7 @@ import { parseDocstring } from './docstrings';
 import { format } from './format';
 import { globToRegExp } from './glob';
 import { Index } from './index';
+import { analyzeJinja } from './jinja';
 import { rewriteModuleImports } from './move';
 import { pasteImportEditsFromSnapshot, snapshotCopiedImports } from './paste';
 import { dependencyRefs } from './pyproject';
@@ -1235,5 +1236,54 @@ describe('memory leak, ReDoS, and stack-safety regressions', () => {
     }
     const hierEnv = makeEnv({ 'file:///hier.py': `${hierLines.join('\n')}\n` });
     expect(() => hierEnv.index.hierarchy('hier.C499')).not.toThrow();
+  });
+
+  it('infers long fluent Self-returning builder chains in linear time', () => {
+    const src = [
+      'from typing import Self',
+      'class Builder:',
+      '    def step(self) -> Self:',
+      '        return self',
+      'def f(b: Builder):',
+      `    x = b${'.step()'.repeat(28)}`,
+      '    return x',
+      '',
+    ].join('\n');
+    const { docs, service } = makeEnv({ 'file:///builder.py': src });
+    const doc = docs.get('file:///builder.py')!;
+    const t0 = performance.now();
+    const hov = service.hover(doc, src.lastIndexOf('x'));
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(hov?.signature).toContain('Builder');
+  });
+
+  it('matches high-brace-count globs in linear time without ReDoS fallback', () => {
+    const pattern = `${'{a,b}'.repeat(8)}${'*a'.repeat(20)}*b`;
+    const re = globToRegExp(pattern);
+    const t0 = performance.now();
+    expect(re.test(`${'a'.repeat(35)}c`)).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(globToRegExp('{a,b}{c,d}/*.{py,pyi}').test('ac/mod.pyi')).toBe(true);
+    expect(globToRegExp('{a,b}{c,d}/*.{py,pyi}').test('ae/mod.pyi')).toBe(false);
+  });
+
+  it('parses malformed Cobertura XML, unclosed Jinja tags, and large blank-prefix docstrings in linear time', () => {
+    const t0 = performance.now();
+    expect(parseCoberturaXml('<class filename="a">'.repeat(20000)).size).toBe(0);
+    expect(analyzeJinja('{% a '.repeat(25000)).symbols).toEqual([]);
+    const doc = parseDocstring(`"""\n${'\n'.repeat(20000)}Summary line.\n"""`);
+    expect(doc.summary).toBe('Summary line.');
+    expect(performance.now() - t0).toBeLessThan(200);
+  });
+
+  it('caches CompClause locals in semanticTokens instead of O(M*K) map copying', () => {
+    const assigns = Array.from({ length: 400 }, (_, i) => `    v${i} = ${i}`).join('\n');
+    const items = Array.from({ length: 400 }, (_, i) => `v${i}`).join(', ');
+    const src = `def f():\n${assigns}\n    return [x for x in [${items}]]\n`;
+    const { docs, service } = makeEnv({ 'file:///comp.py': src });
+    const t0 = performance.now();
+    const tokens = service.semanticTokens(docs.get('file:///comp.py')!);
+    expect(tokens.length).toBeGreaterThan(0);
+    expect(performance.now() - t0).toBeLessThan(200);
   });
 });

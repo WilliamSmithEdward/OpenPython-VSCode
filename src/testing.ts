@@ -3,7 +3,7 @@
  * workspace index and supports Run, Debug, and Coverage profiles.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
@@ -32,7 +32,9 @@ export function registerTesting(workspace: Workspace): Testing {
   const nodeIds = new WeakMap<vscode.TestItem, string>();
   const dynamicParams = new WeakSet<vscode.TestItem>();
   const coverageDetails = new WeakMap<vscode.FileCoverage, vscode.StatementCoverage[]>();
+  let disposed = false;
   const activeChildren = new Set<ChildProcess>();
+  const activeTempFiles = new Set<string>();
   const pendingCleanups = new Set<() => void>();
   const syncedInfo = new Map<string, FileInfo>();
   let syncGen = 0;
@@ -231,6 +233,8 @@ export function registerTesting(workspace: Workspace): Testing {
         const args = ['-v', '--tb=short'];
         if (mode === 'coverage') {
           mkdirSync(covDir, { recursive: true });
+          activeTempFiles.add(covPath);
+          activeTempFiles.add(covDataPath);
           args.push('--cov=.', `--cov-report=xml:${covPath}`);
         }
         if (request.include || excluded.size > 0 || byFolder.size > 1) {
@@ -373,33 +377,50 @@ export function registerTesting(workspace: Workspace): Testing {
           const outDir = join(tmpdir(), 'openpython-profiles');
           mkdirSync(outDir, { recursive: true });
           const outFile = join(outDir, `test-profile.${Date.now()}.json`);
+          activeTempFiles.add(outFile);
           await new Promise<void>((resolve) => {
-            const child = spawn(pythonExecutable(folder.uri), ['-c', PROFILE_SCRIPT], {
-              cwd: folder.uri.fsPath,
-              windowsHide: true,
-              env: {
-                ...process.env,
-                OPENPYTHON_PROFILE_TARGET: target,
-                OPENPYTHON_PROFILE_OUT: outFile,
-                OPENPYTHON_PROFILE_MODE: 'pytest',
-                OPENPYTHON_PROFILE_ARGS: JSON.stringify(['-v', '--tb=short', ...folderLeaves.map(nodeIdOf)]),
-              },
-            });
+            const exe = pythonExecutable(folder.uri);
+            if (!exe) {
+              activeTempFiles.delete(outFile);
+              folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage('No Python executable configured.')));
+              resolve();
+              return;
+            }
+            let child: ChildProcess;
+            try {
+              child = spawn(exe, ['-c', PROFILE_SCRIPT], {
+                cwd: folder.uri.fsPath,
+                windowsHide: true,
+                env: {
+                  ...process.env,
+                  OPENPYTHON_PROFILE_TARGET: target,
+                  OPENPYTHON_PROFILE_OUT: outFile,
+                  OPENPYTHON_PROFILE_MODE: 'pytest',
+                  OPENPYTHON_PROFILE_ARGS: JSON.stringify(['-v', '--tb=short', ...folderLeaves.map(nodeIdOf)]),
+                },
+              });
+            } catch (e) {
+              activeTempFiles.delete(outFile);
+              folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage(e instanceof Error ? e.message : String(e))));
+              resolve();
+              return;
+            }
             activeChildren.add(child);
             const outChunks: string[] = [];
             const errChunks: string[] = [];
             let outLen = 0;
             let errLen = 0;
-            child.stdout.setEncoding('utf8');
-            child.stderr.setEncoding('utf8');
-            child.stdout.on('data', (chunk: string) => {
+            let settled = false;
+            child.stdout?.setEncoding('utf8');
+            child.stderr?.setEncoding('utf8');
+            child.stdout?.on('data', (chunk: string) => {
               if (outLen < MAX_TEST_BUFFER_CHARS) {
                 outChunks.push(chunk);
                 outLen += chunk.length;
               }
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
-            child.stderr.on('data', (chunk: string) => {
+            child.stderr?.on('data', (chunk: string) => {
               if (errLen < MAX_TEST_BUFFER_CHARS) {
                 errChunks.push(chunk);
                 errLen += chunk.length;
@@ -407,13 +428,19 @@ export function registerTesting(workspace: Workspace): Testing {
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
             const cancel = token.onCancellationRequested(() => child.kill());
+            const deleteOut = (): void => {
+              activeTempFiles.delete(outFile);
+              void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
+            };
             child.on('close', (code) => {
+              if (settled) return;
+              settled = true;
               activeChildren.delete(child);
               cancel.dispose();
               const outUri = vscode.Uri.file(outFile);
-              if (token.isCancellationRequested) {
-                void Promise.resolve(vscode.workspace.fs.delete(outUri)).catch(() => undefined);
-                folderLeaves.forEach((item) => run.skipped(item));
+              if (disposed || token.isCancellationRequested) {
+                deleteOut();
+                if (!disposed) folderLeaves.forEach((item) => run.skipped(item));
                 resolve();
                 return;
               }
@@ -423,15 +450,19 @@ export function registerTesting(workspace: Workspace): Testing {
               void Promise.resolve(vscode.commands.executeCommand('openpython.openProfile', outUri))
                 .then(() => undefined, () => undefined)
                 .finally(() => {
-                  void Promise.resolve(vscode.workspace.fs.delete(outUri)).catch(() => undefined);
+                  deleteOut();
                   resolve();
                 });
             });
             child.on('error', (e) => {
+              if (settled) return;
+              settled = true;
               activeChildren.delete(child);
               cancel.dispose();
-              void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
-              folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage(e.message)));
+              deleteOut();
+              if (!disposed) {
+                folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage(e.message)));
+              }
               resolve();
             });
           });
@@ -442,27 +473,38 @@ export function registerTesting(workspace: Workspace): Testing {
 
         const runCmd = (cmd: string[], cmdArgs: string[]): Promise<{ stdout: string; stderr: string; code: number | null }> =>
           new Promise((resolve) => {
-            const child = spawn(cmd[0], [...cmd.slice(1), ...cmdArgs], {
-              cwd: folder.uri.fsPath,
-              windowsHide: true,
-              env: mode === 'coverage' ? { ...process.env, COVERAGE_FILE: covDataPath } : process.env,
-            });
+            if (!cmd[0]) {
+              resolve({ stdout: '', stderr: 'Empty pytest command.', code: 1 });
+              return;
+            }
+            let child: ChildProcess;
+            try {
+              child = spawn(cmd[0], [...cmd.slice(1), ...cmdArgs], {
+                cwd: folder.uri.fsPath,
+                windowsHide: true,
+                env: mode === 'coverage' ? { ...process.env, COVERAGE_FILE: covDataPath } : process.env,
+              });
+            } catch (e) {
+              resolve({ stdout: '', stderr: e instanceof Error ? e.message : String(e), code: 1 });
+              return;
+            }
             activeChildren.add(child);
             const out: string[] = [];
             const err: string[] = [];
             let outLen = 0;
             let errLen = 0;
-            child.stdout.setEncoding('utf8');
-            child.stderr.setEncoding('utf8');
+            let settled = false;
+            child.stdout?.setEncoding('utf8');
+            child.stderr?.setEncoding('utf8');
             const cancel = token.onCancellationRequested(() => child.kill());
-            child.stdout.on('data', (chunk: string) => {
+            child.stdout?.on('data', (chunk: string) => {
               if (outLen < MAX_TEST_BUFFER_CHARS) {
                 out.push(chunk);
                 outLen += chunk.length;
               }
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
-            child.stderr.on('data', (chunk: string) => {
+            child.stderr?.on('data', (chunk: string) => {
               if (errLen < MAX_TEST_BUFFER_CHARS) {
                 err.push(chunk);
                 errLen += chunk.length;
@@ -470,11 +512,15 @@ export function registerTesting(workspace: Workspace): Testing {
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
             child.on('error', (e) => {
+              if (settled) return;
+              settled = true;
               activeChildren.delete(child);
               cancel.dispose();
               resolve({ stdout: '', stderr: e.message, code: 1 });
             });
             child.on('close', (code) => {
+              if (settled) return;
+              settled = true;
               activeChildren.delete(child);
               cancel.dispose();
               resolve({ stdout: out.join(''), stderr: err.join(''), code });
@@ -508,6 +554,8 @@ export function registerTesting(workspace: Workspace): Testing {
           }
         } finally {
           if (mode === 'coverage') {
+            activeTempFiles.delete(covPath);
+            activeTempFiles.delete(covDataPath);
             await Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(covPath))).catch(() => undefined);
             await Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(covDataPath))).catch(() => undefined);
           }
@@ -531,6 +579,7 @@ export function registerTesting(workspace: Workspace): Testing {
       declChanged,
       {
         dispose: () => {
+          disposed = true;
           clearTimeout(timer);
           fileTimers.forEach((t) => clearTimeout(t));
           fileTimers.clear();
@@ -539,6 +588,14 @@ export function registerTesting(workspace: Workspace): Testing {
             if (!child.killed) child.kill();
           }
           activeChildren.clear();
+          for (const file of activeTempFiles) {
+            try {
+              unlinkSync(file);
+            } catch {
+              // Ignore already-deleted temp files
+            }
+          }
+          activeTempFiles.clear();
         },
       },
     ],
