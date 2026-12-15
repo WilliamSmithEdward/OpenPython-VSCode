@@ -122,15 +122,19 @@ export interface PytestResult {
 /** Parses `pytest -v --tb=short` lines into per-test outcomes. */
 export function parsePytestOutput(stdout: string): PytestResult[] {
   const out: PytestResult[] = [];
-  const re = /^(.+?\.py::.+?)\s+(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b/;
+  const statusRe = /\s+(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b/g;
   for (const raw of stdout.split(/\r?\n/)) {
-    const m = re.exec(raw.trim());
-    if (!m) continue;
-    const status = m[2];
+    const line = raw.trim();
+    const sep = line.indexOf('.py::');
+    if (sep <= 0) continue;
+    statusRe.lastIndex = sep + 5;
+    const m = statusRe.exec(line);
+    if (!m || m.index <= sep + 5) continue;
+    const status = m[1];
     const outcome: PytestResult['outcome'] = status === 'PASSED' || status === 'XPASS' ? 'passed'
       : status === 'FAILED' ? 'failed'
         : status === 'SKIPPED' || status === 'XFAIL' ? 'skipped' : 'errored';
-    out.push({ nodeId: m[1].replace(/\\/g, '/'), outcome });
+    out.push({ nodeId: line.slice(0, m.index).replace(/\\/g, '/'), outcome });
   }
   return out;
 }
@@ -143,6 +147,7 @@ export function parseCoberturaXml(xml: string): Map<string, Map<number, number>>
   const numRe = /\bnumber="(\d+)"/;
   const hitsRe = /\bhits="(\d+)"/;
   let pos = 0;
+  let cachedClose = -2;
   while (pos < xml.length) {
     const start = xml.indexOf('<class', pos);
     if (start < 0) break;
@@ -157,17 +162,19 @@ export function parseCoberturaXml(xml: string): Map<string, Map<number, number>>
       pos = tagEnd + 1;
       continue;
     }
-    const closeIdx = xml.indexOf('</class>', tagEnd + 1);
-    if (closeIdx < 0) break;
+    if (cachedClose <= tagEnd) {
+      cachedClose = xml.indexOf('</class>', tagEnd + 1);
+    }
+    if (cachedClose < 0) break;
     const nextClass = xml.indexOf('<class', tagEnd + 1);
-    if (nextClass >= 0 && nextClass < closeIdx) {
+    if (nextClass >= 0 && nextClass < cachedClose) {
       pos = nextClass;
       continue;
     }
     const fnMatch = filenameRe.exec(xml.slice(start + 6, tagEnd));
     if (fnMatch) {
       const filename = fnMatch[1];
-      const body = xml.slice(tagEnd + 1, closeIdx);
+      const body = xml.slice(tagEnd + 1, cachedClose);
       const lines = files.get(filename) ?? new Map<number, number>();
       let lm: RegExpExecArray | null;
       lineTagRe.lastIndex = 0;
@@ -182,7 +189,7 @@ export function parseCoberturaXml(xml: string): Map<string, Map<number, number>>
       }
       files.set(filename, lines);
     }
-    pos = closeIdx + 8;
+    pos = cachedClose + 8;
   }
   return files;
 }

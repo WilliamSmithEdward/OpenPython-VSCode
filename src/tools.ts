@@ -253,7 +253,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
   let disposed = false;
 
   const analyse = async (tool: Analyzer, folder: vscode.WorkspaceFolder, files?: vscode.Uri[]): Promise<void> => {
-    if (!vscode.workspace.isTrusted || !hasAnalyzer(folder, tool)) {
+    if (disposed || !vscode.workspace.isTrusted || !hasAnalyzer(folder, tool)) {
       return;
     }
     const key = `${tool.section} ${folder.uri.toString()}`;
@@ -398,7 +398,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     if (range && engine !== 'ruff') {
       return undefined; // Only Ruff supports `--range`; let callers fall back to built-in range formatting.
     }
-    if (!vscode.workspace.isTrusted || openDoc(document.uri.toString(), src).errors.length > 0) {
+    if (disposed || !vscode.workspace.isTrusted || openDoc(document.uri.toString(), src).errors.length > 0) {
       return [];
     }
     const cmd = toolCommand(folder, tool.section, tool.bin);
@@ -426,13 +426,14 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     const folders = vscode.workspace.workspaceFolders ?? [];
     let ranAny = false;
     for (const folder of folders) {
+      if (disposed) return;
       const active = ANALYZERS.filter((tool) => hasAnalyzer(folder, tool));
       if (active.length > 0) {
         ranAny = true;
         await Promise.all(active.map((tool) => analyse(tool, folder)));
       }
     }
-    if (!ranAny) {
+    if (!ranAny && !disposed) {
       void vscode.window.showInformationMessage(
         vscode.l10n.t('No external Python analyzers (Ruff, Mypy, Flake8) were found for this workspace.'),
       );

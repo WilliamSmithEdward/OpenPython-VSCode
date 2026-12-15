@@ -994,7 +994,10 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
   };
 
   const open = (): void => {
-    targetFolder = activeFolder() ?? targetFolder;
+    const stillOpen = targetFolder && vscode.workspace.workspaceFolders?.some((f) => f.uri.toString() === targetFolder?.uri.toString())
+      ? targetFolder
+      : undefined;
+    targetFolder = activeFolder() ?? stillOpen;
     if (panel) {
       panel.reveal(vscode.ViewColumn.One);
       postState();

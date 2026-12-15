@@ -39,7 +39,7 @@ export function analyzeJinja(src: string): { symbols: JinjaSymbol[]; folds: Span
   const symbols: JinjaSymbol[] = [];
   const folds: Span[] = [];
   const links: JinjaLink[] = [];
-  const stack: { tag: string; start: number }[] = [];
+  const stacks = new Map<string, number[]>();
 
   // Linear indexOf scan avoids O(N^2) regex backtracking on unclosed `{%` tags.
   let pos = 0;
@@ -62,7 +62,12 @@ export function analyzeJinja(src: string): { symbols: JinjaSymbol[]; folds: Span
     const rest = m[2];
 
     if (OPEN_TAGS.has(tag)) {
-      stack.push({ tag, start });
+      let s = stacks.get(tag);
+      if (!s) {
+        s = [];
+        stacks.set(tag, s);
+      }
+      s.push(start);
       if (tag === 'block' || tag === 'macro') {
         const nameMatch = /^\s*([A-Za-z_]\w*)/.exec(rest);
         if (nameMatch) {
@@ -71,14 +76,12 @@ export function analyzeJinja(src: string): { symbols: JinjaSymbol[]; folds: Span
       }
     } else if (tag.startsWith('end')) {
       const target = tag.slice(3);
-      for (let i = stack.length - 1; i >= 0; i--) {
-        if (stack[i].tag === target) {
-          const opened = stack.splice(i, 1)[0];
-          const nl = src.indexOf('\n', opened.start);
-          if (nl !== -1 && nl < end) {
-            folds.push({ start: opened.start, end });
-          }
-          break;
+      const s = stacks.get(target);
+      const openedStart = s?.pop();
+      if (openedStart !== undefined) {
+        const nl = src.indexOf('\n', openedStart);
+        if (nl !== -1 && nl < end) {
+          folds.push({ start: openedStart, end });
         }
       }
     } else if (tag === 'extends' || tag === 'include') {

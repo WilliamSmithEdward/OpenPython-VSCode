@@ -5,7 +5,7 @@
  * positives on dynamic Python patterns, `__init__.py` re-exports, `_` discards,
  * and inline `# openpython-ignore` / `# noqa` comments.
  */
-import { walk, type DictExpr, type Expr, type FunctionDef, type Span, type Stmt } from './ast';
+import { walk, type ClassDef, type DictExpr, type Expr, type FunctionDef, type Node, type Span, type Stmt } from './ast';
 import type { Doc, LocalBinding, Service } from './service';
 
 export type ProblemCode =
@@ -187,7 +187,28 @@ function checkDuplicateDictKeys(dict: DictExpr, out: Problem[]): void {
   }
 }
 
-function checkUnusedLocals(fn: FunctionDef, out: Problem[]): void {
+function collectNestedReads(root: FunctionDef | ClassDef, cache: Map<Node, Set<string>>): Set<string> {
+  const cached = cache.get(root);
+  if (cached) {
+    return cached;
+  }
+  const names = new Set<string>();
+  walk(root, (inner) => {
+    if (inner !== root && (inner.kind === 'FunctionDef' || inner.kind === 'ClassDef')) {
+      for (const n of collectNestedReads(inner, cache)) {
+        names.add(n);
+      }
+      return false;
+    }
+    if (inner.kind === 'Name') {
+      names.add(inner.name);
+    }
+  });
+  cache.set(root, names);
+  return names;
+}
+
+function checkUnusedLocals(fn: FunctionDef, out: Problem[], nestedReadsCache: Map<Node, Set<string>>): void {
   const assigned = new Map<string, { start: number; end: number; scalarOnly: boolean }>();
   const read = new Set<string>();
   const params = new Set(fn.params.map((p) => p.name.name).filter(Boolean));
@@ -206,12 +227,10 @@ function checkUnusedLocals(fn: FunctionDef, out: Problem[]): void {
 
   walk(fn, (node) => {
     if (node !== fn && (node.kind === 'FunctionDef' || node.kind === 'ClassDef')) {
-      // Inner functions/classes may capture outer locals.
-      walk(node, (inner) => {
-        if (inner.kind === 'Name') {
-          read.add(inner.name);
-        }
-      });
+      // Inner functions/classes may capture outer locals (memoized so nested bodies are walked once).
+      for (const name of collectNestedReads(node, nestedReadsCache)) {
+        read.add(name);
+      }
       return false;
     }
     if (node.kind === 'Assign') {
@@ -319,6 +338,7 @@ export function check(doc: Doc, service: Service): Problem[] {
     });
   };
   const localsCache = new Map<FunctionDef, Map<string, LocalBinding>>();
+  const nestedReadsCache = new Map<Node, Set<string>>();
   walk(doc.module, (node, ancestors) => {
     if (node.kind === 'Alias' && node.asname && node.name.length === 1 && node.asname.name === node.name[0].name) {
       // PEP 484 explicit re-export (`from foo import bar as bar` or `import x as x`).
@@ -366,7 +386,7 @@ export function check(doc: Doc, service: Service): Problem[] {
       for (const p of node.params) {
         addStringAnnotationNames(p.annotation);
       }
-      checkUnusedLocals(node, out);
+      checkUnusedLocals(node, out, nestedReadsCache);
       // Flag mutable literal defaults (`def f(x=[], y={}):`), a classic Python pitfall.
       for (const p of node.params) {
         if (p.default && (p.default.kind === 'List' || p.default.kind === 'Dict' || p.default.kind === 'Set')) {

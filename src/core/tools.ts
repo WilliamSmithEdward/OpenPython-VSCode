@@ -59,7 +59,7 @@ export function ruffReport(stdout: string): ToolReport | undefined {
 export function mypyReport(stdout: string): ToolReport {
   const problems: ToolProblem[] = [];
   const general: string[] = [];
-  const re = /^(.+?):(\d+):(?:(\d+):)?\s*(error|warning|note):\s*(.+?)(?:\s+\[([^\]]+)\])?$/;
+  const re = /^(.+?):(\d+):(?:(\d+):)?\s*(error|warning|note):\s*(.+)$/;
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || /^Found \d+ error|^Success:/.test(line)) {
@@ -67,13 +67,25 @@ export function mypyReport(stdout: string): ToolReport {
     }
     const m = re.exec(line);
     if (m) {
+      let message = m[5];
+      let code: string | undefined;
+      if (message.endsWith(']')) {
+        const bracket = message.lastIndexOf(' [');
+        if (bracket > 0) {
+          const candidate = message.slice(bracket + 2, -1);
+          if (candidate.length > 0 && !candidate.includes(']')) {
+            code = candidate;
+            message = message.slice(0, bracket).trimEnd();
+          }
+        }
+      }
       problems.push({
         file: m[1],
         line: Number(m[2]),
         column: m[3] ? Number(m[3]) : undefined,
         severity: m[4] === 'error' ? 'error' : m[4] === 'warning' ? 'warning' : 'information',
-        message: m[5],
-        code: m[6],
+        message,
+        code,
       });
     } else {
       general.push(line);
