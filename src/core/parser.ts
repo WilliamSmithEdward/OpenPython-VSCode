@@ -403,32 +403,36 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
             const leadSpaces = inner.length - inner.trimStart().length;
             const sub = parseInternal(trimmed, depth + 1);
             const offset = baseStart + exprStart + leadSpaces;
-            const shift = (n: unknown): void => {
-              if (!n || typeof n !== 'object') {
-                return;
-              }
-              if (Array.isArray(n)) {
-                for (const item of n) {
-                  shift(item);
+            const shift = (root: unknown): void => {
+              const stack: unknown[] = [root];
+              while (stack.length > 0) {
+                const n = stack.pop();
+                if (!n || typeof n !== 'object') {
+                  continue;
                 }
-                return;
-              }
-              const rec = n as Record<string, unknown>;
-              if (typeof rec.start === 'number') {
-                rec.start += offset;
-              }
-              if (typeof rec.end === 'number') {
-                rec.end += offset;
-              }
-              if (typeof rec.dotEnd === 'number') {
-                rec.dotEnd += offset;
-              }
-              if (typeof rec.argsStart === 'number') {
-                rec.argsStart += offset;
-              }
-              for (const k in rec) {
-                if (typeof rec[k] === 'object' && rec[k] !== null) {
-                  shift(rec[k]);
+                if (Array.isArray(n)) {
+                  for (let k = n.length - 1; k >= 0; k--) {
+                    stack.push(n[k]);
+                  }
+                  continue;
+                }
+                const rec = n as Record<string, unknown>;
+                if (typeof rec.start === 'number') {
+                  rec.start += offset;
+                }
+                if (typeof rec.end === 'number') {
+                  rec.end += offset;
+                }
+                if (typeof rec.dotEnd === 'number') {
+                  rec.dotEnd += offset;
+                }
+                if (typeof rec.argsStart === 'number') {
+                  rec.argsStart += offset;
+                }
+                for (const k in rec) {
+                  if (typeof rec[k] === 'object' && rec[k] !== null) {
+                    stack.push(rec[k]);
+                  }
                 }
               }
             };
@@ -534,7 +538,9 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
         const collectParts = (tok: Token): void => {
           const prefix = tok.value.slice(0, tok.value.search(/['"]/)).toLowerCase();
           if (prefix.includes('f') || prefix.includes('t')) {
-            parts.push(...parseFStringParts(tok.value, tok.start));
+            for (const part of parseFStringParts(tok.value, tok.start)) {
+              parts.push(part);
+            }
           }
         };
         collectParts(t);
@@ -760,12 +766,33 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
   };
 
   const parsePower = (): Expr => {
-    const left = parseAwaitPrimary();
-    if (match('OP', '**')) {
-      const right = parseFactor();
-      return { kind: 'Binary', op: '**', left, right, start: left.start, end: right.end };
+    const first = parseAwaitPrimary();
+    if (!match('OP', '**')) {
+      return first;
     }
-    return left;
+    const bases: { expr: Expr; unaryOps: Token[] }[] = [{ expr: first, unaryOps: [] }];
+    for (;;) {
+      const unaryOps: Token[] = [];
+      while (at('OP', '+') || at('OP', '-') || at('OP', '~')) {
+        unaryOps.push(advance());
+      }
+      const next = parseAwaitPrimary();
+      bases.push({ expr: next, unaryOps });
+      if (!match('OP', '**')) {
+        break;
+      }
+    }
+    let acc = bases[bases.length - 1].expr;
+    for (let i = bases.length - 1; i >= 1; i--) {
+      const { unaryOps } = bases[i];
+      for (let u = unaryOps.length - 1; u >= 0; u--) {
+        const op = unaryOps[u];
+        acc = { kind: 'Unary', op: op.value, operand: acc, start: op.start, end: acc.end };
+      }
+      const left = bases[i - 1].expr;
+      acc = { kind: 'Binary', op: '**', left, right: acc, start: left.start, end: acc.end };
+    }
+    return acc;
   };
 
   const parseFactor = (): Expr => {
@@ -912,25 +939,52 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
   };
 
   const parseLambda = (): Expr => {
-    const start = expect('KEYWORD', 'lambda').start;
-    const params = parseParams(':', false);
-    expect('OP', ':');
-    const body = parseExpr();
-    return { kind: 'Lambda', params, body, start, end: body.end };
+    if (!enter()) {
+      return missing();
+    }
+    try {
+      const start = expect('KEYWORD', 'lambda').start;
+      const params = parseParams(':', false);
+      expect('OP', ':');
+      const body = parseExpr();
+      return { kind: 'Lambda', params, body, start, end: body.end };
+    } finally {
+      leave();
+    }
   };
 
   const parseExpr = (): Expr => {
     if (at('KEYWORD', 'lambda')) {
       return parseLambda();
     }
-    const body = parseOrExpr();
-    if (match('KEYWORD', 'if')) {
-      const test = parseOrExpr();
-      expect('KEYWORD', 'else');
-      const orelse = parseExpr();
-      return { kind: 'IfExpr', body, test, orelse, start: body.start, end: orelse.end };
+    const first = parseOrExpr();
+    if (!match('KEYWORD', 'if')) {
+      return first;
     }
-    return body;
+    const chain: { body: Expr; test: Expr }[] = [{ body: first, test: parseOrExpr() }];
+    expect('KEYWORD', 'else');
+    let orelse: Expr;
+    for (;;) {
+      if (at('KEYWORD', 'lambda')) {
+        orelse = parseLambda();
+        break;
+      }
+      const nextBody = parseOrExpr();
+      if (match('KEYWORD', 'if')) {
+        const nextTest = parseOrExpr();
+        expect('KEYWORD', 'else');
+        chain.push({ body: nextBody, test: nextTest });
+      } else {
+        orelse = nextBody;
+        break;
+      }
+    }
+    let acc = orelse;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const { body, test } = chain[i];
+      acc = { kind: 'IfExpr', body, test, orelse: acc, start: body.start, end: acc.end };
+    }
+    return acc;
   };
 
   const parseNamedExpr = (): Expr => {
@@ -998,7 +1052,9 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
           break;
         }
         const before = idx;
-        stmts.push(...parseStmt());
+        for (const s of parseStmt()) {
+          stmts.push(s);
+        }
         if (idx === before) {
           advance();
         }
@@ -1784,7 +1840,9 @@ function parseInternal(src: string, initialDepth: number): ParseResult {
       continue;
     }
     const before = idx;
-    body.push(...parseStmt());
+    for (const s of parseStmt()) {
+      body.push(s);
+    }
     if (idx === before) {
       advance();
     }

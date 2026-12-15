@@ -74,43 +74,42 @@ function silencedLines(doc: Doc, lineAt: (offset: number) => number): Map<number
   return map;
 }
 
-function checkUnreachable(stmts: readonly Stmt[], out: Problem[]): void {
-  let terminated = false;
-  for (const stmt of stmts) {
-    if (terminated) {
-      out.push({
-        code: 'unreachable',
-        message: 'Unreachable code',
-        severity: 'hint',
-        tag: 'unnecessary',
-        start: stmt.start,
-        end: stmt.end,
-      });
-      // Report once per contiguous unreachable tail to avoid noisy cascades.
-      break;
-    }
-    if (stmt.kind === 'Return' || stmt.kind === 'Raise' || stmt.kind === 'Break' || stmt.kind === 'Continue') {
-      terminated = true;
-    } else if (stmt.kind === 'FunctionDef' || stmt.kind === 'ClassDef') {
-      checkUnreachable(stmt.body, out);
-    } else if (stmt.kind === 'If') {
-      checkUnreachable(stmt.body, out);
-      checkUnreachable(stmt.orelse, out);
-    } else if (stmt.kind === 'For' || stmt.kind === 'While') {
-      checkUnreachable(stmt.body, out);
-      checkUnreachable(stmt.orelse, out);
-    } else if (stmt.kind === 'With') {
-      checkUnreachable(stmt.body, out);
-    } else if (stmt.kind === 'Try') {
-      checkUnreachable(stmt.body, out);
-      for (const h of stmt.handlers) {
-        checkUnreachable(h.body, out);
+function checkUnreachable(rootStmts: readonly Stmt[], out: Problem[]): void {
+  const stack: (readonly Stmt[])[] = [rootStmts];
+  while (stack.length > 0) {
+    const stmts = stack.pop()!;
+    let terminated = false;
+    for (const stmt of stmts) {
+      if (terminated) {
+        out.push({
+          code: 'unreachable',
+          message: 'Unreachable code',
+          severity: 'hint',
+          tag: 'unnecessary',
+          start: stmt.start,
+          end: stmt.end,
+        });
+        // Report once per contiguous unreachable tail to avoid noisy cascades.
+        break;
       }
-      checkUnreachable(stmt.orelse, out);
-      checkUnreachable(stmt.finalbody, out);
-    } else if (stmt.kind === 'Match') {
-      for (const c of stmt.cases) {
-        checkUnreachable(c.body, out);
+      if (stmt.kind === 'Return' || stmt.kind === 'Raise' || stmt.kind === 'Break' || stmt.kind === 'Continue') {
+        terminated = true;
+      } else if (stmt.kind === 'FunctionDef' || stmt.kind === 'ClassDef' || stmt.kind === 'With') {
+        if (stmt.body.length > 0) stack.push(stmt.body);
+      } else if (stmt.kind === 'If' || stmt.kind === 'For' || stmt.kind === 'While') {
+        if (stmt.orelse.length > 0) stack.push(stmt.orelse);
+        if (stmt.body.length > 0) stack.push(stmt.body);
+      } else if (stmt.kind === 'Try') {
+        if (stmt.finalbody.length > 0) stack.push(stmt.finalbody);
+        if (stmt.orelse.length > 0) stack.push(stmt.orelse);
+        for (let i = stmt.handlers.length - 1; i >= 0; i--) {
+          if (stmt.handlers[i].body.length > 0) stack.push(stmt.handlers[i].body);
+        }
+        if (stmt.body.length > 0) stack.push(stmt.body);
+      } else if (stmt.kind === 'Match') {
+        for (let i = stmt.cases.length - 1; i >= 0; i--) {
+          if (stmt.cases[i].body.length > 0) stack.push(stmt.cases[i].body);
+        }
       }
     }
   }

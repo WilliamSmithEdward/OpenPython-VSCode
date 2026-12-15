@@ -211,23 +211,32 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     changed.fire();
   };
 
+  let disposed = false;
+
   const refreshStatus = async (): Promise<void> => {
+    if (disposed) {
+      return;
+    }
     const seq = ++probeSeq;
     const folder = activeFolder();
-    if (!vscode.workspace.isTrusted) {
-      activeExe = pythonExecutable(folder?.uri);
-      detectedVersion = undefined;
+    try {
+      if (!vscode.workspace.isTrusted) {
+        activeExe = pythonExecutable(folder?.uri);
+        detectedVersion = undefined;
+        renderStatusBar();
+        return;
+      }
       renderStatusBar();
-      return;
+      const resolved = await resolveWorkingInterpreter(folder, log);
+      if (disposed || seq !== probeSeq) {
+        return;
+      }
+      activeExe = resolved.executable;
+      detectedVersion = resolved.version;
+      renderStatusBar();
+    } catch (err) {
+      log?.appendLine(`status refresh failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-    renderStatusBar();
-    const resolved = await resolveWorkingInterpreter(folder, log);
-    if (seq !== probeSeq) {
-      return;
-    }
-    activeExe = resolved.executable;
-    detectedVersion = resolved.version;
-    renderStatusBar();
   };
 
   void refreshStatus();
@@ -446,6 +455,11 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
   let lastFolderPath = activeFolder()?.uri.fsPath;
 
   return [
+    {
+      dispose: () => {
+        disposed = true;
+      },
+    },
     changed,
     statusBar,
     vscode.window.registerTreeDataProvider('openpython.launchpad', provider),

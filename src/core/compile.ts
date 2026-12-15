@@ -118,237 +118,6 @@ function checkTry(node: Try, errors: SyntaxError[]): void {
 export function compileErrors(module: Module): SyntaxError[] {
   const errors: SyntaxError[] = [];
 
-  const visit = (node: Node, scope: Scope): void => {
-    switch (node.kind) {
-      case 'FunctionDef': {
-        const fn = node as FunctionDef;
-        checkParams(fn.params, errors);
-        // Decorators, defaults, annotations, and return type evaluate in the enclosing scope.
-        for (const dec of fn.decorators) {
-          visit(dec, scope);
-        }
-        for (const tp of fn.typeParams) {
-          visit(tp, scope);
-        }
-        for (const p of fn.params) {
-          if (p.annotation) {
-            visit(p.annotation, scope);
-          }
-          if (p.default) {
-            visit(p.default, scope);
-          }
-        }
-        if (fn.returns) {
-          visit(fn.returns, scope);
-        }
-        const asyncGenState = fn.isAsync ? { hasYield: false, returnValues: [] as Return[] } : undefined;
-        const inner: Scope = {
-          kind: fn.isAsync ? 'async_function' : 'function',
-          inLoop: false,
-          inTry: false,
-          allowAwait: fn.isAsync,
-          paramNames: new Set(fn.params.map((p) => p.name.name).filter(Boolean)),
-          asyncGenState,
-        };
-        for (const stmt of fn.body) {
-          visit(stmt, inner);
-        }
-        if (asyncGenState?.hasYield) {
-          for (const ret of asyncGenState.returnValues) {
-            errors.push({ message: "'return' with value in async generator", start: ret.start, end: ret.end });
-          }
-        }
-        return;
-      }
-      case 'Lambda': {
-        const lam = node as Lambda;
-        checkParams(lam.params, errors);
-        for (const p of lam.params) {
-          if (p.default) {
-            visit(p.default, scope);
-          }
-        }
-        const inner: Scope = {
-          kind: 'function',
-          inLoop: false,
-          inTry: false,
-          allowAwait: false,
-          paramNames: new Set(lam.params.map((p) => p.name.name).filter(Boolean)),
-        };
-        visit(lam.body, inner);
-        return;
-      }
-      case 'ClassDef': {
-        for (const dec of node.decorators) {
-          visit(dec, scope);
-        }
-        for (const tp of node.typeParams) {
-          visit(tp, scope);
-        }
-        for (const base of node.bases) {
-          visit(base, scope);
-        }
-        const inner: Scope = { kind: 'class', inLoop: false, inTry: false, allowAwait: false, paramNames: new Set() };
-        for (const stmt of node.body) {
-          visit(stmt, inner);
-        }
-        return;
-      }
-      case 'For': {
-        if (node.isAsync && scope.kind !== 'async_function') {
-          errors.push({ message: "'async for' outside async function", start: node.start, end: node.start + 9 });
-        }
-        visit(node.target, scope);
-        visit(node.iter, scope);
-        const loopScope: Scope = { ...scope, inLoop: true };
-        for (const stmt of node.body) {
-          visit(stmt, loopScope);
-        }
-        for (const stmt of node.orelse) {
-          visit(stmt, scope);
-        }
-        return;
-      }
-      case 'While': {
-        visit(node.test, scope);
-        const loopScope: Scope = { ...scope, inLoop: true };
-        for (const stmt of node.body) {
-          visit(stmt, loopScope);
-        }
-        for (const stmt of node.orelse) {
-          visit(stmt, scope);
-        }
-        return;
-      }
-      case 'With': {
-        if (node.isAsync && scope.kind !== 'async_function') {
-          errors.push({ message: "'async with' outside async function", start: node.start, end: node.start + 10 });
-        }
-        eachChild(node, (child) => visit(child, scope));
-        return;
-      }
-      case 'Return': {
-        if (scope.kind !== 'function' && scope.kind !== 'async_function') {
-          errors.push({ message: "'return' outside function", start: node.start, end: node.end });
-        } else if (scope.kind === 'async_function' && node.value && scope.asyncGenState) {
-          scope.asyncGenState.returnValues.push(node);
-        }
-        eachChild(node, (child) => visit(child, scope));
-        return;
-      }
-      case 'Yield': {
-        if (scope.kind !== 'function' && scope.kind !== 'async_function') {
-          errors.push({ message: "'yield' outside function", start: node.start, end: node.end });
-        } else if (node.from && scope.kind === 'async_function') {
-          errors.push({ message: "'yield from' inside async function", start: node.start, end: node.end });
-        }
-        if (scope.kind === 'async_function' && scope.asyncGenState) {
-          scope.asyncGenState.hasYield = true;
-        }
-        eachChild(node, (child) => visit(child, scope));
-        return;
-      }
-      case 'Await': {
-        if (!scope.allowAwait) {
-          errors.push({ message: "'await' outside async function", start: node.start, end: node.end });
-        }
-        eachChild(node, (child) => visit(child, scope));
-        return;
-      }
-      case 'Comprehension': {
-        const comp = node as Comprehension;
-        const innerScope: Scope = comp.compKind === 'gen' ? { ...scope, allowAwait: true } : scope;
-        for (let i = 0; i < comp.clauses.length; i++) {
-          const cl = comp.clauses[i];
-          if (cl.isAsync && !innerScope.allowAwait) {
-            errors.push({ message: "'async for' outside async function", start: cl.start, end: cl.start + 9 });
-          }
-          visit(cl.iter, i === 0 ? scope : innerScope);
-          visit(cl.target, innerScope);
-          for (const cond of cl.ifs) {
-            visit(cond, innerScope);
-          }
-        }
-        if (comp.element) visit(comp.element, innerScope);
-        if (comp.value) visit(comp.value, innerScope);
-        return;
-      }
-      case 'Break': {
-        if (!scope.inLoop) {
-          errors.push({ message: "'break' outside loop", start: node.start, end: node.end });
-        }
-        return;
-      }
-      case 'Continue': {
-        if (!scope.inLoop) {
-          errors.push({ message: "'continue' not properly in loop", start: node.start, end: node.end });
-        }
-        return;
-      }
-      case 'Nonlocal': {
-        if (scope.kind === 'module') {
-          errors.push({ message: 'nonlocal declaration not allowed at module level', start: node.start, end: node.end });
-        } else {
-          for (const id of node.names) {
-            if (scope.paramNames.has(id.name)) {
-              errors.push({ message: `name '${id.name}' is parameter and nonlocal`, start: id.start, end: id.end });
-            }
-          }
-        }
-        return;
-      }
-      case 'Global': {
-        for (const id of node.names) {
-          if (scope.paramNames.has(id.name)) {
-            errors.push({ message: `name '${id.name}' is parameter and global`, start: id.start, end: id.end });
-          }
-        }
-        return;
-      }
-      case 'Import': {
-        if (node.lazy) {
-          if (scope.kind === 'function' || scope.kind === 'async_function') {
-            errors.push({ message: 'lazy import not allowed inside functions', start: node.start, end: node.end });
-          } else if (scope.kind === 'class') {
-            errors.push({ message: 'lazy import not allowed inside classes', start: node.start, end: node.end });
-          } else if (scope.inTry) {
-            errors.push({ message: 'lazy import not allowed inside try/except blocks', start: node.start, end: node.end });
-          }
-        }
-        return;
-      }
-      case 'ImportFrom': {
-        if (node.lazy) {
-          if (scope.kind === 'function' || scope.kind === 'async_function') {
-            errors.push({ message: 'lazy import not allowed inside functions', start: node.start, end: node.end });
-          } else if (scope.kind === 'class') {
-            errors.push({ message: 'lazy import not allowed inside classes', start: node.start, end: node.end });
-          } else if (scope.inTry) {
-            errors.push({ message: 'lazy import not allowed inside try/except blocks', start: node.start, end: node.end });
-          } else if (node.names.some((a) => a.star)) {
-            errors.push({ message: 'lazy from ... import * is not allowed', start: node.start, end: node.end });
-          } else if (node.level === 0 && node.module.length === 1 && node.module[0].name === '__future__') {
-            errors.push({ message: 'lazy from __future__ import is not allowed', start: node.start, end: node.end });
-          }
-        }
-        return;
-      }
-      case 'Call': {
-        checkCallArgs(node, errors);
-        eachChild(node, (child) => visit(child, scope));
-        return;
-      }
-      case 'Try': {
-        checkTry(node, errors);
-        const tryScope: Scope = { ...scope, inTry: true };
-        eachChild(node, (child) => visit(child, tryScope));
-        return;
-      }
-      default:
-        eachChild(node, (child) => visit(child, scope));
-    }
-  };
-
   // `from __future__ import ...` must appear before any non-docstring, non-__future__ statement.
   let futureAllowed = true;
   for (let i = 0; i < module.body.length; i++) {
@@ -366,6 +135,239 @@ export function compileErrors(module: Module): SyntaxError[] {
     }
   }
 
-  visit(module, { kind: 'module', inLoop: false, inTry: false, allowAwait: false, paramNames: new Set() });
+  type Frame =
+    | { node: Node; scope: Scope }
+    | { finalizeAsyncGen: { hasYield: boolean; returnValues: Return[] } };
+
+  const stack: Frame[] = [{ node: module, scope: { kind: 'module', inLoop: false, inTry: false, allowAwait: false, paramNames: new Set() } }];
+  const pushChildren = (node: Node, scope: Scope): void => {
+    const base = stack.length;
+    eachChild(node, (child) => {
+      stack.push({ node: child, scope });
+    });
+    for (let lo = base, hi = stack.length - 1; lo < hi; lo++, hi--) {
+      const tmp = stack[lo];
+      stack[lo] = stack[hi];
+      stack[hi] = tmp;
+    }
+  };
+  const pushList = (nodes: readonly Node[], scope: Scope): void => {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      stack.push({ node: nodes[i], scope });
+    }
+  };
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if ('finalizeAsyncGen' in frame) {
+      if (frame.finalizeAsyncGen.hasYield) {
+        for (const ret of frame.finalizeAsyncGen.returnValues) {
+          errors.push({ message: "'return' with value in async generator", start: ret.start, end: ret.end });
+        }
+      }
+      continue;
+    }
+    const { node, scope } = frame;
+    switch (node.kind) {
+      case 'FunctionDef': {
+        const fn = node as FunctionDef;
+        checkParams(fn.params, errors);
+        const asyncGenState = fn.isAsync ? { hasYield: false, returnValues: [] as Return[] } : undefined;
+        const inner: Scope = {
+          kind: fn.isAsync ? 'async_function' : 'function',
+          inLoop: false,
+          inTry: false,
+          allowAwait: fn.isAsync,
+          paramNames: new Set(fn.params.map((p) => p.name.name).filter(Boolean)),
+          asyncGenState,
+        };
+        if (asyncGenState) {
+          stack.push({ finalizeAsyncGen: asyncGenState });
+        }
+        pushList(fn.body, inner);
+        // Decorators, defaults, annotations, and return type evaluate in the enclosing scope.
+        if (fn.returns) {
+          stack.push({ node: fn.returns, scope });
+        }
+        for (let i = fn.params.length - 1; i >= 0; i--) {
+          const p = fn.params[i];
+          if (p.default) stack.push({ node: p.default, scope });
+          if (p.annotation) stack.push({ node: p.annotation, scope });
+        }
+        pushList(fn.typeParams, scope);
+        pushList(fn.decorators, scope);
+        break;
+      }
+      case 'Lambda': {
+        const lam = node as Lambda;
+        checkParams(lam.params, errors);
+        const inner: Scope = {
+          kind: 'function',
+          inLoop: false,
+          inTry: false,
+          allowAwait: false,
+          paramNames: new Set(lam.params.map((p) => p.name.name).filter(Boolean)),
+        };
+        stack.push({ node: lam.body, scope: inner });
+        for (let i = lam.params.length - 1; i >= 0; i--) {
+          if (lam.params[i].default) {
+            stack.push({ node: lam.params[i].default!, scope });
+          }
+        }
+        break;
+      }
+      case 'ClassDef': {
+        const inner: Scope = { kind: 'class', inLoop: false, inTry: false, allowAwait: false, paramNames: new Set() };
+        pushList(node.body, inner);
+        pushList(node.bases, scope);
+        pushList(node.typeParams, scope);
+        pushList(node.decorators, scope);
+        break;
+      }
+      case 'For': {
+        if (node.isAsync && scope.kind !== 'async_function') {
+          errors.push({ message: "'async for' outside async function", start: node.start, end: node.start + 9 });
+        }
+        const loopScope: Scope = { ...scope, inLoop: true };
+        pushList(node.orelse, scope);
+        pushList(node.body, loopScope);
+        stack.push({ node: node.iter, scope });
+        stack.push({ node: node.target, scope });
+        break;
+      }
+      case 'While': {
+        const loopScope: Scope = { ...scope, inLoop: true };
+        pushList(node.orelse, scope);
+        pushList(node.body, loopScope);
+        stack.push({ node: node.test, scope });
+        break;
+      }
+      case 'With': {
+        if (node.isAsync && scope.kind !== 'async_function') {
+          errors.push({ message: "'async with' outside async function", start: node.start, end: node.start + 10 });
+        }
+        pushChildren(node, scope);
+        break;
+      }
+      case 'Return': {
+        if (scope.kind !== 'function' && scope.kind !== 'async_function') {
+          errors.push({ message: "'return' outside function", start: node.start, end: node.end });
+        } else if (scope.kind === 'async_function' && node.value && scope.asyncGenState) {
+          scope.asyncGenState.returnValues.push(node);
+        }
+        pushChildren(node, scope);
+        break;
+      }
+      case 'Yield': {
+        if (scope.kind !== 'function' && scope.kind !== 'async_function') {
+          errors.push({ message: "'yield' outside function", start: node.start, end: node.end });
+        } else if (node.from && scope.kind === 'async_function') {
+          errors.push({ message: "'yield from' inside async function", start: node.start, end: node.end });
+        }
+        if (scope.kind === 'async_function' && scope.asyncGenState) {
+          scope.asyncGenState.hasYield = true;
+        }
+        pushChildren(node, scope);
+        break;
+      }
+      case 'Await': {
+        if (!scope.allowAwait) {
+          errors.push({ message: "'await' outside async function", start: node.start, end: node.end });
+        }
+        pushChildren(node, scope);
+        break;
+      }
+      case 'Comprehension': {
+        const comp = node as Comprehension;
+        const innerScope: Scope = comp.compKind === 'gen' ? { ...scope, allowAwait: true } : scope;
+        if (comp.value) stack.push({ node: comp.value, scope: innerScope });
+        if (comp.element) stack.push({ node: comp.element, scope: innerScope });
+        for (let i = comp.clauses.length - 1; i >= 0; i--) {
+          const cl = comp.clauses[i];
+          if (cl.isAsync && !innerScope.allowAwait) {
+            errors.push({ message: "'async for' outside async function", start: cl.start, end: cl.start + 9 });
+          }
+          pushList(cl.ifs, innerScope);
+          stack.push({ node: cl.target, scope: innerScope });
+          stack.push({ node: cl.iter, scope: i === 0 ? scope : innerScope });
+        }
+        break;
+      }
+      case 'Break': {
+        if (!scope.inLoop) {
+          errors.push({ message: "'break' outside loop", start: node.start, end: node.end });
+        }
+        break;
+      }
+      case 'Continue': {
+        if (!scope.inLoop) {
+          errors.push({ message: "'continue' not properly in loop", start: node.start, end: node.end });
+        }
+        break;
+      }
+      case 'Nonlocal': {
+        if (scope.kind === 'module') {
+          errors.push({ message: 'nonlocal declaration not allowed at module level', start: node.start, end: node.end });
+        } else {
+          for (const id of node.names) {
+            if (scope.paramNames.has(id.name)) {
+              errors.push({ message: `name '${id.name}' is parameter and nonlocal`, start: id.start, end: id.end });
+            }
+          }
+        }
+        break;
+      }
+      case 'Global': {
+        for (const id of node.names) {
+          if (scope.paramNames.has(id.name)) {
+            errors.push({ message: `name '${id.name}' is parameter and global`, start: id.start, end: id.end });
+          }
+        }
+        break;
+      }
+      case 'Import': {
+        if (node.lazy) {
+          if (scope.kind === 'function' || scope.kind === 'async_function') {
+            errors.push({ message: 'lazy import not allowed inside functions', start: node.start, end: node.end });
+          } else if (scope.kind === 'class') {
+            errors.push({ message: 'lazy import not allowed inside classes', start: node.start, end: node.end });
+          } else if (scope.inTry) {
+            errors.push({ message: 'lazy import not allowed inside try/except blocks', start: node.start, end: node.end });
+          }
+        }
+        break;
+      }
+      case 'ImportFrom': {
+        if (node.lazy) {
+          if (scope.kind === 'function' || scope.kind === 'async_function') {
+            errors.push({ message: 'lazy import not allowed inside functions', start: node.start, end: node.end });
+          } else if (scope.kind === 'class') {
+            errors.push({ message: 'lazy import not allowed inside classes', start: node.start, end: node.end });
+          } else if (scope.inTry) {
+            errors.push({ message: 'lazy import not allowed inside try/except blocks', start: node.start, end: node.end });
+          } else if (node.names.some((a) => a.star)) {
+            errors.push({ message: 'lazy from ... import * is not allowed', start: node.start, end: node.end });
+          } else if (node.level === 0 && node.module.length === 1 && node.module[0].name === '__future__') {
+            errors.push({ message: 'lazy from __future__ import is not allowed', start: node.start, end: node.end });
+          }
+        }
+        break;
+      }
+      case 'Call': {
+        checkCallArgs(node, errors);
+        pushChildren(node, scope);
+        break;
+      }
+      case 'Try': {
+        checkTry(node, errors);
+        const tryScope: Scope = { ...scope, inTry: true };
+        pushChildren(node, tryScope);
+        break;
+      }
+      default:
+        pushChildren(node, scope);
+    }
+  }
+
   return errors;
 }

@@ -87,16 +87,20 @@ export class Workspace implements vscode.Disposable {
   private readonly declChanged = new vscode.EventEmitter<string>();
   readonly onDidChangeDeclarations = this.declChanged.event;
   private readonly disposables: vscode.Disposable[] = [this.changed, this.declChanged];
+  private disposed = false;
 
   constructor(private readonly stubsFolder: vscode.Uri, private readonly log: vscode.LogOutputChannel) {
     const watcher = vscode.workspace.createFileSystemWatcher('**/*.{py,pyi}');
     let changeTimer: ReturnType<typeof setTimeout> | undefined;
     const fireChangedSoon = (): void => {
+      if (this.disposed) return;
       clearTimeout(changeTimer);
-      changeTimer = setTimeout(() => this.changed.fire(), 150);
+      changeTimer = setTimeout(() => {
+        if (!this.disposed) this.changed.fire();
+      }, 150);
     };
     const fromDisk = (uri: vscode.Uri): void => {
-      if (!this.open.has(uri.toString()) && this.isIndexable(uri) && !this.excluded(uri)) {
+      if (!this.disposed && !this.open.has(uri.toString()) && this.isIndexable(uri) && !this.excluded(uri)) {
         void this.indexFile(uri, this.moduleNameFor(uri), this.maxFileSize(uri)).then(fireChangedSoon);
       }
     };
@@ -145,14 +149,19 @@ export class Workspace implements vscode.Disposable {
           }
         }
       }
-      if (mutated) {
+      if (mutated && !this.disposed) {
         this.changed.fire();
       }
     };
 
     const later = (): void => {
+      if (this.disposed) return;
       clearTimeout(settle);
-      settle = setTimeout(() => void settled().catch((e) => this.log.debug(`Folders not updated: ${String(e)}`)), FOLDER_SETTLE_MS);
+      settle = setTimeout(() => {
+        if (!this.disposed) {
+          void settled().catch((e) => this.log.debug(`Folders not updated: ${String(e)}`));
+        }
+      }, FOLDER_SETTLE_MS);
     };
 
     const isNoisePath = (p: string): boolean => /\/(?:\.git|node_modules|__pycache__|\.venv|venv|\.pytest_cache|\.mypy_cache|\.ruff_cache)(?:\/|$)/i.test(p);
@@ -226,6 +235,7 @@ export class Workspace implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
     vscode.Disposable.from(...this.disposables).dispose();
   }
 
@@ -304,6 +314,9 @@ export class Workspace implements vscode.Disposable {
     const external = this.isExternal(key);
     const modName = external ? (this.index.files.get(key)?.moduleName ?? this.moduleNameFor(document.uri)) : this.moduleNameFor(document.uri);
     const doc = openDoc(key, document.getText(), modName, isStub);
+    if (document.isClosed) {
+      return doc;
+    }
     this.open.set(key, { version: document.version, doc });
     if (!external && this.isIndexable(document.uri)) {
       const prev = this.index.files.get(key);

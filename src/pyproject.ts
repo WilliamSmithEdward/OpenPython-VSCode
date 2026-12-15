@@ -63,17 +63,21 @@ async function readInstalledPackages(folder: vscode.WorkspaceFolder): Promise<Ma
       continue;
     }
     const distInfos = entries.filter((entry) => entry.endsWith('.dist-info'));
-    await Promise.all(distInfos.map(async (entry) => {
-      const metaPath = join(sp!, entry, 'METADATA');
-      try {
-        const parsed = parseDistInfoMetadata(await readFile(metaPath, 'utf8'));
-        if (parsed) {
-          out.set(parsed.name, parsed.version);
+    // Read METADATA files in bounded batches to avoid EMFILE on large virtualenvs.
+    const BATCH_SIZE = 32;
+    for (let i = 0; i < distInfos.length; i += BATCH_SIZE) {
+      await Promise.all(distInfos.slice(i, i + BATCH_SIZE).map(async (entry) => {
+        const metaPath = join(sp!, entry, 'METADATA');
+        try {
+          const parsed = parseDistInfoMetadata(await readFile(metaPath, 'utf8'));
+          if (parsed) {
+            out.set(parsed.name, parsed.version);
+          }
+        } catch {
+          // Ignore missing/unreadable metadata
         }
-      } catch {
-        // Ignore missing/unreadable metadata
-      }
-    }));
+      }));
+    }
     break;
   }
   return out;
@@ -111,6 +115,14 @@ export function registerPyproject(): vscode.Disposable[] {
         pkgCache.clear();
       }
     }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      pkgCache.clear();
+    }),
+    {
+      dispose: () => {
+        pkgCache.clear();
+      },
+    },
     vscode.commands.registerCommand('openpython.runScript', async (target: string, folderUri?: vscode.Uri) => {
       if (!vscode.workspace.isTrusted) return;
       const folder = folderUri ? vscode.workspace.getWorkspaceFolder(folderUri) : vscode.workspace.workspaceFolders?.[0];

@@ -4,7 +4,7 @@
  * Formatters (Ruff format, Black) run via stdin and verify the result parses.
  * Nothing runs in an untrusted workspace.
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import * as vscode from 'vscode';
@@ -157,28 +157,78 @@ interface Ran {
   failed?: string;
 }
 
-function run(command: string[], args: string[], cwd: string, input: string | undefined, token?: vscode.CancellationToken): Promise<Ran> {
+const MAX_TOOL_OUTPUT_BYTES = 16 * 1024 * 1024;
+const TOOL_TIMEOUT_MS = 60_000;
+
+function run(
+  command: string[],
+  args: string[],
+  cwd: string,
+  input: string | undefined,
+  token?: vscode.CancellationToken,
+  activeChildren?: Set<ChildProcess>,
+  timeoutMs = TOOL_TIMEOUT_MS,
+): Promise<Ran> {
   if (token?.isCancellationRequested) {
     return Promise.resolve({ stdout: '', stderr: '', code: null });
   }
+  if (command.length === 0 || !command[0]) {
+    return Promise.resolve({ stdout: '', stderr: '', code: null, failed: 'Empty command' });
+  }
   return new Promise((resolve) => {
-    const child = spawn(command[0], [...command.slice(1), ...args], { cwd, windowsHide: true });
+    let child: ChildProcess;
+    try {
+      child = spawn(command[0], [...command.slice(1), ...args], { cwd, windowsHide: true });
+    } catch (error) {
+      resolve({ stdout: '', stderr: '', code: null, failed: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    activeChildren?.add(child);
     const out: Buffer[] = [];
     const err: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let overflowed = false;
+    let timedOut = false;
+    let settled = false;
+    const finish = (result: Ran): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cancel?.dispose();
+      activeChildren?.delete(child);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, timeoutMs);
     const cancel = token?.onCancellationRequested(() => child.kill());
-    child.stdout.on('data', (chunk: Buffer) => void out.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => void err.push(chunk));
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (outBytes + chunk.length <= MAX_TOOL_OUTPUT_BYTES) {
+        out.push(chunk);
+        outBytes += chunk.length;
+      } else if (!overflowed) {
+        overflowed = true;
+        child.kill();
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (errBytes + chunk.length <= MAX_TOOL_OUTPUT_BYTES) {
+        err.push(chunk);
+        errBytes += chunk.length;
+      }
+    });
     const text = (chunks: Buffer[]): string => Buffer.concat(chunks).toString('utf8');
     child.on('error', (error: NodeJS.ErrnoException) => {
-      cancel?.dispose();
-      resolve({ stdout: text(out), stderr: text(err), code: null, failed: error.code === 'ENOENT' ? `'${command[0]}' was not found` : error.message });
+      finish({ stdout: text(out), stderr: text(err), code: null, failed: error.code === 'ENOENT' ? `'${command[0]}' was not found` : error.message });
     });
     child.on('close', (code) => {
-      cancel?.dispose();
-      resolve({ stdout: text(out), stderr: text(err), code });
+      const failed = timedOut ? 'Timed out' : overflowed ? 'Output exceeded size limit' : undefined;
+      finish({ stdout: text(out), stderr: text(err), code, failed });
     });
-    child.stdin.on('error', () => undefined);
-    child.stdin.end(input);
+    child.stdin?.on('error', () => undefined);
+    child.stdin?.end(input);
   });
 }
 
@@ -199,6 +249,8 @@ export interface Tools {
 export function registerTools(log: vscode.LogOutputChannel): Tools {
   const collections = new Map(ANALYZERS.map((t) => [t, vscode.languages.createDiagnosticCollection(`openpython-${t.section}`)]));
   const running = new Map<string, Set<string> | undefined>();
+  const activeChildren = new Set<ChildProcess>();
+  let disposed = false;
 
   const analyse = async (tool: Analyzer, folder: vscode.WorkspaceFolder, files?: vscode.Uri[]): Promise<void> => {
     if (!vscode.workspace.isTrusted || !hasAnalyzer(folder, tool)) {
@@ -220,7 +272,10 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
       const cmd = toolCommand(folder, tool.section, tool.bin);
       const args = tool.args((files ?? []).map(fromFolder));
       log.info(`> ${[...cmd, ...args].join(' ')}`);
-      const ran = await run(cmd, args, folder.uri.fsPath, undefined);
+      const ran = await run(cmd, args, folder.uri.fsPath, undefined, undefined, activeChildren);
+      if (disposed) {
+        return;
+      }
       const abnormal = ran.failed !== undefined
         || (ran.code !== 0 && ran.code !== 1 && !ran.stdout.trim())
         || (ran.code !== 0 && !ran.stdout.trim() && ran.stderr.trim().length > 0);
@@ -271,13 +326,17 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
           col.set(vscode.Uri.parse(uri), list);
         }
       }
+    } catch (error) {
+      log.warn(`${tool.name} failed: ${String(error)}`);
     } finally {
       const queued = running.get(key);
       running.delete(key);
-      if (queued === undefined) {
-        void analyse(tool, folder);
-      } else if (queued.size > 0) {
-        void analyse(tool, folder, [...queued].map((u) => vscode.Uri.parse(u)));
+      if (!disposed) {
+        if (queued === undefined) {
+          void analyse(tool, folder);
+        } else if (queued.size > 0) {
+          void analyse(tool, folder, [...queued].map((u) => vscode.Uri.parse(u)));
+        }
       }
     }
   };
@@ -304,7 +363,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
     const cmd = toolCommand(folder, tool.section, tool.bin);
     const args = tool.args(fromFolder(uri));
-    const ran = await run(cmd, args, folder.uri.fsPath, src, token);
+    const ran = await run(cmd, args, folder.uri.fsPath, src, token, activeChildren);
     if (token?.isCancellationRequested) {
       return { edits: [] };
     }
@@ -348,7 +407,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
       const rangeSpec = `${range.start.line + 1}:${range.start.character + 1}-${range.end.line + 1}:${range.end.character + 1}`;
       args.splice(args.length - 1, 0, '--range', rangeSpec);
     }
-    const ran = await run(cmd, args, folder.uri.fsPath, src, token);
+    const ran = await run(cmd, args, folder.uri.fsPath, src, token, activeChildren);
     if (token?.isCancellationRequested || document.version !== version) {
       return [];
     }
@@ -427,7 +486,21 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
   });
 
   return {
-    disposables: [saveSub, deleteSub, renameSub, ...collections.values()],
+    disposables: [
+      saveSub,
+      deleteSub,
+      renameSub,
+      {
+        dispose: () => {
+          disposed = true;
+          for (const child of activeChildren) {
+            if (!child.killed) child.kill();
+          }
+          activeChildren.clear();
+        },
+      },
+      ...collections.values(),
+    ],
     format,
     formatText,
     analyseWorkspace,
