@@ -48,13 +48,15 @@ export function unquoteDocstring(raw: string): string {
   for (let i = 1; i < lines.length; i++) {
     dedented.push(minIndent < Infinity ? lines[i].slice(minIndent).trimEnd() : lines[i].trimEnd());
   }
-  while (dedented.length > 0 && dedented[0] === '') {
-    dedented.shift();
+  let startIdx = 0;
+  let endIdx = dedented.length;
+  while (startIdx < endIdx && dedented[startIdx] === '') {
+    startIdx++;
   }
-  while (dedented.length > 0 && dedented[dedented.length - 1] === '') {
-    dedented.pop();
+  while (endIdx > startIdx && dedented[endIdx - 1] === '') {
+    endIdx--;
   }
-  return dedented.join('\n');
+  return dedented.slice(startIdx, endIdx).join('\n');
 }
 
 export function parseDocstring(raw: string | undefined): DocInfo {

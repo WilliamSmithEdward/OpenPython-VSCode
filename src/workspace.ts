@@ -99,9 +99,30 @@ export class Workspace implements vscode.Disposable {
         if (!this.disposed) this.changed.fire();
       }, 150);
     };
+    // Bounded queue for watcher-triggered disk indexing to avoid EMFILE bursts on git checkout/pull.
+    const diskQueue = new Map<string, vscode.Uri>();
+    let diskActive = 0;
+    const DISK_CONCURRENCY = 32;
+    const pumpDiskQueue = (): void => {
+      while (!this.disposed && diskActive < DISK_CONCURRENCY && diskQueue.size > 0) {
+        const nextEntry = diskQueue.entries().next().value as [string, vscode.Uri] | undefined;
+        if (!nextEntry) break;
+        const [key, uri] = nextEntry;
+        diskQueue.delete(key);
+        if (this.open.has(key) || !this.isIndexable(uri) || this.excluded(uri)) continue;
+        diskActive++;
+        void this.indexFile(uri, this.moduleNameFor(uri), this.maxFileSize(uri))
+          .finally(() => {
+            diskActive--;
+            fireChangedSoon();
+            pumpDiskQueue();
+          });
+      }
+    };
     const fromDisk = (uri: vscode.Uri): void => {
       if (!this.disposed && !this.open.has(uri.toString()) && this.isIndexable(uri) && !this.excluded(uri)) {
-        void this.indexFile(uri, this.moduleNameFor(uri), this.maxFileSize(uri)).then(fireChangedSoon);
+        diskQueue.set(uri.toString(), uri);
+        pumpDiskQueue();
       }
     };
 
@@ -131,16 +152,19 @@ export class Workspace implements vscode.Disposable {
       created.clear();
       const topUris = [...uris].filter((t) => !within(uris, t)).map((t) => vscode.Uri.parse(t));
       for (let idx = 0; idx < topUris.length; idx += BATCH) {
+        if (this.disposed) return;
         const chunk = topUris.slice(idx, idx + BATCH);
         const stats = await Promise.all(
           chunk.map((uri) => Promise.resolve(vscode.workspace.fs.stat(uri)).then((stat) => ({ uri, stat }), () => ({ uri, stat: undefined }))),
         );
         for (const { uri, stat } of stats) {
+          if (this.disposed) return;
           if (stat && stat.type & vscode.FileType.Directory) {
             const maxSize = this.maxFileSize(uri);
             const files = (await vscode.workspace.findFiles(new vscode.RelativePattern(uri, '**/*.{py,pyi}'), this.excludeGlob()))
               .filter((file) => !this.open.has(file.toString()) && !this.index.files.has(file.toString()));
             for (let i = 0; i < files.length; i += BATCH) {
+              if (this.disposed) return;
               await Promise.all(files.slice(i, i + BATCH).map((f) => this.indexFile(f, this.moduleNameFor(f), maxSize)));
             }
             if (files.length > 0) {
@@ -182,13 +206,14 @@ export class Workspace implements vscode.Disposable {
           later();
         }
       }),
-      { dispose: () => { clearTimeout(settle); clearTimeout(changeTimer); } },
+      { dispose: () => { clearTimeout(settle); clearTimeout(changeTimer); diskQueue.clear(); } },
       watcher,
       watcher.onDidCreate(fromDisk),
       watcher.onDidChange(fromDisk),
       watcher.onDidDelete((uri) => {
+        diskQueue.delete(uri.toString());
         this.forget(uri.toString());
-        this.changed.fire();
+        fireChangedSoon();
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
         if (event.document.languageId === 'python') {
@@ -533,6 +558,7 @@ export class Workspace implements vscode.Disposable {
 
   scan(): Promise<void> {
     this.ready = this.ready.catch(() => undefined).then(async () => {
+      if (this.disposed) return;
       const started = Date.now();
       this.indexing = true;
       this.changed.fire();
@@ -555,6 +581,7 @@ export class Workspace implements vscode.Disposable {
 
         // 1. Bundled stdlib stubs.
         const stubEntries = await Promise.resolve(vscode.workspace.fs.readDirectory(this.stubsFolder)).catch(() => []);
+        if (this.disposed) return;
         const stubItems = stubEntries
           .filter(([name]) => name.endsWith('.pyi'))
           .map(([name]) => {
@@ -567,33 +594,43 @@ export class Workspace implements vscode.Disposable {
         const wsFiles = (await vscode.workspace.findFiles('**/*.{py,pyi}', this.excludeGlob()))
           .filter((uri) => !this.open.has(uri.toString()))
           .map((uri) => ({ uri, moduleName: this.moduleNameFor(uri) }));
+        if (this.disposed) return;
 
         const maxSize = this.maxFileSize();
         // Bundled stdlib stubs are always indexed regardless of the user's maxFileSize setting.
         for (let i = 0; i < stubItems.length; i += BATCH) {
+          if (this.disposed) return;
           await Promise.all(stubItems.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, Number.POSITIVE_INFINITY)));
         }
         for (let i = 0; i < wsFiles.length; i += BATCH) {
+          if (this.disposed) return;
           await Promise.all(wsFiles.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize)));
         }
 
         // 3. Active virtual environment site-packages (when enabled).
-        if (vscode.workspace.getConfiguration('openpython.index').get<boolean>('sitePackages', true)) {
+        if (!this.disposed && vscode.workspace.getConfiguration('openpython.index').get<boolean>('sitePackages', true)) {
           for (const folder of vscode.workspace.workspaceFolders ?? []) {
+            if (this.disposed) return;
             const sp = await this.findSitePackages(folder);
-            if (sp) {
+            if (sp && !this.disposed) {
               await this.indexSitePackages(sp, maxSize);
             }
           }
         }
 
-        this.log.info(`Indexed ${this.index.files.size} files, ${this.index.symbolCount} symbols, in ${Date.now() - started} ms.`);
+        if (!this.disposed) {
+          this.log.info(`Indexed ${this.index.files.size} files, ${this.index.symbolCount} symbols, in ${Date.now() - started} ms.`);
+        }
       } catch (error) {
-        this.log.error(`Workspace indexing failed: ${String(error)}`);
+        if (!this.disposed) {
+          this.log.error(`Workspace indexing failed: ${String(error)}`);
+        }
       } finally {
         this.indexing = false;
         this.indexed = true;
-        this.changed.fire();
+        if (!this.disposed) {
+          this.changed.fire();
+        }
       }
     });
     return this.ready;
