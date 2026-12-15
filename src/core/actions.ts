@@ -285,13 +285,15 @@ export function codeActions(doc: Doc, range: Span, problems: readonly Problem[],
         }
       } else {
         // Fallback for unused imports outside the top block or inside commented import blocks.
+        const impPath = pathAt(doc.module, p.start);
         let matchedImp: { kind: 'Import' | 'ImportFrom'; start: number; end: number; names: readonly { start: number; end: number }[] } | undefined;
-        walk(doc.module, (n) => {
+        for (let i = impPath.length - 1; i >= 0; i--) {
+          const n = impPath[i];
           if ((n.kind === 'Import' || n.kind === 'ImportFrom') && n.start <= p.start && p.end <= n.end) {
             matchedImp = n;
-            return false;
+            break;
           }
-        });
+        }
         if (matchedImp) {
           if (matchedImp.names.length === 1) {
             const bounds = lineBounds(doc.src, matchedImp.start, matchedImp.end);

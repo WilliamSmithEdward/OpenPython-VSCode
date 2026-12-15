@@ -67,13 +67,18 @@ export function registerJinja(): vscode.Disposable[] {
         if (!isJinjaDocument(document)) return [];
         const { links } = analyzeJinja(document.getText());
         if (links.length === 0) return [];
-        const unique = [...new Set(links.map((l) => l.template.replace(/^\/+/, '')).filter(Boolean))];
+        const templates = [...new Set(links.map((l) => l.template.replace(/^\/+/, '')).filter(Boolean))];
         const resolved = new Map<string, vscode.Uri | undefined>();
-        await Promise.all(unique.map(async (clean) => {
-          if (token.isCancellationRequested) return;
-          const found = await vscode.workspace.findFiles(`**/${clean}`, '**/{node_modules,.venv,venv,env}/**', 1, token);
-          resolved.set(clean, found[0]);
-        }));
+        const BATCH_SIZE = 16;
+        for (let i = 0; i < templates.length; i += BATCH_SIZE) {
+          if (token.isCancellationRequested) return [];
+          await Promise.all(templates.slice(i, i + BATCH_SIZE).map(async (clean) => {
+            if (token.isCancellationRequested) return;
+            const found = await vscode.workspace.findFiles(`**/${clean}`, '**/{node_modules,.venv,venv,env}/**', 1, token);
+            resolved.set(clean, found[0]);
+          }));
+        }
+        if (token.isCancellationRequested) return [];
         const out: vscode.DocumentLink[] = [];
         for (const l of links) {
           const clean = l.template.replace(/^\/+/, '');

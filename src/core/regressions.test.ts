@@ -13,7 +13,7 @@ import { dependencyRefs } from './pyproject';
 import { parseCoberturaXml, parsePytestOutput } from './pytest';
 import { folds, todos } from './ranges';
 import { openDoc, Service, unwrapTypeName } from './service';
-import { flake8Report } from './tools';
+import { flake8Report, mypyReport } from './tools';
 import { versionErrors } from './versions';
 
 function moduleNameFor(uri: string): string {
@@ -1285,5 +1285,48 @@ describe('memory leak, ReDoS, and stack-safety regressions', () => {
     const tokens = service.semanticTokens(docs.get('file:///comp.py')!);
     expect(tokens.length).toBeGreaterThan(0);
     expect(performance.now() - t0).toBeLessThan(200);
+  });
+
+  it('avoids O(N^2) backtracking in Cobertura XML, pytest output, mypy output, and Jinja tag stacks', () => {
+    const t0 = performance.now();
+    expect(parseCoberturaXml(`${'<class>'.repeat(40000)}</class>`).size).toBe(0);
+    expect(parsePytestOutput(`${'a.py:: '.repeat(20000)}NOPE`)).toEqual([]);
+    expect(parsePytestOutput('tests/test_a.py::test_ok PASSED')).toEqual([
+      { nodeId: 'tests/test_a.py::test_ok', outcome: 'passed' },
+    ]);
+    const evilMypy = mypyReport(`a:1:error: ${' ['.repeat(40000)}`);
+    expect(evilMypy.problems.length).toBe(1);
+    expect(evilMypy.problems[0].code).toBeUndefined();
+    const normalMypy = mypyReport('app.py:10:5: error: Bad type  [arg-type]\n');
+    expect(normalMypy.problems).toEqual([
+      { file: 'app.py', line: 10, column: 5, severity: 'error', message: 'Bad type', code: 'arg-type' },
+    ]);
+    expect(analyzeJinja(`${'{% block a %}'.repeat(20000)}${'{% endif %}'.repeat(20000)}`).folds).toEqual([]);
+    expect(performance.now() - t0).toBeLessThan(250);
+  });
+
+  it('handles many commented unused imports in codeActions and deeply nested defs in check() linearly', () => {
+    const imports = ['# keep', ...Array.from({ length: 400 }, (_, i) => `import mod_${i}`)].join('\n') + '\n';
+    const impEnv = makeEnv({ 'file:///imps.py': imports });
+    const impDoc = impEnv.docs.get('file:///imps.py')!;
+    const problems = check(impDoc, impEnv.service);
+    const t0 = performance.now();
+    const actions = codeActions(impDoc, { start: 0, end: imports.length }, problems, impEnv.index);
+    expect(actions.length).toBeGreaterThan(0);
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    const lines: string[] = [];
+    for (let d = 0; d < 40; d++) {
+      lines.push(`${'    '.repeat(d)}def f${d}():`);
+    }
+    const innerIndent = '    '.repeat(40);
+    for (let i = 0; i < 400; i++) {
+      lines.push(`${innerIndent}x = ${i}`);
+    }
+    lines.push(`${innerIndent}return x`, '');
+    const nestEnv = makeEnv({ 'file:///nest.py': lines.join('\n') });
+    const t1 = performance.now();
+    expect(() => check(nestEnv.docs.get('file:///nest.py')!, nestEnv.service)).not.toThrow();
+    expect(performance.now() - t1).toBeLessThan(250);
   });
 });

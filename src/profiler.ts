@@ -90,13 +90,17 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
   const markAll = (): void => vscode.window.visibleTextEditors.forEach(mark);
 
   const loadProfile = async (uri: vscode.Uri): Promise<void> => {
+    if (disposed) return;
     let bytes: Uint8Array;
     try {
       bytes = await vscode.workspace.fs.readFile(uri);
     } catch {
-      void vscode.window.showWarningMessage(vscode.l10n.t('Could not read OpenPython profile.'));
+      if (!disposed) {
+        void vscode.window.showWarningMessage(vscode.l10n.t('Could not read OpenPython profile.'));
+      }
       return;
     }
+    if (disposed) return;
     const parsed = parseProfileJson(new TextDecoder().decode(bytes));
     if (!parsed) {
       void vscode.window.showWarningMessage(vscode.l10n.t('Could not read OpenPython profile.'));
@@ -165,6 +169,7 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
       return;
     }
     await vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString())?.save();
+    if (disposed) return;
     const outDir = join(tmpdir(), 'openpython-profiles');
     mkdirSync(outDir, { recursive: true });
     const outFile = join(outDir, `profile.${Date.now()}.json`);
@@ -178,12 +183,21 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
         cancellable: true,
       },
       (_progress, token) => new Promise<void>((resolve) => {
-        const child = spawn(exe, ['-c', PROFILE_SCRIPT], {
-          cwd: folder?.uri.fsPath ?? dirname(uri.fsPath),
-          stdio: 'ignore',
-          windowsHide: true,
-          env: { ...process.env, OPENPYTHON_PROFILE_TARGET: uri.fsPath, OPENPYTHON_PROFILE_OUT: outFile },
-        });
+        let child: ChildProcess;
+        try {
+          child = spawn(exe, ['-c', PROFILE_SCRIPT], {
+            cwd: folder?.uri.fsPath ?? dirname(uri.fsPath),
+            stdio: 'ignore',
+            windowsHide: true,
+            env: { ...process.env, OPENPYTHON_PROFILE_TARGET: uri.fsPath, OPENPYTHON_PROFILE_OUT: outFile },
+          });
+        } catch (err) {
+          if (!disposed) {
+            void vscode.window.showWarningMessage(vscode.l10n.t('Failed to start Python profiler: {0}', err instanceof Error ? err.message : String(err)));
+          }
+          resolve();
+          return;
+        }
         activeChildren.add(child);
         activeTempFiles.add(outFile);
         const cancel = token.onCancellationRequested(() => child.kill());

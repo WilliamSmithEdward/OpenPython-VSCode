@@ -973,7 +973,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
             return new vscode.Location(vscode.Uri.parse(file.uri), new vscode.Position(0, 0));
           }
         }
-        const locs = (await Promise.all(resolved.syms.map(locationOf))).filter((l): l is vscode.Location => l !== undefined);
+        const locs = await locationsOf(resolved.syms);
         return locs.length > 0 ? locs : undefined;
       },
     }),
@@ -999,7 +999,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       async provideTypeDefinition(document, position) {
         const doc = workspace.doc(document);
         const syms = service.typeDefinition(doc, document.offsetAt(position));
-        const locs = (await Promise.all(syms.map(locationOf))).filter((l): l is vscode.Location => l !== undefined);
+        const locs = await locationsOf(syms);
         return locs.length > 0 ? locs : undefined;
       },
     }),
@@ -1047,23 +1047,16 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
       async provideWorkspaceSymbols(query, token) {
         workspace.flush();
         const syms = index.searchSymbols(query, 100, false, (uri) => workspace.isExternal(uri));
-        const textMemo = new Map<string, Promise<Awaited<ReturnType<typeof workspace.textAt>>>>();
-        const getText = (uri: string) => {
-          let p = textMemo.get(uri);
-          if (!p) {
-            p = workspace.textAt(uri);
-            textMemo.set(uri, p);
-          }
-          return p;
-        };
-        const built = await Promise.all(syms.map(async (sym) => {
-          if (token.isCancellationRequested) return undefined;
-          const doc = await getText(sym.uri);
-          if (!doc) return undefined;
+        const texts = await loadTextsBatched(syms, token);
+        if (token.isCancellationRequested) return [];
+        const built: vscode.SymbolInformation[] = [];
+        for (const sym of syms) {
+          const doc = texts.get(sym.uri);
+          if (!doc) continue;
           const loc = new vscode.Location(vscode.Uri.parse(sym.uri), rangeOf(doc, { start: sym.nameStart, end: sym.nameEnd }));
-          return new vscode.SymbolInformation(sym.name, KINDS[sym.kind][0], sym.container ?? '', loc);
-        }));
-        return built.filter((item): item is vscode.SymbolInformation => item !== undefined);
+          built.push(new vscode.SymbolInformation(sym.name, KINDS[sym.kind][0], sym.container ?? '', loc));
+        }
+        return built;
       },
     }),
 

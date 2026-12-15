@@ -524,12 +524,12 @@ export class Workspace implements vscode.Disposable {
   private async indexSitePackages(sitePackages: string, maxSize: number): Promise<void> {
     const collected: { uri: vscode.Uri; moduleName: string }[] = [];
     const walkDir = async (dir: string, depth: number): Promise<void> => {
-      if (depth > 3 || collected.length >= MAX_SITE_PACKAGE_FILES) {
+      if (this.disposed || depth > 3 || collected.length >= MAX_SITE_PACKAGE_FILES) {
         return;
       }
       const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
-        if (collected.length >= MAX_SITE_PACKAGE_FILES) {
+        if (this.disposed || collected.length >= MAX_SITE_PACKAGE_FILES) {
           break;
         }
         if (entry.name.startsWith('.') || entry.name === '__pycache__' || entry.name.endsWith('.dist-info') || entry.name === 'tests' || entry.name === 'test') {
@@ -545,6 +545,7 @@ export class Workspace implements vscode.Disposable {
       }
     };
     await walkDir(sitePackages, 0);
+    if (this.disposed) return;
     // Prioritize `.pyi` stubs first and register all paths as external before indexing
     // so open site-packages documents remain marked external across rescans.
     collected.sort((a, b) => Number(b.uri.path.endsWith('.pyi')) - Number(a.uri.path.endsWith('.pyi')));
@@ -552,6 +553,7 @@ export class Workspace implements vscode.Disposable {
       this.sitePackages.add(item.uri.toString());
     }
     for (let i = 0; i < collected.length; i += BATCH) {
+      if (this.disposed) return;
       await Promise.all(collected.slice(i, i + BATCH).map((item) => this.indexFile(item.uri, item.moduleName, maxSize, true)));
     }
   }

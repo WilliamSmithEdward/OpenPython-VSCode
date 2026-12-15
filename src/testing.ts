@@ -46,6 +46,7 @@ export function registerTesting(workspace: Workspace): Testing {
   };
 
   const syncFile = async (uriStr: string): Promise<void> => {
+    if (disposed) return;
     const uri = vscode.Uri.parse(uriStr);
     const folder = vscode.workspace.getWorkspaceFolder(uri);
     if (!folder || workspace.isExternal(uriStr)) {
@@ -64,7 +65,7 @@ export function registerTesting(workspace: Workspace): Testing {
       return;
     }
     const doc = await workspace.docAt(uriStr);
-    if (!doc || index.files.get(uriStr) !== info) {
+    if (disposed || !doc || index.files.get(uriStr) !== info) {
       return;
     }
     const discovered = discoverTests(doc, rel, index);
@@ -98,6 +99,7 @@ export function registerTesting(workspace: Workspace): Testing {
   };
 
   const syncAll = async (): Promise<void> => {
+    if (disposed) return;
     const gen = ++syncGen;
     const active = new Set<string>();
     const activeUris = new Set<string>();
@@ -118,10 +120,10 @@ export function registerTesting(workspace: Workspace): Testing {
       }
     }
     for (let i = 0; i < toSync.length; i += 32) {
-      if (gen !== syncGen) return;
+      if (disposed || gen !== syncGen) return;
       await Promise.all(toSync.slice(i, i + 32).map((u) => syncFile(u)));
     }
-    if (gen !== syncGen) return;
+    if (disposed || gen !== syncGen) return;
     for (const uriStr of [...syncedInfo.keys()]) {
       if (!activeUris.has(uriStr)) {
         syncedInfo.delete(uriStr);
@@ -220,7 +222,7 @@ export function registerTesting(workspace: Workspace): Testing {
 
     try {
       for (const [folder, folderLeaves] of byFolder) {
-        if (token.isCancellationRequested) break;
+        if (disposed || token.isCancellationRequested) break;
         const byId = new Map(folderLeaves.map((item) => [nodeIdOf(item), item]));
         const configured = vscode.workspace.getConfiguration('openpython.pytest', folder).get<string>('command', '').trim();
         const baseCmd = configured
@@ -529,15 +531,17 @@ export function registerTesting(workspace: Workspace): Testing {
 
         try {
           const first = await runCmd(baseCmd, args);
+          if (disposed) break;
           if (!configured && first.stderr.includes('No module named pytest')) {
             const fallback = await runCmd([pythonExecutable(folder.uri), '-m', 'unittest', 'discover', '-v'], []);
+            if (disposed) break;
             const ok = fallback.code === 0;
             folderLeaves.forEach((item) => (ok ? run.passed(item) : run.failed(item, new vscode.TestMessage('unittest reported failures'))));
           } else {
             reportPytestResults(first.stdout, first.stderr, first.code);
           }
 
-          if (mode === 'coverage') {
+          if (!disposed && mode === 'coverage') {
             const covUri = vscode.Uri.file(covPath);
             const xml = await Promise.resolve(vscode.workspace.fs.readFile(covUri))
               .then((bytes) => new TextDecoder().decode(bytes), () => undefined);
@@ -580,6 +584,7 @@ export function registerTesting(workspace: Workspace): Testing {
       {
         dispose: () => {
           disposed = true;
+          syncGen++;
           clearTimeout(timer);
           fileTimers.forEach((t) => clearTimeout(t));
           fileTimers.clear();
