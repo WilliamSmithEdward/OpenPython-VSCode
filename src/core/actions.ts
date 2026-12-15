@@ -1,7 +1,7 @@
 /**
  * Quick fixes, Organize Imports, and safe refactorings as pure text edits.
  */
-import { pathAt, walk, type ClassDef, type Expr, type FunctionDef, type Node, type Span } from './ast';
+import { eachChild, pathAt, walk, type ClassDef, type Expr, type FunctionDef, type Node, type Span } from './ast';
 import type { Problem } from './checks';
 import type { Index } from './index';
 import type { Doc } from './service';
@@ -463,73 +463,96 @@ const EXTRACTABLE_EXPR_KINDS = new Set<Node['kind']>([
         const assignedInSelection = new Set<string>();
         const freeParams: string[] = [];
         const freeSeen = new Set<string>();
-        const visitTarget = (target: Expr, shadowed: ReadonlySet<string>): void => {
-          if (target.kind === 'Name') {
-            assignedInSelection.add(target.name);
-          } else if (target.kind === 'Starred') {
-            visitTarget(target.value, shadowed);
-          } else if (target.kind === 'Tuple' || target.kind === 'List') {
-            target.items.forEach((it) => visitTarget(it, shadowed));
-          } else if (target.kind === 'Attribute') {
-            visitFree(target.object, shadowed);
-          } else if (target.kind === 'Subscript') {
-            visitFree(target.object, shadowed);
-            visitFree(target.slice, shadowed);
-          }
-        };
-        const visitFree = (node: Node, shadowed: ReadonlySet<string>): void => {
-          if (node.kind === 'Assign') {
-            visitFree(node.value, shadowed);
-            node.targets.forEach((t) => visitTarget(t, shadowed));
-            return;
-          }
-          if (node.kind === 'AnnAssign') {
-            visitFree(node.annotation, shadowed);
-            if (node.value) visitFree(node.value, shadowed);
-            visitTarget(node.target, shadowed);
-            return;
-          }
-          if (node.kind === 'For') {
-            visitFree(node.iter, shadowed);
-            visitTarget(node.target, shadowed);
-            node.body.forEach((st) => visitFree(st, shadowed));
-            node.orelse.forEach((st) => visitFree(st, shadowed));
-            return;
-          }
-          if (node.kind === 'Lambda') {
-            for (const p of node.params) {
-              if (p.default) visitFree(p.default, shadowed);
+        const visitFree = (root: Node, initShadowed: ReadonlySet<string>): void => {
+          type WorkItem = { kind: 'node'; node: Node; shadowed: ReadonlySet<string> } | { kind: 'target'; target: Expr; shadowed: ReadonlySet<string> };
+          const work: WorkItem[] = [{ kind: 'node', node: root, shadowed: initShadowed }];
+          while (work.length > 0) {
+            const item = work.pop()!;
+            if (item.kind === 'target') {
+              const { target, shadowed } = item;
+              if (target.kind === 'Name') {
+                assignedInSelection.add(target.name);
+              } else if (target.kind === 'Starred') {
+                work.push({ kind: 'target', target: target.value, shadowed });
+              } else if (target.kind === 'Tuple' || target.kind === 'List') {
+                for (let i = target.items.length - 1; i >= 0; i--) {
+                  work.push({ kind: 'target', target: target.items[i], shadowed });
+                }
+              } else if (target.kind === 'Attribute') {
+                work.push({ kind: 'node', node: target.object, shadowed });
+              } else if (target.kind === 'Subscript') {
+                work.push({ kind: 'node', node: target.slice, shadowed });
+                work.push({ kind: 'node', node: target.object, shadowed });
+              }
+              continue;
             }
-            const next = new Set(shadowed);
-            for (const p of node.params) {
-              if (p.name.name) next.add(p.name.name);
+            const { node, shadowed } = item;
+            if (node.kind === 'Assign') {
+              for (let i = node.targets.length - 1; i >= 0; i--) {
+                work.push({ kind: 'target', target: node.targets[i], shadowed });
+              }
+              work.push({ kind: 'node', node: node.value, shadowed });
+              continue;
             }
-            visitFree(node.body, next);
-            return;
-          }
-          if (node.kind === 'Comprehension') {
-            const next = new Set(shadowed);
-            for (const cl of node.clauses) {
-              visitFree(cl.iter, next);
-              collectNames(cl.target, next);
-              cl.ifs.forEach((cond) => visitFree(cond, next));
+            if (node.kind === 'AnnAssign') {
+              work.push({ kind: 'target', target: node.target, shadowed });
+              if (node.value) work.push({ kind: 'node', node: node.value, shadowed });
+              work.push({ kind: 'node', node: node.annotation, shadowed });
+              continue;
             }
-            if (node.element) visitFree(node.element, next);
-            if (node.value) visitFree(node.value, next);
-            return;
-          }
-          if (node.kind === 'Name') {
-            if (fnLocals.has(node.name) && !assignedInSelection.has(node.name) && !shadowed.has(node.name) && !freeSeen.has(node.name)) {
-              freeSeen.add(node.name);
-              freeParams.push(node.name);
+            if (node.kind === 'For') {
+              for (let i = node.orelse.length - 1; i >= 0; i--) work.push({ kind: 'node', node: node.orelse[i], shadowed });
+              for (let i = node.body.length - 1; i >= 0; i--) work.push({ kind: 'node', node: node.body[i], shadowed });
+              work.push({ kind: 'target', target: node.target, shadowed });
+              work.push({ kind: 'node', node: node.iter, shadowed });
+              continue;
             }
-            return;
+            if (node.kind === 'Lambda') {
+              const next = new Set(shadowed);
+              for (const p of node.params) {
+                if (p.name.name) next.add(p.name.name);
+              }
+              work.push({ kind: 'node', node: node.body, shadowed: next });
+              for (let i = node.params.length - 1; i >= 0; i--) {
+                if (node.params[i].default) work.push({ kind: 'node', node: node.params[i].default!, shadowed });
+              }
+              continue;
+            }
+            if (node.kind === 'Comprehension') {
+              const next = new Set(shadowed);
+              const clauseScopes: { cl: (typeof node.clauses)[number]; iterScope: ReadonlySet<string>; ifScope: ReadonlySet<string> }[] = [];
+              for (const cl of node.clauses) {
+                const iterScope = new Set(next);
+                collectNames(cl.target, next);
+                const ifScope = new Set(next);
+                clauseScopes.push({ cl, iterScope, ifScope });
+              }
+              if (node.value) work.push({ kind: 'node', node: node.value, shadowed: next });
+              if (node.element) work.push({ kind: 'node', node: node.element, shadowed: next });
+              for (let i = clauseScopes.length - 1; i >= 0; i--) {
+                const { cl, iterScope, ifScope } = clauseScopes[i];
+                for (let j = cl.ifs.length - 1; j >= 0; j--) work.push({ kind: 'node', node: cl.ifs[j], shadowed: ifScope });
+                work.push({ kind: 'node', node: cl.iter, shadowed: iterScope });
+              }
+              continue;
+            }
+            if (node.kind === 'Name') {
+              if (fnLocals.has(node.name) && !assignedInSelection.has(node.name) && !shadowed.has(node.name) && !freeSeen.has(node.name)) {
+                freeSeen.add(node.name);
+                freeParams.push(node.name);
+              }
+              continue;
+            }
+            const base = work.length;
+            eachChild(node, (child) => {
+              work.push({ kind: 'node', node: child, shadowed });
+            });
+            for (let lo = base, hi = work.length - 1; lo < hi; lo++, hi--) {
+              const tmp = work[lo];
+              work[lo] = work[hi];
+              work[hi] = tmp;
+            }
           }
-          walk(node, (child) => {
-            if (child === node) return;
-            visitFree(child, shadowed);
-            return false;
-          });
         };
         const emptyShadow = new Set<string>();
         let hasControlFlow = false;

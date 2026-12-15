@@ -87,13 +87,26 @@ export function parseDocstring(raw: string | undefined): DocInfo {
     if (/^:type\s+\*{0,2}\w+\s*:/.test(trimmed)) {
       continue;
     }
-    const restParam = /^:(?:param|arg|argument|key|keyword)\s+(?:[^:]+\s+)?(\*{0,2}\w+)\s*:\s*(.*)$/.exec(trimmed);
-    if (restParam) {
-      section = 'args';
-      currentParam = restParam[1].replace(/^\*+/, '');
-      paramIndent = 0;
-      params[currentParam] = restParam[2].trim();
-      continue;
+    // Avoid regex backtracking on long `:param ...` lines without a closing `:`.
+    if (trimmed.startsWith(':')) {
+      const secondColon = trimmed.indexOf(':', 1);
+      if (secondColon > 1) {
+        const headerParts = trimmed.slice(1, secondColon).trim().split(/\s+/);
+        const directive = headerParts[0];
+        if (
+          (directive === 'param' || directive === 'arg' || directive === 'argument' || directive === 'key' || directive === 'keyword')
+          && headerParts.length >= 2
+        ) {
+          const rawName = headerParts[headerParts.length - 1];
+          if (/^\*{0,2}\w+$/.test(rawName)) {
+            section = 'args';
+            currentParam = rawName.replace(/^\*+/, '');
+            paramIndent = 0;
+            params[currentParam] = trimmed.slice(secondColon + 1).trim();
+            continue;
+          }
+        }
+      }
     }
     const restReturn = /^:(?:returns?|rtype)\s*:\s*(.*)$/.exec(trimmed);
     if (restReturn) {

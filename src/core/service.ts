@@ -159,7 +159,23 @@ function definitelyTerminates(stmts: readonly Stmt[]): boolean {
       return true;
     }
     if (s.kind === 'If') {
-      if (definitelyTerminates(s.body) && definitelyTerminates(s.orelse)) {
+      let cur: Stmt | undefined = s;
+      let allTerminate = true;
+      while (cur?.kind === 'If') {
+        if (!definitelyTerminates(cur.body)) {
+          allTerminate = false;
+          break;
+        }
+        if (cur.orelse.length === 1 && cur.orelse[0].kind === 'If') {
+          cur = cur.orelse[0];
+        } else {
+          if (!definitelyTerminates(cur.orelse)) {
+            allTerminate = false;
+          }
+          break;
+        }
+      }
+      if (allTerminate) {
         return true;
       }
     } else if (s.kind === 'Try') {
@@ -641,13 +657,21 @@ export class Service {
           }
           visitStmts(stmt.body, allowAssert);
         } else if (stmt.kind === 'If') {
-          collectWalrus(stmt.test);
-          const inBody = offset >= stmt.start && offset <= stmt.end && branchContainsOffset(stmt.body);
-          if (inBody) {
-            applyNarrowing(this.extractNarrowings(doc, stmt.test, locals), stmt.test.start, stmt.test.end);
+          let cur: Stmt | undefined = stmt;
+          while (cur?.kind === 'If' && cur.start <= offset) {
+            collectWalrus(cur.test);
+            const inBody = offset >= cur.start && offset <= cur.end && branchContainsOffset(cur.body);
+            if (inBody) {
+              applyNarrowing(this.extractNarrowings(doc, cur.test, locals), cur.test.start, cur.test.end);
+            }
+            visitStmts(cur.body, allowAssert && inBody);
+            if (cur.orelse.length === 1 && cur.orelse[0].kind === 'If') {
+              cur = cur.orelse[0];
+            } else {
+              visitStmts(cur.orelse, allowAssert && branchContainsOffset(cur.orelse));
+              break;
+            }
           }
-          visitStmts(stmt.body, allowAssert && inBody);
-          visitStmts(stmt.orelse, allowAssert && branchContainsOffset(stmt.orelse));
         } else if (stmt.kind === 'While') {
           collectWalrus(stmt.test);
           visitStmts(stmt.body, allowAssert && branchContainsOffset(stmt.body));
@@ -734,7 +758,10 @@ export class Service {
   }
 
   /** Infers the type string (e.g. `str`, `User`, `list[int]`) of an expression. */
-  inferExprType(doc: Doc, expr: Expr, path: readonly Node[], locals?: Map<string, LocalBinding>): string | undefined {
+  inferExprType(doc: Doc, expr: Expr, path: readonly Node[], locals?: Map<string, LocalBinding>, depth = 0): string | undefined {
+    if (depth > 64) {
+      return undefined;
+    }
     switch (expr.kind) {
       case 'Literal':
         return expr.type === 'none' ? 'None' : expr.type === 'ellipsis' ? 'Ellipsis' : expr.type;
@@ -749,11 +776,11 @@ export class Service {
       case 'Comprehension':
         return expr.compKind === 'list' ? 'list' : expr.compKind === 'dict' ? 'dict' : expr.compKind === 'set' ? 'set' : undefined;
       case 'Await':
-        return this.inferExprType(doc, expr.value, path, locals);
+        return this.inferExprType(doc, expr.value, path, locals, depth + 1);
       case 'IfExpr':
-        return this.inferExprType(doc, expr.body, path, locals) ?? this.inferExprType(doc, expr.orelse, path, locals);
+        return this.inferExprType(doc, expr.body, path, locals, depth + 1) ?? this.inferExprType(doc, expr.orelse, path, locals, depth + 1);
       case 'BoolOp':
-        return expr.values.length > 0 ? this.inferExprType(doc, expr.values[0], path, locals) : undefined;
+        return expr.values.length > 0 ? this.inferExprType(doc, expr.values[0], path, locals, depth + 1) : undefined;
       case 'Name': {
         const local = locals?.get(expr.name);
         if (local?.type) {
@@ -770,7 +797,7 @@ export class Service {
         return this.qualifySymType(doc, sym);
       }
       case 'Subscript': {
-        const containerType = this.inferExprType(doc, expr.object, path, locals);
+        const containerType = this.inferExprType(doc, expr.object, path, locals, depth + 1);
         return containerElementType(containerType, true);
       }
       case 'Call': {
@@ -784,7 +811,7 @@ export class Service {
             }
           }
         }
-        const calleeResolved = this.resolveExpr(doc, expr.callee, path, locals);
+        const calleeResolved = this.resolveExpr(doc, expr.callee, path, locals, depth + 1);
         const sym = calleeResolved?.syms[0];
         if (!sym) {
           return undefined;
@@ -794,7 +821,7 @@ export class Service {
         }
         if (sym.type === 'Self') {
           if (expr.callee.kind === 'Attribute') {
-            const recvType = this.inferExprType(doc, expr.callee.object, path, locals);
+            const recvType = this.inferExprType(doc, expr.callee.object, path, locals, depth + 1);
             if (recvType) return recvType;
           }
           if (sym.container) return sym.container;
@@ -802,7 +829,7 @@ export class Service {
         return this.qualifySymType(doc, sym);
       }
       case 'Attribute': {
-        const resolved = this.resolveAttribute(doc, expr, path, locals);
+        const resolved = this.resolveAttribute(doc, expr, path, locals, depth + 1);
         const sym = resolved?.syms[0];
         if (!sym) {
           return undefined;
@@ -870,12 +897,12 @@ export class Service {
     return undefined;
   }
 
-  private resolveAttribute(doc: Doc, attr: Attribute, path: readonly Node[], locals?: Map<string, LocalBinding>): Resolved | undefined {
-    if (!attr.name.name) {
+  private resolveAttribute(doc: Doc, attr: Attribute, path: readonly Node[], locals?: Map<string, LocalBinding>, depth = 0): Resolved | undefined {
+    if (!attr.name.name || depth > 64) {
       return undefined;
     }
-    // Check if the receiver is an imported module.
-    const objResolved = this.resolveExpr(doc, attr.object, path, locals);
+    // Check if the receiver is an imported module (reuse this result for Name/Attribute to avoid O(2^N) re-entry).
+    const objResolved = this.resolveExpr(doc, attr.object, path, locals, depth + 1);
     if (objResolved?.moduleName) {
       const member = this.index.moduleMember(objResolved.moduleName, attr.name.name);
       if (member) {
@@ -895,7 +922,19 @@ export class Service {
     }
 
     // Otherwise infer receiver's class type and look up member through MRO.
-    const rawType = this.inferExprType(doc, attr.object, path, locals);
+    let rawType: string | undefined;
+    if (attr.object.kind === 'Name' || attr.object.kind === 'Attribute') {
+      if (objResolved?.local?.type) {
+        rawType = objResolved.local.type;
+      } else {
+        const sym = objResolved?.syms[0];
+        if (sym) {
+          rawType = sym.kind === 'class' ? sym.fqn : this.qualifySymType(doc, sym);
+        }
+      }
+    } else {
+      rawType = this.inferExprType(doc, attr.object, path, locals, depth + 1);
+    }
     if (!rawType) {
       return undefined;
     }
@@ -918,12 +957,15 @@ export class Service {
     return member ? { syms: [member] } : undefined;
   }
 
-  private resolveExpr(doc: Doc, expr: Expr, path: readonly Node[], locals?: Map<string, LocalBinding>): Resolved | undefined {
+  private resolveExpr(doc: Doc, expr: Expr, path: readonly Node[], locals?: Map<string, LocalBinding>, depth = 0): Resolved | undefined {
+    if (depth > 64) {
+      return undefined;
+    }
     if (expr.kind === 'Name') {
       return this.resolveName(doc, expr.name, path, locals);
     }
     if (expr.kind === 'Attribute') {
-      return this.resolveAttribute(doc, expr, path, locals);
+      return this.resolveAttribute(doc, expr, path, locals, depth + 1);
     }
     return undefined;
   }

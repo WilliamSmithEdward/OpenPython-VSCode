@@ -2,7 +2,7 @@
  * VS Code Test Explorer for pytest and unittest: discovers tests from the
  * workspace index and supports Run, Debug, and Coverage profiles.
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,8 @@ import { localFile, words } from './tools';
 import { rangeOf, type Workspace } from './workspace';
 
 const SYNC_DELAY_MS = 300;
+const MAX_TEST_BUFFER_CHARS = 8 * 1024 * 1024;
+const DEBUG_CANCEL_CLEANUP_MS = 15_000;
 
 export type Outcome = 'passed' | 'failed' | 'skipped' | 'errored';
 export type Mode = 'run' | 'debug' | 'coverage' | 'profile';
@@ -30,6 +32,8 @@ export function registerTesting(workspace: Workspace): Testing {
   const nodeIds = new WeakMap<vscode.TestItem, string>();
   const dynamicParams = new WeakSet<vscode.TestItem>();
   const coverageDetails = new WeakMap<vscode.FileCoverage, vscode.StatementCoverage[]>();
+  const activeChildren = new Set<ChildProcess>();
+  const pendingCleanups = new Set<() => void>();
   const syncedInfo = new Map<string, FileInfo>();
   let syncGen = 0;
   const fileKey = (uri: vscode.Uri, folder: vscode.WorkspaceFolder): { itemId: string; rel: string } => {
@@ -137,13 +141,13 @@ export function registerTesting(workspace: Workspace): Testing {
   const fileTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const changed = workspace.onDidChange(() => {
     clearTimeout(timer);
-    timer = setTimeout(() => void syncAll(), SYNC_DELAY_MS);
+    timer = setTimeout(() => void syncAll().catch(() => undefined), SYNC_DELAY_MS);
   });
   const declChanged = workspace.onDidChangeDeclarations((uriStr) => {
     clearTimeout(fileTimers.get(uriStr));
     fileTimers.set(uriStr, setTimeout(() => {
       fileTimers.delete(uriStr);
-      void syncFile(uriStr);
+      void syncFile(uriStr).catch(() => undefined);
     }, SYNC_DELAY_MS));
   });
 
@@ -309,6 +313,14 @@ export function registerTesting(workspace: Workspace): Testing {
           });
           let cancelSub: vscode.Disposable | undefined;
           let keepStartSubForCancel = false;
+          let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+          const cleanupDebugSubs = (): void => {
+            clearTimeout(fallbackTimer);
+            startSub.dispose();
+            termSub.dispose();
+            pendingCleanups.delete(cleanupDebugSubs);
+          };
+          pendingCleanups.add(cleanupDebugSubs);
           try {
             const started = await vscode.debug.startDebugging(folder, {
               type: 'openpython',
@@ -346,9 +358,10 @@ export function registerTesting(workspace: Workspace): Testing {
             folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage(String(e))));
           } finally {
             cancelSub?.dispose();
-            if (!keepStartSubForCancel) {
-              startSub.dispose();
-              termSub.dispose();
+            if (keepStartSubForCancel) {
+              fallbackTimer = setTimeout(cleanupDebugSubs, DEBUG_CANCEL_CLEANUP_MS);
+            } else {
+              cleanupDebugSubs();
             }
           }
           continue;
@@ -372,20 +385,30 @@ export function registerTesting(workspace: Workspace): Testing {
                 OPENPYTHON_PROFILE_ARGS: JSON.stringify(['-v', '--tb=short', ...folderLeaves.map(nodeIdOf)]),
               },
             });
+            activeChildren.add(child);
             const outChunks: string[] = [];
             const errChunks: string[] = [];
+            let outLen = 0;
+            let errLen = 0;
             child.stdout.setEncoding('utf8');
             child.stderr.setEncoding('utf8');
             child.stdout.on('data', (chunk: string) => {
-              outChunks.push(chunk);
+              if (outLen < MAX_TEST_BUFFER_CHARS) {
+                outChunks.push(chunk);
+                outLen += chunk.length;
+              }
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
             child.stderr.on('data', (chunk: string) => {
-              errChunks.push(chunk);
+              if (errLen < MAX_TEST_BUFFER_CHARS) {
+                errChunks.push(chunk);
+                errLen += chunk.length;
+              }
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
             const cancel = token.onCancellationRequested(() => child.kill());
             child.on('close', (code) => {
+              activeChildren.delete(child);
               cancel.dispose();
               const outUri = vscode.Uri.file(outFile);
               if (token.isCancellationRequested) {
@@ -405,6 +428,7 @@ export function registerTesting(workspace: Workspace): Testing {
                 });
             });
             child.on('error', (e) => {
+              activeChildren.delete(child);
               cancel.dispose();
               void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
               folderLeaves.forEach((item) => run.errored(item, new vscode.TestMessage(e.message)));
@@ -423,24 +447,35 @@ export function registerTesting(workspace: Workspace): Testing {
               windowsHide: true,
               env: mode === 'coverage' ? { ...process.env, COVERAGE_FILE: covDataPath } : process.env,
             });
+            activeChildren.add(child);
             const out: string[] = [];
             const err: string[] = [];
+            let outLen = 0;
+            let errLen = 0;
             child.stdout.setEncoding('utf8');
             child.stderr.setEncoding('utf8');
             const cancel = token.onCancellationRequested(() => child.kill());
             child.stdout.on('data', (chunk: string) => {
-              out.push(chunk);
+              if (outLen < MAX_TEST_BUFFER_CHARS) {
+                out.push(chunk);
+                outLen += chunk.length;
+              }
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
             child.stderr.on('data', (chunk: string) => {
-              err.push(chunk);
+              if (errLen < MAX_TEST_BUFFER_CHARS) {
+                err.push(chunk);
+                errLen += chunk.length;
+              }
               run.appendOutput(chunk.replace(/\r?\n/g, '\r\n'));
             });
             child.on('error', (e) => {
+              activeChildren.delete(child);
               cancel.dispose();
               resolve({ stdout: '', stderr: e.message, code: 1 });
             });
             child.on('close', (code) => {
+              activeChildren.delete(child);
               cancel.dispose();
               resolve({ stdout: out.join(''), stderr: err.join(''), code });
             });
@@ -494,7 +529,18 @@ export function registerTesting(workspace: Workspace): Testing {
       controller,
       changed,
       declChanged,
-      { dispose: () => { clearTimeout(timer); fileTimers.forEach((t) => clearTimeout(t)); fileTimers.clear(); } },
+      {
+        dispose: () => {
+          clearTimeout(timer);
+          fileTimers.forEach((t) => clearTimeout(t));
+          fileTimers.clear();
+          for (const fn of [...pendingCleanups]) fn();
+          for (const child of activeChildren) {
+            if (!child.killed) child.kill();
+          }
+          activeChildren.clear();
+        },
+      },
     ],
     testCount: () => controller.items.size,
   };

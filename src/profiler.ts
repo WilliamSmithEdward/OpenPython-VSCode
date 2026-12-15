@@ -2,8 +2,8 @@
  * Profile view for Python cProfile runs: shows costliest functions first,
  * navigates to source, and paints inline hot-line cost decorations in editors.
  */
-import { spawn } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import * as vscode from 'vscode';
@@ -150,6 +150,9 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
     },
   };
 
+  const activeChildren = new Set<ChildProcess>();
+  const activeTempFiles = new Set<string>();
+
   const profileFile = async (resource?: vscode.Uri): Promise<void> => {
     if (!vscode.workspace.isTrusted) {
       void vscode.window.showWarningMessage(vscode.l10n.t('Profiling Python is disabled in an untrusted workspace.'));
@@ -180,11 +183,18 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
           windowsHide: true,
           env: { ...process.env, OPENPYTHON_PROFILE_TARGET: uri.fsPath, OPENPYTHON_PROFILE_OUT: outFile },
         });
+        activeChildren.add(child);
+        activeTempFiles.add(outFile);
         const cancel = token.onCancellationRequested(() => child.kill());
+        const deleteOutFile = (): void => {
+          activeTempFiles.delete(outFile);
+          void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
+        };
         child.on('close', () => {
+          activeChildren.delete(child);
           cancel.dispose();
           if (token.isCancellationRequested) {
-            void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
+            deleteOutFile();
             resolve();
             return;
           }
@@ -193,13 +203,14 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
             .then(() => vscode.commands.executeCommand('openpython.profile.focus'))
             .then(() => undefined, () => undefined)
             .finally(() => {
-              void Promise.resolve(vscode.workspace.fs.delete(outUri)).catch(() => undefined);
+              deleteOutFile();
               resolve();
             });
         });
         child.on('error', (err) => {
+          activeChildren.delete(child);
           cancel.dispose();
-          void Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.file(outFile))).catch(() => undefined);
+          deleteOutFile();
           void vscode.window.showWarningMessage(vscode.l10n.t('Failed to start Python profiler: {0}', err.message));
           resolve();
         });
@@ -210,6 +221,26 @@ export function registerProfiler(): { disposables: vscode.Disposable[]; shown: R
   return {
     shown,
     disposables: [
+      {
+        dispose: () => {
+          for (const child of activeChildren) {
+            try {
+              child.kill();
+            } catch {
+              // Ignore already-exited processes
+            }
+          }
+          activeChildren.clear();
+          for (const file of activeTempFiles) {
+            try {
+              unlinkSync(file);
+            } catch {
+              // Ignore already-deleted temp files
+            }
+          }
+          activeTempFiles.clear();
+        },
+      },
       changed,
       cool,
       hot,

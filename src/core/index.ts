@@ -300,7 +300,8 @@ export class Index {
     const visiting = new Set<string>();
     const memo = new Map<string, Sym[]>();
 
-    const linearize = (current: string): Sym[] => {
+    const linearize = (current: string, depth = 0): Sym[] => {
+      if (depth > 256) return [];
       const cached = memo.get(current);
       if (cached) return cached;
       if (visiting.has(current)) return [];
@@ -316,7 +317,7 @@ export class Index {
           parentFqns.push(resolved);
         }
       }
-      const parentLists = parentFqns.map((p) => linearize(p)).filter((l) => l.length > 0);
+      const parentLists = parentFqns.map((p) => linearize(p, depth + 1)).filter((l) => l.length > 0);
       const directParents = parentFqns
         .map((p) => this.lookup(p).find((s) => s.kind === 'class'))
         .filter((s): s is Sym => s !== undefined);

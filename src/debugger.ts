@@ -38,6 +38,8 @@ interface FrameInfo {
 }
 
 const CONTAINER_REF_BASE = 1_000_000;
+const MAX_DAP_BUF_CHARS = 16 * 1024 * 1024;
+const ASK_PY_TIMEOUT_MS = 15_000;
 
 class PythonDebugSession implements vscode.DebugAdapter {
   constructor(private readonly sessionFolder?: vscode.WorkspaceFolder) {}
@@ -100,7 +102,15 @@ class PythonDebugSession implements vscode.DebugAdapter {
     }
     const seq = this.cmdSeq++;
     return new Promise((resolve) => {
-      this.waiters.set(seq, resolve);
+      const timer = setTimeout(() => {
+        if (this.waiters.delete(seq)) {
+          resolve({ error: 'Debug request timed out' });
+        }
+      }, ASK_PY_TIMEOUT_MS);
+      this.waiters.set(seq, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
       this.sendPy({ ...payload, seq });
     });
   }
@@ -331,19 +341,31 @@ class PythonDebugSession implements vscode.DebugAdapter {
       return;
     }
 
+    this.server?.close();
+    this.server = undefined;
     let port: number;
     try {
       port = await new Promise<number>((resolve, reject) => {
         const srv = net.createServer((sock) => this.onConnect(sock));
         this.server = srv;
-        srv.on('error', reject);
+        srv.once('error', (err) => {
+          srv.close();
+          if (this.server === srv) this.server = undefined;
+          reject(err);
+        });
         srv.listen(0, '127.0.0.1', () => {
+          srv.on('error', () => this.cleanup());
           const addr = srv.address();
           resolve(typeof addr === 'object' && addr ? addr.port : 0);
         });
       });
     } catch (err) {
+      this.cleanup();
       this.sendResponse(req, undefined, false, String(err));
+      return;
+    }
+    if (this.disposed) {
+      this.cleanup();
       return;
     }
 
@@ -373,7 +395,13 @@ class PythonDebugSession implements vscode.DebugAdapter {
       OPENPYTHON_SKIP_FILES: JSON.stringify(cfg.skipFiles ?? []),
     };
 
-    this.child = spawn(exe, ['-u', '-c', DEBUGGER_SCRIPT], { cwd, env, windowsHide: true });
+    try {
+      this.child = spawn(exe, ['-u', '-c', DEBUGGER_SCRIPT], { cwd, env, windowsHide: true });
+    } catch (err) {
+      this.cleanup();
+      this.sendResponse(req, undefined, false, String(err));
+      return;
+    }
     this.child.stdout?.setEncoding('utf8');
     this.child.stderr?.setEncoding('utf8');
     this.child.stdout?.on('data', (d: string) => this.sendEvent('output', { category: 'stdout', output: d }));
@@ -400,16 +428,30 @@ class PythonDebugSession implements vscode.DebugAdapter {
     this.config = cfg;
     const host = cfg.host ?? '127.0.0.1';
     const port = cfg.port ?? 5678;
+    this.server?.close();
+    this.server = undefined;
     try {
       await new Promise<void>((resolve, reject) => {
         const srv = net.createServer((sock) => this.onConnect(sock));
         this.server = srv;
-        srv.on('error', reject);
-        srv.listen(port, host, () => resolve());
+        srv.once('error', (err) => {
+          srv.close();
+          if (this.server === srv) this.server = undefined;
+          reject(err);
+        });
+        srv.listen(port, host, () => {
+          srv.on('error', () => this.cleanup());
+          resolve();
+        });
       });
+      if (this.disposed) {
+        this.cleanup();
+        return;
+      }
       this.sendEvent('output', { category: 'console', output: `Listening for OpenPython debugger on ${host}:${port}...\n` });
       this.sendResponse(req);
     } catch (err) {
+      this.cleanup();
       this.sendResponse(req, undefined, false, String(err));
     }
   }
@@ -436,16 +478,25 @@ class PythonDebugSession implements vscode.DebugAdapter {
     });
     sock.setEncoding('utf8');
     sock.on('data', (chunk: string) => {
+      if (this.buf.length + chunk.length > MAX_DAP_BUF_CHARS) {
+        this.buf = '';
+        this.cleanup();
+        return;
+      }
       this.buf += chunk;
-      for (let nl = this.buf.indexOf('\n'); nl >= 0; nl = this.buf.indexOf('\n')) {
-        const line = this.buf.slice(0, nl).trim();
-        this.buf = this.buf.slice(nl + 1);
+      let start = 0;
+      for (let nl = this.buf.indexOf('\n', start); nl >= 0; nl = this.buf.indexOf('\n', start)) {
+        const line = this.buf.slice(start, nl).trim();
+        start = nl + 1;
         if (!line) continue;
         try {
           this.onPyMessage(JSON.parse(line) as Record<string, unknown>);
         } catch {
           // Ignore malformed lines
         }
+      }
+      if (start > 0) {
+        this.buf = start < this.buf.length ? this.buf.slice(start) : '';
       }
     });
   }
@@ -486,6 +537,8 @@ class PythonDebugSession implements vscode.DebugAdapter {
   }
 
   private cleanup(): void {
+    this.buf = '';
+    this.frames = [];
     for (const resolve of this.waiters.values()) {
       resolve({ error: 'Debug session ended' });
     }

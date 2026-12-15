@@ -1155,3 +1155,85 @@ describe('pass-10 bug & perf regressions', () => {
     expect(performance.now() - t0).toBeLessThan(200);
   });
 });
+
+describe('memory leak, ReDoS, and stack-safety regressions', () => {
+  it('resolves deep attribute chains in linear time instead of exponential O(2^N)', () => {
+    const src = `x = 1\ny = x${'.a'.repeat(35)}\n`;
+    const { docs, service } = makeEnv({ 'file:///chain.py': src });
+    const doc = docs.get('file:///chain.py')!;
+    const t0 = performance.now();
+    service.hover(doc, src.length - 2);
+    expect(performance.now() - t0).toBeLessThan(100);
+  });
+
+  it('parses pathological reST :param docstrings without ReDoS backtracking', () => {
+    const evil = `"""\n:param${' '.repeat(2500)}a\n"""`;
+    const t0 = performance.now();
+    const res = parseDocstring(evil);
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(res).toBeDefined();
+
+    const normal = parseDocstring('"""\nSummary.\n\n:param int count: Number of items.\n:param name: User name.\n"""');
+    expect(normal?.notes.params?.count).toBe('Number of items.');
+    expect(normal?.notes.params?.name).toBe('User name.');
+  });
+
+  it('matches pathological globs in linear time while preserving standard glob semantics', () => {
+    const re1 = globToRegExp('*a*a*a*a*a*a*a*a*a*a*a*a*b');
+    const re2 = globToRegExp('**/**/**/**/**/**/**/**/x');
+    const t0 = performance.now();
+    expect(re1.test('a'.repeat(32))).toBe(false);
+    expect(re2.test(`${'a/'.repeat(22)}y`)).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(100);
+
+    expect(globToRegExp('**/*.py').test('src/core/app.py')).toBe(true);
+    expect(globToRegExp('**/*.py').test('app.py')).toBe(true);
+    expect(globToRegExp('**/{.venv,node_modules}/**').test('pkg/.venv/lib/x.py')).toBe(true);
+    expect(globToRegExp('**/{.venv,node_modules}/**').test('pkg/src/x.py')).toBe(false);
+    expect(globToRegExp('foo?.py').test('foo1.py')).toBe(true);
+    expect(globToRegExp('foo?.py').test('foo/1.py')).toBe(false);
+  });
+
+  it('parses deep power, lambda, ternary, f-string, and many-statement lines without stack overflow', () => {
+    expect(() => openDoc('file:///pow.py', `x = ${'a**'.repeat(4000)}a\n`, 'pow', false)).not.toThrow();
+    expect(() => openDoc('file:///lam.py', `x = ${'lambda: '.repeat(4000)}1\n`, 'lam', false)).not.toThrow();
+    expect(() => openDoc('file:///tern.py', `x = ${'1 if c else '.repeat(4000)}2\n`, 'tern', false)).not.toThrow();
+    expect(() => openDoc('file:///fstr.py', `x = f"{${'a+'.repeat(4000)}a}"\n`, 'fstr', false)).not.toThrow();
+    expect(() => openDoc('file:///semi.py', `${'pass;'.repeat(130000)}\n`, 'semi', false)).not.toThrow();
+  });
+
+  it('handles deep ASTs in compileErrors, checks, symbols, service, actions, and Index.hierarchy without stack overflow', () => {
+    const sumDoc = openDoc('file:///sum.py', `x = ${'a+'.repeat(4000)}a\n`, 'sum', false);
+    expect(() => compileErrors(sumDoc.module)).not.toThrow();
+
+    const elifLines = ['class C:', '    def __init__(self, x):', '        if x == 0:', '            self.v = 0'];
+    for (let i = 1; i <= 4000; i++) {
+      elifLines.push(`        elif x == ${i}:`);
+      elifLines.push(`            self.v = ${i}`);
+    }
+    elifLines.push('        else:', '            self.v = -1', '        return', '');
+    const elifSrc = elifLines.join('\n');
+    const { docs, service } = makeEnv({ 'file:///elif.py': elifSrc });
+    const elifDoc = docs.get('file:///elif.py')!;
+    expect(() => check(elifDoc, service)).not.toThrow();
+    expect(() => service.inlayHints(elifDoc, { start: 0, end: elifSrc.length }, { parameterNames: 'all', variableTypes: true, returnTypes: true })).not.toThrow();
+
+    const subSrc = `x = 1\ny = x${'[0]'.repeat(4000)}\n`;
+    const subEnv = makeEnv({ 'file:///sub.py': subSrc });
+    expect(() => subEnv.service.hover(subEnv.docs.get('file:///sub.py')!, subSrc.length - 2)).not.toThrow();
+
+    const extractSrc = `def f(a):\n    y = ${'a+'.repeat(3000)}a\n    return y\n`;
+    const extractEnv = makeEnv({ 'file:///ext.py': extractSrc });
+    const extractDoc = extractEnv.docs.get('file:///ext.py')!;
+    const stmtStart = extractSrc.indexOf('y = ');
+    const stmtEnd = extractSrc.indexOf('\n    return');
+    expect(() => codeActions(extractDoc, { start: stmtStart, end: stmtEnd }, [], extractEnv.index)).not.toThrow();
+
+    const hierLines = ['class C0:', '    pass'];
+    for (let i = 1; i < 500; i++) {
+      hierLines.push(`class C${i}(C${i - 1}):`, '    pass');
+    }
+    const hierEnv = makeEnv({ 'file:///hier.py': `${hierLines.join('\n')}\n` });
+    expect(() => hierEnv.index.hierarchy('hier.C499')).not.toThrow();
+  });
+});

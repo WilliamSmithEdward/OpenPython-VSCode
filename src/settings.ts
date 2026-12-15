@@ -990,7 +990,7 @@ export function registerSettingsPage(): { disposables: vscode.Disposable[]; isOp
   let currentScope: 'workspace' | 'user' = targetFolder ? 'workspace' : 'user';
 
   const postState = (): void => {
-    panel?.webview.postMessage({ type: 'state', state: readState(currentScope, targetFolder) });
+    void panel?.webview.postMessage({ type: 'state', state: readState(currentScope, targetFolder) }).then(undefined, () => undefined);
   };
 
   const open = (): void => {

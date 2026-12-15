@@ -288,7 +288,9 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
           }, container);
         }
       };
-      const collectSelfAttrs = (stmts: readonly Stmt[]): void => {
+      const stack: (readonly Stmt[])[] = [fn.body];
+      while (stack.length > 0) {
+        const stmts = stack.pop()!;
         for (const stmt of stmts) {
           if (stmt.kind === 'AnnAssign') {
             recordSelfAttr(stmt.target, stmt.annotation, stmt.value, stmt.start, stmt.end);
@@ -297,19 +299,20 @@ export function analyze(uri: string, moduleName: string, mod: Module, src: strin
               recordSelfAttr(t, undefined, stmt.value, stmt.start, stmt.end);
             }
           } else if (stmt.kind === 'If') {
-            collectSelfAttrs(stmt.body);
-            collectSelfAttrs(stmt.orelse);
+            if (stmt.orelse.length > 0) stack.push(stmt.orelse);
+            if (stmt.body.length > 0) stack.push(stmt.body);
           } else if (stmt.kind === 'Try') {
-            collectSelfAttrs(stmt.body);
-            for (const h of stmt.handlers) collectSelfAttrs(h.body);
-            collectSelfAttrs(stmt.orelse);
-            collectSelfAttrs(stmt.finalbody);
+            if (stmt.finalbody.length > 0) stack.push(stmt.finalbody);
+            if (stmt.orelse.length > 0) stack.push(stmt.orelse);
+            for (let i = stmt.handlers.length - 1; i >= 0; i--) {
+              if (stmt.handlers[i].body.length > 0) stack.push(stmt.handlers[i].body);
+            }
+            if (stmt.body.length > 0) stack.push(stmt.body);
           } else if (stmt.kind === 'With' || stmt.kind === 'For' || stmt.kind === 'While') {
-            collectSelfAttrs(stmt.body);
+            if (stmt.body.length > 0) stack.push(stmt.body);
           }
         }
-      };
-      collectSelfAttrs(fn.body);
+      }
     }
   };
 

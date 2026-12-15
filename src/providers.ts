@@ -324,7 +324,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     clearTimeout(timers.get(key));
     timers.set(key, setTimeout(() => {
       timers.delete(key);
-      void checkDocument(document);
+      void checkDocument(document).catch(() => undefined);
     }, DIAGNOSTIC_DELAY_MS));
   };
 
@@ -439,7 +439,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
   };
   const scheduleWorkspaceCheck = (): void => {
     clearTimeout(wsCheckTimer);
-    wsCheckTimer = setTimeout(() => void runWorkspaceDiagnostics(), WORKSPACE_CHECK_DELAY_MS);
+    wsCheckTimer = setTimeout(() => void runWorkspaceDiagnostics().catch(() => undefined), WORKSPACE_CHECK_DELAY_MS);
   };
 
   const completionMeta = new WeakMap<vscode.CompletionItem, CompletionItemInfo>();
@@ -667,7 +667,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('openpython.python')) {
         pyVersionCache.clear();
-        vscode.workspace.textDocuments.forEach((doc) => void checkDocument(doc));
+        vscode.workspace.textDocuments.forEach((doc) => void checkDocument(doc).catch(() => undefined));
       }
       if (e.affectsConfiguration('openpython.diagnostics')) {
         const diagCfg = vscode.workspace.getConfiguration('openpython.diagnostics');
@@ -687,7 +687,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
             diagnostics.delete(uri);
           }
         }
-        vscode.workspace.textDocuments.forEach((doc) => void checkDocument(doc));
+        vscode.workspace.textDocuments.forEach((doc) => void checkDocument(doc).catch(() => undefined));
         scheduleWorkspaceCheck();
       }
       if (e.affectsConfiguration('openpython.codeLens')) {
@@ -697,7 +697,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         inlayHintsEmitter.fire();
       }
     }),
-    vscode.workspace.onDidOpenTextDocument((doc) => void checkDocument(doc)),
+    vscode.workspace.onDidOpenTextDocument((doc) => void checkDocument(doc).catch(() => undefined)),
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.contentChanges.length === 0) {
         return;
@@ -1155,7 +1155,7 @@ export function registerProviders(workspace: Workspace, tools: Tools): vscode.Di
         return lenses;
       },
       async resolveCodeLens(lens, token) {
-        if (!(lens instanceof CountLens)) {
+        if (!(lens instanceof CountLens) || lens.document.isClosed || token.isCancellationRequested) {
           return lens;
         }
         const doc = workspace.doc(lens.document);
