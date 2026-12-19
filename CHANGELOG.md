@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Enabled automated OIDC Trusted Publishing for both the Visual Studio Code Marketplace and Open VSX in the release pipeline, publishing the exact scanned and provenance-attested CI VSIX without stored tokens.
+
 ## 1.1.1
 
 Stability, memory-safety, and anti-freeze hardening release across the Python language engine and VS Code adapters:
