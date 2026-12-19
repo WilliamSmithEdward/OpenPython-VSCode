@@ -103,22 +103,35 @@
             "id": "interpreter",
             "title": "%walkthroughs.start.steps.interpreter.title%",
             "description": "%walkthroughs.start.steps.interpreter.description%",
-            "media": { "markdown": "assets/walkthrough/interpreter.md" },
-            "completionEvents": ["onContext:openpython.pythonFound", "onCommand:openpython.selectInterpreter"]
+            "media": {
+              "markdown": "assets/walkthrough/interpreter.md"
+            },
+            "completionEvents": [
+              "onContext:openpython.pythonFound",
+              "onCommand:openpython.selectInterpreter"
+            ]
           },
           {
             "id": "debug",
             "title": "%walkthroughs.start.steps.debug.title%",
             "description": "%walkthroughs.start.steps.debug.description%",
-            "media": { "markdown": "assets/walkthrough/debug.md" },
-            "completionEvents": ["onCommand:openpython.debugFile"]
+            "media": {
+              "markdown": "assets/walkthrough/debug.md"
+            },
+            "completionEvents": [
+              "onCommand:openpython.debugFile"
+            ]
           },
           {
             "id": "test",
             "title": "%walkthroughs.start.steps.test.title%",
             "description": "%walkthroughs.start.steps.test.description%",
-            "media": { "markdown": "assets/walkthrough/test.md" },
-            "completionEvents": ["onView:workbench.view.testing"]
+            "media": {
+              "markdown": "assets/walkthrough/test.md"
+            },
+            "completionEvents": [
+              "onView:workbench.view.testing"
+            ]
           }
         ]
       }
@@ -126,39 +139,107 @@
     "taskDefinitions": [
       {
         "type": "openpython",
-        "required": ["task"],
+        "required": [
+          "task"
+        ],
         "properties": {
-          "task": { "type": "string", "description": "%taskDefinitions.openpython.task.description%" }
+          "task": {
+            "type": "string",
+            "description": "%taskDefinitions.openpython.task.description%"
+          }
         }
       }
     ],
     "breakpoints": [
-      { "language": "python" }
+      {
+        "language": "python"
+      }
     ],
     "debuggers": [
       {
         "type": "openpython",
         "label": "%debuggers.openpython.label%",
-        "languages": ["python"],
+        "languages": [
+          "python"
+        ],
         "configurationAttributes": {
           "launch": {
             "properties": {
-              "program": { "type": "string", "description": "%debuggers.openpython.launch.program.description%" },
-              "module": { "type": "string", "description": "%debuggers.openpython.launch.module.description%" },
-              "args": { "type": "array", "items": { "type": "string" }, "default": [], "description": "%debuggers.openpython.launch.args.description%" },
-              "cwd": { "type": "string", "description": "%debuggers.openpython.launch.cwd.description%" },
-              "python": { "type": "string", "description": "%debuggers.openpython.launch.python.description%" },
-              "stopOnEntry": { "type": "boolean", "default": false, "description": "%debuggers.openpython.launch.stopOnEntry.description%" },
-              "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "%debuggers.openpython.launch.env.description%" },
-              "skipFiles": { "type": "array", "items": { "type": "string" }, "default": [], "description": "%debuggers.openpython.launch.skipFiles.description%" },
-              "pathMappings": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "%debuggers.openpython.launch.pathMappings.description%" }
+              "program": {
+                "type": "string",
+                "description": "%debuggers.openpython.launch.program.description%"
+              },
+              "module": {
+                "type": "string",
+                "description": "%debuggers.openpython.launch.module.description%"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "%debuggers.openpython.launch.args.description%"
+              },
+              "cwd": {
+                "type": "string",
+                "description": "%debuggers.openpython.launch.cwd.description%"
+              },
+              "python": {
+                "type": "string",
+                "description": "%debuggers.openpython.launch.python.description%"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": false,
+                "description": "%debuggers.openpython.launch.stopOnEntry.description%"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "%debuggers.openpython.launch.env.description%"
+              },
+              "skipFiles": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "%debuggers.openpython.launch.skipFiles.description%"
+              },
+              "pathMappings": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "%debuggers.openpython.launch.pathMappings.description%"
+              }
             }
           },
           "attach": {
             "properties": {
-              "host": { "type": "string", "default": "127.0.0.1", "description": "%debuggers.openpython.attach.host.description%" },
-              "port": { "type": "number", "default": 5678, "description": "%debuggers.openpython.attach.port.description%" },
-              "pathMappings": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "%debuggers.openpython.launch.pathMappings.description%" }
+              "host": {
+                "type": "string",
+                "default": "127.0.0.1",
+                "description": "%debuggers.openpython.attach.host.description%"
+              },
+              "port": {
+                "type": "number",
+                "default": 5678,
+                "description": "%debuggers.openpython.attach.port.description%"
+              },
+              "pathMappings": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "%debuggers.openpython.launch.pathMappings.description%"
+              }
             }
           }
         },
@@ -556,7 +637,10 @@
             "type": "string",
             "order": 5,
             "scope": "resource",
-            "enum": ["onSave", "never"],
+            "enum": [
+              "onSave",
+              "never"
+            ],
             "default": "onSave",
             "description": "%configuration.Problems.ruff.run.description%"
           },
@@ -571,7 +655,10 @@
             "type": "string",
             "order": 7,
             "scope": "resource",
-            "enum": ["onSave", "never"],
+            "enum": [
+              "onSave",
+              "never"
+            ],
             "default": "onSave",
             "description": "%configuration.Problems.mypy.run.description%"
           },
@@ -586,7 +673,10 @@
             "type": "string",
             "order": 9,
             "scope": "resource",
-            "enum": ["onSave", "never"],
+            "enum": [
+              "onSave",
+              "never"
+            ],
             "default": "onSave",
             "description": "%configuration.Problems.flake8.run.description%"
           },
@@ -606,7 +696,11 @@
             "type": "string",
             "order": 0,
             "scope": "resource",
-            "enum": ["openpython", "ruff", "black"],
+            "enum": [
+              "openpython",
+              "ruff",
+              "black"
+            ],
             "default": "openpython",
             "description": "%configuration.Formatting.format.engine.description%"
           },
@@ -628,7 +722,11 @@
             "type": "string",
             "order": 3,
             "scope": "resource",
-            "enum": ["prompt", "always", "never"],
+            "enum": [
+              "prompt",
+              "always",
+              "never"
+            ],
             "default": "prompt",
             "description": "%configuration.Formatting.files.updateImports.description%"
           }
@@ -662,7 +760,11 @@
             "type": "string",
             "order": 3,
             "scope": "resource",
-            "enum": ["none", "literals", "all"],
+            "enum": [
+              "none",
+              "literals",
+              "all"
+            ],
             "default": "literals",
             "description": "%configuration.CodeLensandInlayHints.inlayHints.parameterNames.description%"
           },
@@ -684,9 +786,18 @@
             "type": "array",
             "order": 6,
             "scope": "resource",
-            "items": { "type": "string", "pattern": "^\\w+$" },
+            "items": {
+              "type": "string",
+              "pattern": "^\\w+$"
+            },
             "uniqueItems": true,
-            "default": ["TODO", "FIXME", "HACK", "XXX", "BUG"],
+            "default": [
+              "TODO",
+              "FIXME",
+              "HACK",
+              "XXX",
+              "BUG"
+            ],
             "description": "%configuration.CodeLensandInlayHints.todo.keywords.description%"
           }
         }
@@ -738,6 +849,7 @@
     "esbuild": "0.28.2",
     "fast-check": "4.11.0",
     "mocha": "12.0.3",
+    "ovsx": "1.5.0",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
   }
