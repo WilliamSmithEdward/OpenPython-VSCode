@@ -381,19 +381,25 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
           ? files.map((u) => uriKey(u))
           : [...col].map(([u]) => uriKey(u)).filter((u) => u.startsWith(folderPrefix)),
       );
-      // Delete any existing entries matching settled or found keys first (eliminates Windows case duplicates).
+      const dirtyKeys = new Set(
+        vscode.workspace.textDocuments.filter((d) => d.isDirty).map((d) => uriKey(d.uri)),
+      );
+      // Delete any existing entries matching settled or found keys first (eliminates Windows case duplicates),
+      // without clobbering live-buffer diagnostics on currently dirty open documents.
       const toClear: vscode.Uri[] = [];
       col.forEach((existing) => {
         const k = uriKey(existing);
-        if (settledKeys.has(k) || found.has(k)) {
+        if (!dirtyKeys.has(k) && (settledKeys.has(k) || found.has(k))) {
           toClear.push(existing);
         }
       });
       for (const u of toClear) {
         col.delete(u);
       }
-      for (const [, entry] of found) {
-        col.set(entry.uri, entry.list);
+      for (const [normKey, entry] of found) {
+        if (!dirtyKeys.has(normKey)) {
+          col.set(entry.uri, entry.list);
+        }
       }
     } catch (error) {
       log.warn(`${tool.name} failed: ${String(error)}`);
@@ -660,6 +666,27 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
   });
 
+  const configSub = vscode.workspace.onDidChangeConfiguration((e) => {
+    for (const tool of ANALYZERS) {
+      if (!e.affectsConfiguration(`openpython.${tool.section}.run`)) {
+        continue;
+      }
+      const col = collections.get(tool)!;
+      const folders = vscode.workspace.workspaceFolders ?? [];
+      if (folders.length === 0) {
+        if (vscode.workspace.getConfiguration(`openpython.${tool.section}`).get<string>('run', 'onSave') === 'never') {
+          col.clear();
+        }
+      } else {
+        for (const folder of folders) {
+          if (vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('run', 'onSave') === 'never') {
+            clearPrefix(col, folder.uri);
+          }
+        }
+      }
+    }
+  });
+
   return {
     disposables: [
       saveSub,
@@ -672,6 +699,7 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
       deleteSub,
       renameSub,
       folderSub,
+      configSub,
       {
         dispose: () => {
           disposed = true;
