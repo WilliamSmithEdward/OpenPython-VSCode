@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.3
+
+- Kept external analyzer diagnostics (Ruff, Mypy, Flake8) in sync with live edits, pending AI/Copilot edits, rollbacks, and direct disk writes:
+  - Added debounced live stdin evaluation (`--stdin-filename` / `--stdin-display-name`) for Ruff and Flake8 on buffer changes, guarded against stale versions.
+  - Cleared stale Mypy diagnostics while a buffer is dirty, re-ran Mypy when reverted to clean or saved, and prevented in-flight disk scans from overwriting dirty open buffers.
+  - Added a `**/*.py` file watcher in `tools.ts` (deduplicated against recent saves) to re-evaluate or clear external diagnostics on direct disk writes and deletions.
+  - Normalized URI keys case-insensitively on Windows in `tools.ts` to eliminate duplicate or stranded Problems entries, and cleared analyzer diagnostics when a tool's `run` setting is switched to `never`.
+- Fired `declChanged` from `Workspace.indexFile` and `watcher.onDidDelete` so open files re-check cross-file built-in diagnostics when closed dependencies change on disk.
+
 ## 1.1.2
 
 - Enabled automated OIDC Trusted Publishing for both the Visual Studio Code Marketplace and Open VSX in the release pipeline, publishing the exact scanned and provenance-attested CI VSIX without stored tokens.
