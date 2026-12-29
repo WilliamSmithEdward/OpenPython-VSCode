@@ -211,8 +211,13 @@ export class Workspace implements vscode.Disposable {
       watcher.onDidCreate(fromDisk),
       watcher.onDidChange(fromDisk),
       watcher.onDidDelete((uri) => {
-        diskQueue.delete(uri.toString());
-        this.forget(uri.toString());
+        const key = uri.toString();
+        diskQueue.delete(key);
+        const hadWorkspaceFile = !this.isExternal(key) && this.index.files.has(key);
+        this.forget(key);
+        if (hadWorkspaceFile) {
+          this.declChanged.fire(key);
+        }
         fireChangedSoon();
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
@@ -452,7 +457,14 @@ export class Workspace implements vscode.Disposable {
       }
       const src = decoder.decode(bytes);
       const isStub = uri.path.endsWith('.pyi');
-      this.index.set(openDoc(key, src, moduleName, isStub).info);
+      const trackDecl = !external && !this.stubs.has(key);
+      const prev = trackDecl ? this.index.files.get(key) : undefined;
+      const prevSig = prev ? declarationFingerprint(prev) : undefined;
+      const info = openDoc(key, src, moduleName, isStub).info;
+      this.index.set(info);
+      if (trackDecl && prevSig !== undefined && prevSig !== declarationFingerprint(info)) {
+        this.declChanged.fire(key);
+      }
       if (external) {
         this.sitePackages.add(key);
       } else if (!this.stubs.has(key)) {
