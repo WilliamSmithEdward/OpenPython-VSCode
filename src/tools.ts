@@ -66,6 +66,7 @@ interface Analyzer {
   bin: string;
   configs: string[];
   args(paths: string[]): string[];
+  stdinArgs?(path: string): string[];
   read(output: string): ToolReport | undefined;
 }
 
@@ -76,6 +77,7 @@ export const ANALYZERS: Analyzer[] = [
     bin: 'ruff',
     configs: ['ruff.toml', '.ruff.toml', 'pyproject.toml'],
     args: (paths) => ['check', '--output-format=json', '--no-fix', ...(paths.length > 0 ? paths : ['.'])],
+    stdinArgs: (path) => ['check', '--output-format=json', '--no-fix', '--stdin-filename', path, '-'],
     read: ruffReport,
   },
   {
@@ -92,6 +94,7 @@ export const ANALYZERS: Analyzer[] = [
     bin: 'flake8',
     configs: ['.flake8', 'setup.cfg', 'tox.ini'],
     args: (paths) => ['--format=%(path)s:%(row)d:%(col)d:%(code)s:%(text)s', ...(paths.length > 0 ? paths : ['.'])],
+    stdinArgs: (path) => ['--format=%(path)s:%(row)d:%(col)d:%(code)s:%(text)s', '--stdin-display-name', path, '-'],
     read: flake8Report,
   },
 ];
@@ -250,7 +253,65 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
   const collections = new Map(ANALYZERS.map((t) => [t, vscode.languages.createDiagnosticCollection(`openpython-${t.section}`)]));
   const running = new Map<string, Set<string> | undefined>();
   const activeChildren = new Set<ChildProcess>();
+  const changeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const diskTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const recentSaves = new Map<string, number>();
   let disposed = false;
+
+  const uriKey = (uri: vscode.Uri): string => (process.platform === 'win32' ? uri.toString().toLowerCase() : uri.toString());
+
+  const clearUri = (col: vscode.DiagnosticCollection, target: vscode.Uri): void => {
+    const key = uriKey(target);
+    const stale: vscode.Uri[] = [];
+    col.forEach((existing) => {
+      if (uriKey(existing) === key) {
+        stale.push(existing);
+      }
+    });
+    for (const u of stale) {
+      col.delete(u);
+    }
+  };
+
+  const toDiagnostic = (tool: Analyzer, p: { line: number; column?: number; endLine?: number; endColumn?: number; message: string; severity: 'error' | 'warning' | 'information'; code?: string }): vscode.Diagnostic => {
+    const line = Math.max(p.line - 1, 0);
+    const startCol = p.column ? Math.max(p.column - 1, 0) : 0;
+    const endLine = p.endLine ? Math.max(p.endLine - 1, line) : line;
+    const endCol = p.endColumn
+      ? (endLine === line ? Math.max(p.endColumn - 1, startCol) : Math.max(p.endColumn - 1, 0))
+      : Number.MAX_SAFE_INTEGER;
+    const diag = new vscode.Diagnostic(new vscode.Range(line, startCol, endLine, endCol), p.message, SEVERITY[p.severity]);
+    diag.source = tool.name;
+    diag.code = p.code;
+    return diag;
+  };
+
+  const analyseDocument = async (tool: Analyzer, folder: vscode.WorkspaceFolder, document: vscode.TextDocument): Promise<void> => {
+    if (disposed || document.isClosed || !tool.stdinArgs || !vscode.workspace.isTrusted || !hasAnalyzer(folder, tool)) {
+      return;
+    }
+    const startVersion = document.version;
+    const col = collections.get(tool)!;
+    try {
+      const cmd = toolCommand(folder, tool.section, tool.bin);
+      const args = tool.stdinArgs(fromFolder(document.uri));
+      const ran = await run(cmd, args, folder.uri.fsPath, document.getText(), undefined, activeChildren);
+      if (disposed || document.isClosed || document.version !== startVersion) {
+        return;
+      }
+      const abnormal = ran.failed !== undefined
+        || (ran.code !== 0 && ran.code !== 1 && !ran.stdout.trim())
+        || (ran.code !== 0 && !ran.stdout.trim() && ran.stderr.trim().length > 0);
+      const report = abnormal ? undefined : tool.read(ran.stdout);
+      if (!report) {
+        return;
+      }
+      clearUri(col, document.uri);
+      col.set(document.uri, report.problems.map((p) => toDiagnostic(tool, p)));
+    } catch (error) {
+      log.warn(`${tool.name} live check failed: ${String(error)}`);
+    }
+  };
 
   const analyse = async (tool: Analyzer, folder: vscode.WorkspaceFolder, files?: vscode.Uri[]): Promise<void> => {
     if (disposed || !vscode.workspace.isTrusted || !hasAnalyzer(folder, tool)) {
@@ -284,7 +345,17 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
         log.warn(`${tool.name} gave no report${ran.failed ? `: ${ran.failed}` : ran.code !== null ? ` (exit ${ran.code})` : ''}. ${ran.stderr.trim()}`);
         return;
       }
-      const found = new Map<string, vscode.Diagnostic[]>();
+      // Canonicalize reported URIs against open documents and requested files so Windows casing never creates duplicates.
+      const canonicalByKey = new Map<string, vscode.Uri>();
+      for (const doc of vscode.workspace.textDocuments) {
+        canonicalByKey.set(uriKey(doc.uri), doc.uri);
+      }
+      if (files) {
+        for (const f of files) {
+          canonicalByKey.set(uriKey(f), f);
+        }
+      }
+      const found = new Map<string, { uri: vscode.Uri; list: vscode.Diagnostic[] }>();
       const fileCache = new Map<string, vscode.Uri | undefined>();
       for (const p of report.problems) {
         let uri: vscode.Uri | undefined;
@@ -295,36 +366,34 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
           fileCache.set(p.file, uri);
         }
         if (!uri) continue;
-        const line = Math.max(p.line - 1, 0);
-        const startCol = p.column ? Math.max(p.column - 1, 0) : 0;
-        const endLine = p.endLine ? Math.max(p.endLine - 1, line) : line;
-        const endCol = p.endColumn
-          ? (endLine === line ? Math.max(p.endColumn - 1, startCol) : Math.max(p.endColumn - 1, 0))
-          : Number.MAX_SAFE_INTEGER;
-        const diag = new vscode.Diagnostic(new vscode.Range(line, startCol, endLine, endCol), p.message, SEVERITY[p.severity]);
-        diag.source = tool.name;
-        diag.code = p.code;
-        const key = uri.toString();
-        let list = found.get(key);
-        if (!list) {
-          list = [];
-          found.set(key, list);
+        const normKey = uriKey(uri);
+        const canonical = canonicalByKey.get(normKey) ?? uri;
+        let entry = found.get(normKey);
+        if (!entry) {
+          entry = { uri: canonical, list: [] };
+          found.set(normKey, entry);
         }
-        list.push(diag);
+        entry.list.push(toDiagnostic(tool, p));
       }
-      const folderPrefix = folder.uri.toString().endsWith('/') ? folder.uri.toString() : `${folder.uri.toString()}/`;
-      const settled = new Set(
+      const folderPrefix = uriKey(folder.uri).endsWith('/') ? uriKey(folder.uri) : `${uriKey(folder.uri)}/`;
+      const settledKeys = new Set(
         files
-          ? files.map((u) => u.toString())
-          : [...col].map(([u]) => u.toString()).filter((u) => u.startsWith(folderPrefix)),
+          ? files.map((u) => uriKey(u))
+          : [...col].map(([u]) => uriKey(u)).filter((u) => u.startsWith(folderPrefix)),
       );
-      for (const uri of settled) {
-        col.set(vscode.Uri.parse(uri), found.get(uri) ?? []);
-      }
-      for (const [uri, list] of found) {
-        if (!settled.has(uri)) {
-          col.set(vscode.Uri.parse(uri), list);
+      // Delete any existing entries matching settled or found keys first (eliminates Windows case duplicates).
+      const toClear: vscode.Uri[] = [];
+      col.forEach((existing) => {
+        const k = uriKey(existing);
+        if (settledKeys.has(k) || found.has(k)) {
+          toClear.push(existing);
         }
+      });
+      for (const u of toClear) {
+        col.delete(u);
+      }
+      for (const [, entry] of found) {
+        col.set(entry.uri, entry.list);
       }
     } catch (error) {
       log.warn(`${tool.name} failed: ${String(error)}`);
@@ -440,6 +509,10 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
   };
 
+  const CHANGE_DELAY_MS = 500;
+  const DISK_DELAY_MS = 400;
+  const isNoisePath = (p: string): boolean => /\/(?:\.git|node_modules|__pycache__|\.venv|venv|env|\.pytest_cache|\.mypy_cache|\.ruff_cache|build|dist)(?:\/|$)/i.test(p);
+
   const saveSub = vscode.workspace.onDidSaveTextDocument((document) => {
     if (document.languageId !== 'python' || !vscode.workspace.isTrusted) {
       return;
@@ -448,6 +521,12 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     if (!folder) {
       return;
     }
+    const k = uriKey(document.uri);
+    clearTimeout(changeTimers.get(k));
+    changeTimers.delete(k);
+    clearTimeout(diskTimers.get(k));
+    diskTimers.delete(k);
+    recentSaves.set(k, Date.now());
     for (const tool of ANALYZERS) {
       if (vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('run', 'onSave') === 'onSave') {
         void analyse(tool, folder, [document.uri]);
@@ -455,12 +534,99 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
     }
   });
 
+  // Live buffer evaluation for Copilot pending edits and rollbacks:
+  // - stdin-capable analyzers (Ruff, Flake8) evaluate the new in-memory text directly.
+  // - disk-only analyzers (Mypy) clear stale findings while dirty and re-run if reverted to clean.
+  const changeSub = vscode.workspace.onDidChangeTextDocument((event) => {
+    const document = event.document;
+    if (event.contentChanges.length === 0 || document.languageId !== 'python' || document.uri.scheme !== 'file' || !vscode.workspace.isTrusted) {
+      return;
+    }
+    const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+    if (!folder) {
+      return;
+    }
+    const k = uriKey(document.uri);
+    clearTimeout(diskTimers.get(k));
+    diskTimers.delete(k);
+    clearTimeout(changeTimers.get(k));
+    changeTimers.set(k, setTimeout(() => {
+      changeTimers.delete(k);
+      if (disposed || document.isClosed) {
+        return;
+      }
+      for (const tool of ANALYZERS) {
+        if (vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('run', 'onSave') !== 'onSave') {
+          continue;
+        }
+        if (tool.stdinArgs) {
+          void analyseDocument(tool, folder, document);
+        } else if (document.isDirty) {
+          clearUri(collections.get(tool)!, document.uri);
+        } else {
+          void analyse(tool, folder, [document.uri]);
+        }
+      }
+    }, CHANGE_DELAY_MS));
+  });
+
+  const closeSub = vscode.workspace.onDidCloseTextDocument((document) => {
+    const k = uriKey(document.uri);
+    clearTimeout(changeTimers.get(k));
+    changeTimers.delete(k);
+  });
+
+  // Re-evaluate external disk writes (e.g. Copilot Agent mode or terminal edits) that bypass onDidSaveTextDocument.
+  const diskWatcher = vscode.workspace.createFileSystemWatcher('**/*.py');
+  const onDiskFileChanged = (uri: vscode.Uri): void => {
+    if (disposed || !vscode.workspace.isTrusted || isNoisePath(uri.path)) {
+      return;
+    }
+    const folder = vscode.workspace.getWorkspaceFolder(uri);
+    if (!folder) {
+      return;
+    }
+    const k = uriKey(uri);
+    const savedAt = recentSaves.get(k);
+    if (savedAt !== undefined && Date.now() - savedAt < 1500) {
+      return;
+    }
+    const openDocMatch = vscode.workspace.textDocuments.find((d) => uriKey(d.uri) === k);
+    if (openDocMatch?.isDirty) {
+      return;
+    }
+    clearTimeout(diskTimers.get(k));
+    diskTimers.set(k, setTimeout(() => {
+      diskTimers.delete(k);
+      if (disposed) return;
+      const targetUri = vscode.workspace.textDocuments.find((d) => uriKey(d.uri) === k)?.uri ?? uri;
+      for (const tool of ANALYZERS) {
+        if (vscode.workspace.getConfiguration(`openpython.${tool.section}`, folder).get<string>('run', 'onSave') === 'onSave') {
+          void analyse(tool, folder, [targetUri]);
+        }
+      }
+    }, DISK_DELAY_MS));
+  };
+  const diskChangeSub = diskWatcher.onDidChange(onDiskFileChanged);
+  const diskCreateSub = diskWatcher.onDidCreate(onDiskFileChanged);
+  const diskDeleteSub = diskWatcher.onDidDelete((uri) => {
+    const k = uriKey(uri);
+    clearTimeout(changeTimers.get(k));
+    changeTimers.delete(k);
+    clearTimeout(diskTimers.get(k));
+    diskTimers.delete(k);
+    recentSaves.delete(k);
+    for (const col of collections.values()) {
+      clearPrefix(col, uri);
+    }
+  });
+
   const clearPrefix = (col: vscode.DiagnosticCollection, uri: vscode.Uri): void => {
-    const prefix = uri.toString();
+    const prefix = uriKey(uri);
     const slash = prefix.endsWith('/') ? prefix : `${prefix}/`;
     const stale: vscode.Uri[] = [uri];
     col.forEach((existing) => {
-      const s = existing.toString();
+      const s = uriKey(existing);
       if (s === prefix || s.startsWith(slash)) {
         stale.push(existing);
       }
@@ -497,12 +663,23 @@ export function registerTools(log: vscode.LogOutputChannel): Tools {
   return {
     disposables: [
       saveSub,
+      changeSub,
+      closeSub,
+      diskWatcher,
+      diskChangeSub,
+      diskCreateSub,
+      diskDeleteSub,
       deleteSub,
       renameSub,
       folderSub,
       {
         dispose: () => {
           disposed = true;
+          changeTimers.forEach((t) => clearTimeout(t));
+          changeTimers.clear();
+          diskTimers.forEach((t) => clearTimeout(t));
+          diskTimers.clear();
+          recentSaves.clear();
           for (const child of activeChildren) {
             if (!child.killed) child.kill();
           }
