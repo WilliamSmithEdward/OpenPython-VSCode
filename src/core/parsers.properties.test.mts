@@ -4,15 +4,15 @@
 // sets OPENPYTHON_PROPERTY_RUNS to run them far longer. A failure prints the
 // smallest input that breaks the property, which becomes an example in that
 // reader's own tests with the fix.
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { expect, test } from 'vitest';
-import { compileErrors } from './compile';
-import { parseDocstring } from './docstrings';
-import { format } from './format';
-import { globToRegExp } from './glob';
-import { lex } from './lexer';
-import { parse } from './parser';
-import { versionErrors } from './versions';
+import { compileErrors } from './compile.js';
+import { parseDocstring } from './docstrings.js';
+import { format } from './format.js';
+import { globToRegExp } from './glob.js';
+import { lex } from './lexer.js';
+import { parse } from './parser.js';
+import { versionErrors } from './versions.js';
 
 const numRuns = Number(process.env.OPENPYTHON_PROPERTY_RUNS ?? 100);
 const timeout = Math.max(5000, numRuns * 20);
@@ -34,7 +34,7 @@ const python = fc.oneof(
   fc.string({ maxLength: 200 }),
 );
 
-const run = (property: fc.IProperty<[string]>): void => {
+const run = (property: fc.Property<[string]>): void => {
   fc.assert(property, { numRuns });
 };
 
