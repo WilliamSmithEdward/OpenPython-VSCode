@@ -206,6 +206,16 @@ suite('OpenPython integration', () => {
     });
     assert.strictEqual(badOrigin.status, 403, 'untrusted Origin must return 403');
 
+    const badContentType = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.strictEqual(badContentType.status, 415, 'non-JSON Content-Type must return 415');
+
     const rpc = async (id: number | undefined, method: string, params?: Record<string, unknown>) => {
       const payload = id === undefined
         ? { jsonrpc: '2.0', method, ...(params ? { params } : {}) }
@@ -232,9 +242,11 @@ suite('OpenPython integration', () => {
 
     const list = await rpc(2, 'tools/list');
     const tools = (list.json?.result as { tools: { name: string }[] }).tools;
-    assert.ok(tools.length >= 12, `expected at least 12 MCP tools, got ${tools.length}`);
+    assert.ok(tools.length >= 14, `expected at least 14 MCP tools, got ${tools.length}`);
     assert.ok(tools.some((t) => t.name === 'python_references'));
     assert.ok(tools.some((t) => t.name === 'python_diagnostics'));
+    assert.ok(tools.some((t) => t.name === 'python_rename'));
+    assert.ok(tools.some((t) => t.name === 'python_code_actions'));
 
     // Search symbols + file outline + references + list tests on fixture workspace.
     const search = await rpc(3, 'tools/call', { name: 'python_search_symbols', arguments: { query: 'Greeter' } });
@@ -266,5 +278,52 @@ suite('OpenPython integration', () => {
     const contents = (resRead.json?.result as { contents: { text: string }[] }).contents;
     const overview = JSON.parse(contents[0].text) as { index: { workspaceFiles: number } };
     assert.ok(overview.index.workspaceFiles >= 1, 'overview resource should report workspace files');
+
+    // Dry-run cross-file rename + invalid-identifier & external-symbol guards.
+    const renamePreview = await rpc(9, 'tools/call', {
+      name: 'python_rename',
+      arguments: { fqn: 'app.models.Greeter.greet', newName: 'say_hello', dryRun: true },
+    });
+    const renameData = (renamePreview.json?.result as { structuredContent: { totalEdits: number; filesEdited: number }; isError: boolean });
+    assert.strictEqual(renameData.isError, false);
+    assert.ok(renameData.structuredContent.totalEdits >= 2, `expected >= 2 rename edits, got ${renameData.structuredContent.totalEdits}`);
+
+    const badIdent = await rpc(10, 'tools/call', {
+      name: 'python_rename',
+      arguments: { fqn: 'app.models.Greeter.greet', newName: 'class', dryRun: true },
+    });
+    assert.strictEqual((badIdent.json?.result as { isError: boolean }).isError, true, 'keyword rename must be rejected');
+
+    const extRename = await rpc(11, 'tools/call', {
+      name: 'python_rename',
+      arguments: { fqn: 'builtins.len', newName: 'my_len', dryRun: true },
+    });
+    assert.strictEqual((extRename.json?.result as { isError: boolean }).isError, true, 'external stdlib rename must be rejected');
+
+    // Code actions tool & write boundary check on non-Python files.
+    const actionsRes = await rpc(12, 'tools/call', {
+      name: 'python_code_actions',
+      arguments: { path: 'app/models.py', line: 1 },
+    });
+    assert.strictEqual((actionsRes.json?.result as { isError: boolean }).isError, false);
+
+    const fmtNonPy = await rpc(13, 'tools/call', {
+      name: 'python_format_file',
+      arguments: { path: 'pyproject.toml' },
+    });
+    assert.strictEqual((fmtNonPy.json?.result as { isError: boolean }).isError, true, 'formatting non-Python files must be rejected');
+
+    // MCP Prompts work.
+    const promptsList = await rpc(14, 'prompts/list');
+    const prompts = (promptsList.json?.result as { prompts: { name: string }[] }).prompts;
+    assert.ok(prompts.some((p) => p.name === 'python_review_file'));
+    assert.ok(prompts.some((p) => p.name === 'python_explain_symbol'));
+
+    const reviewPrompt = await rpc(15, 'prompts/get', {
+      name: 'python_review_file',
+      arguments: { path: 'app/service.py' },
+    });
+    const promptMsgs = (reviewPrompt.json?.result as { messages: { content: { text: string } }[] }).messages;
+    assert.ok(promptMsgs[0].content.text.includes('app/service.py'));
   });
 });

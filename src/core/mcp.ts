@@ -47,6 +47,30 @@ export interface McpResourceDef {
   read(): Promise<string> | string;
 }
 
+export interface McpPromptArgDef {
+  name: string;
+  description: string;
+  required?: boolean;
+}
+
+export interface McpPromptMessage {
+  role: 'user' | 'assistant';
+  content: { type: 'text'; text: string };
+}
+
+export interface McpPromptResult {
+  description?: string;
+  messages: McpPromptMessage[];
+}
+
+export interface McpPromptDef {
+  name: string;
+  title: string;
+  description: string;
+  arguments?: readonly McpPromptArgDef[];
+  get(args: Record<string, string>): Promise<McpPromptResult> | McpPromptResult;
+}
+
 export interface JsonRpcError {
   code: number;
   message: string;
@@ -67,6 +91,7 @@ export interface McpServerOptions {
   instructions?: string;
   tools: readonly McpToolDef[];
   resources?: readonly McpResourceDef[];
+  prompts?: readonly McpPromptDef[];
 }
 
 export class McpToolError extends Error {
@@ -121,6 +146,27 @@ export function isAuthorizedBearer(authHeader: string | undefined, expectedToken
     return false;
   }
   return timingSafeEqual(provided, expected);
+}
+
+/** Validates that a POST request uses `application/json` (blocking simple-CORS CSRF). */
+export function isJsonContentType(contentType: string | undefined): boolean {
+  if (!contentType) {
+    return false;
+  }
+  const mime = contentType.split(';', 1)[0].trim().toLowerCase();
+  return mime === 'application/json';
+}
+
+const PYTHON_KEYWORDS = new Set([
+  'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break',
+  'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally',
+  'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal',
+  'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield',
+]);
+
+/** Validates that `name` is a legal non-keyword Python identifier for safe refactoring. */
+export function isValidPythonIdentifier(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !PYTHON_KEYWORDS.has(name);
 }
 
 /** Converts a 0-based character offset into 1-based `{ line, column }` coordinates. */
@@ -232,10 +278,12 @@ function toStructuredToolResult(payload: unknown): McpToolResult {
 export class McpDispatcher {
   private readonly toolsByName: Map<string, McpToolDef>;
   private readonly resourcesByUri: Map<string, McpResourceDef>;
+  private readonly promptsByName: Map<string, McpPromptDef>;
 
   constructor(private readonly options: McpServerOptions) {
     this.toolsByName = new Map(options.tools.map((t) => [t.name, t]));
     this.resourcesByUri = new Map((options.resources ?? []).map((r) => [r.uri, r]));
+    this.promptsByName = new Map((options.prompts ?? []).map((p) => [p.name, p]));
   }
 
   /** Parses a raw UTF-8 JSON body and dispatches single or batch JSON-RPC payloads. */
@@ -300,6 +348,9 @@ export class McpDispatcher {
           };
           if (this.resourcesByUri.size > 0) {
             capabilities.resources = { subscribe: false, listChanged: false };
+          }
+          if (this.promptsByName.size > 0) {
+            capabilities.prompts = { listChanged: false };
           }
           const result: Record<string, unknown> = {
             protocolVersion: negotiated,
@@ -398,7 +449,48 @@ export class McpDispatcher {
         }
 
         case 'prompts/list':
-          return { jsonrpc: '2.0', id, result: { prompts: [] } };
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              prompts: (this.options.prompts ?? []).map((p) => ({
+                name: p.name,
+                title: p.title,
+                description: p.description,
+                ...(p.arguments ? { arguments: p.arguments } : {}),
+              })),
+            },
+          };
+
+        case 'prompts/get': {
+          const promptName = params.name;
+          if (typeof promptName !== 'string' || !promptName) {
+            return errorResponse(id, -32602, 'Invalid params: prompt "name" must be a non-empty string');
+          }
+          const prompt = this.promptsByName.get(promptName);
+          if (!prompt) {
+            return errorResponse(id, -32602, `Unknown prompt: ${promptName}`);
+          }
+          const rawArgs = params.arguments;
+          if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) {
+            return errorResponse(id, -32602, 'Invalid params: "arguments" must be an object');
+          }
+          const stringArgs: Record<string, string> = {};
+          if (rawArgs) {
+            for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
+              if (typeof v === 'string') {
+                stringArgs[k] = v;
+              }
+            }
+          }
+          for (const argDef of prompt.arguments ?? []) {
+            if (argDef.required && !stringArgs[argDef.name]?.trim()) {
+              return errorResponse(id, -32602, `Missing required prompt argument: ${argDef.name}`);
+            }
+          }
+          const result = await prompt.get(stringArgs);
+          return { jsonrpc: '2.0', id, result };
+        }
 
         case 'logging/setLevel':
           return { jsonrpc: '2.0', id, result: {} };

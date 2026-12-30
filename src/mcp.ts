@@ -9,23 +9,30 @@
  * Zero third-party runtime dependencies; lazy startup on first agent connection.
  */
 import { randomBytes } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
+import { dirname, isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import * as vscode from 'vscode';
-import { organizeImports } from './core/actions';
+import { codeActions, organizeImports } from './core/actions';
 import { check as runChecks, type Problem } from './core/checks';
 import { compileErrors } from './core/compile';
 import { format as builtinFormat } from './core/format';
+import { globToRegExp, matchesAny } from './core/glob';
 import {
   formatSymbolSummary,
   isAllowedHost,
   isAllowedOrigin,
   isAuthorizedBearer,
+  isJsonContentType,
+  isValidPythonIdentifier,
+  LATEST_MCP_VERSION,
   lineColToOffset,
   lineTextAt,
   McpDispatcher,
   McpToolError,
   offsetToLineCol,
+  SUPPORTED_MCP_VERSIONS,
+  type McpPromptDef,
   type McpResourceDef,
   type McpToolDef,
 } from './core/mcp';
@@ -88,6 +95,34 @@ function isWithinFolder(targetFsPath: string, folderFsPath: string): boolean {
   if (isAbsolute(rel)) return false;
   return rel !== '..' && !rel.startsWith('..\\') && !rel.startsWith('../');
 }
+
+/** Resolves `realpath` on target (or its nearest existing ancestor) to block symlink escapes. */
+async function isRealPathWithinFolder(targetFsPath: string, folderFsPath: string): Promise<boolean> {
+  if (!isWithinFolder(targetFsPath, folderFsPath)) {
+    return false;
+  }
+  let realFolder: string;
+  try {
+    realFolder = await realpath(folderFsPath);
+  } catch {
+    return false;
+  }
+  let probe = targetFsPath;
+  while (true) {
+    try {
+      const resolved = await realpath(probe);
+      return isWithinFolder(resolved, realFolder);
+    } catch {
+      const parent = dirname(probe);
+      if (parent === probe) {
+        return false;
+      }
+      probe = parent;
+    }
+  }
+}
+
+const isTemplatePath = (uri: vscode.Uri): boolean => /\{\{.+?\}\}/.test(uri.path);
 
 function displayPath(uri: vscode.Uri): string {
   const folder = vscode.workspace.getWorkspaceFolder(uri);
@@ -180,8 +215,8 @@ export function registerMcpServer(
   let authToken = '';
   let startPromise: Promise<{ url: string; token: string }> | undefined;
 
-  /** Resolves a workspace-relative path, absolute path, or URI while enforcing workspace containment. */
-  const resolveWorkspaceUri = async (rawPath: string): Promise<vscode.Uri> => {
+  /** Resolves a workspace-relative path, absolute path, or URI while enforcing symlink-safe workspace containment. */
+  const resolveWorkspaceUri = async (rawPath: string, opts?: { forWrite?: boolean }): Promise<vscode.Uri> => {
     const trimmed = rawPath.trim();
     if (!trimmed) {
       throw new McpToolError('File path must not be empty.');
@@ -234,10 +269,34 @@ export function registerMcpServer(
     }
 
     const key = candidate.toString();
-    const inWorkspace = candidate.scheme === 'file'
-      && folders.some((f) => f.uri.scheme === 'file' && isWithinFolder(candidate!.fsPath, f.uri.fsPath));
+    let inWorkspace = false;
+    if (candidate.scheme === 'file') {
+      for (const f of folders) {
+        if (f.uri.scheme === 'file' && await isRealPathWithinFolder(candidate.fsPath, f.uri.fsPath)) {
+          inWorkspace = true;
+          break;
+        }
+      }
+    } else if (!candidate.path.split('/').includes('..') && folders.some((f) => {
+      if (f.uri.scheme !== candidate!.scheme) return false;
+      const base = f.uri.path.endsWith('/') ? f.uri.path : `${f.uri.path}/`;
+      return candidate!.path === f.uri.path || candidate!.path.startsWith(base);
+    })) {
+      inWorkspace = true;
+    }
+
     const isKnown = workspace.index.files.has(key)
       || vscode.workspace.textDocuments.some((d) => d.uri.toString() === key);
+
+    if (opts?.forWrite) {
+      if (!inWorkspace || workspace.isExternal(key) || !workspace.isIndexable(candidate)) {
+        throw new McpToolError(`Write denied: '${rawPath}' must be an editable workspace Python file.`);
+      }
+      if (!/\.(?:py|pyi)$/i.test(candidate.path)) {
+        throw new McpToolError(`Write denied: '${rawPath}' is not a Python (.py/.pyi) file.`);
+      }
+      return candidate;
+    }
 
     if (!inWorkspace && !isKnown) {
       throw new McpToolError(`Access denied: '${rawPath}' is outside the open workspace.`);
@@ -245,10 +304,10 @@ export function registerMcpServer(
     return candidate;
   };
 
-  const loadDoc = async (rawPath: string): Promise<{ uri: vscode.Uri; doc: Doc }> => {
+  const loadDoc = async (rawPath: string, opts?: { forWrite?: boolean }): Promise<{ uri: vscode.Uri; doc: Doc }> => {
     await workspace.ready;
     workspace.flush();
-    const uri = await resolveWorkspaceUri(rawPath);
+    const uri = await resolveWorkspaceUri(rawPath, opts);
     const doc = await workspace.docAt(uri.toString());
     if (!doc) {
       throw new McpToolError(`Could not read Python file '${displayPath(uri)}'.`);
@@ -445,7 +504,28 @@ export function registerMcpServer(
       const { uri, doc } = await loadDoc(pathArg);
       all.push(...await collectDocDiagnostics(uri, doc));
     } else {
-      const workspaceUris = [...workspace.index.files.keys()].filter((u) => !workspace.isExternal(u));
+      const folderCfgCache = new Map<string, { enabled: boolean; exclude: RegExp[] }>();
+      const diagCfgFor = (uri: vscode.Uri) => {
+        const fk = vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() ?? '';
+        let entry = folderCfgCache.get(fk);
+        if (!entry) {
+          const cfg = vscode.workspace.getConfiguration('openpython.diagnostics', uri);
+          entry = {
+            enabled: cfg.get<boolean>('enable', true),
+            exclude: cfg.get<string[]>('exclude', []).map(globToRegExp),
+          };
+          folderCfgCache.set(fk, entry);
+        }
+        return entry;
+      };
+      const workspaceUris = [...workspace.index.files.keys()].filter((u) => {
+        if (workspace.isExternal(u)) return false;
+        const uri = vscode.Uri.parse(u);
+        if (isTemplatePath(uri)) return false;
+        const cfg = diagCfgFor(uri);
+        if (!cfg.enabled) return false;
+        return !matchesAny(vscode.workspace.asRelativePath(uri, false), cfg.exclude);
+      });
       const BATCH_SIZE = 32;
       for (let i = 0; i < workspaceUris.length && all.length < limit * 2; i += BATCH_SIZE) {
         const chunk = workspaceUris.slice(i, i + BATCH_SIZE);
@@ -455,7 +535,11 @@ export function registerMcpServer(
           return doc ? collectDocDiagnostics(uri, doc) : [];
         }));
         for (const list of batchResults) {
-          all.push(...list);
+          for (const d of list) {
+            if (!severityFilter || d.severity === severityFilter) {
+              all.push(d);
+            }
+          }
         }
       }
     }
@@ -785,7 +869,17 @@ export function registerMcpServer(
             if (tail) searchNames.add(tail);
           }
           if (searchNames.size > 0) {
-            await workspace.eachMentioning([...searchNames], undefined, addRefsFrom);
+            const cts = new vscode.CancellationTokenSource();
+            try {
+              await workspace.eachMentioning([...searchNames], cts.token, (other) => {
+                addRefsFrom(other);
+                if (refs.length > limit) {
+                  cts.cancel();
+                }
+              });
+            } finally {
+              cts.dispose();
+            }
           }
         }
         refs.sort((a, b) =>
@@ -881,21 +975,32 @@ export function registerMcpServer(
 
         const incoming: Record<string, unknown>[] = [];
         if (direction === 'both' || direction === 'incoming') {
-          await workspace.eachMentioning([sym.name], undefined, (other) => {
-            if (incoming.length >= limit) return;
-            const file = displayPath(vscode.Uri.parse(other.uri));
-            for (const site of service.incomingCalls(other, sym)) {
-              if (incoming.length >= limit) break;
-              const pos = offsetToLineCol(other.src, site.span.start);
-              incoming.push({
-                caller: site.caller ? { fqn: site.caller.fqn, kind: site.caller.kind } : { fqn: other.info.moduleName, kind: 'module' },
-                file,
-                line: pos.line,
-                column: pos.column,
-                preview: lineTextAt(other.src, pos.line),
-              });
-            }
-          });
+          const cts = new vscode.CancellationTokenSource();
+          try {
+            await workspace.eachMentioning([sym.name], cts.token, (other) => {
+              if (incoming.length >= limit) {
+                cts.cancel();
+                return;
+              }
+              const file = displayPath(vscode.Uri.parse(other.uri));
+              for (const site of service.incomingCalls(other, sym)) {
+                if (incoming.length >= limit) {
+                  cts.cancel();
+                  break;
+                }
+                const pos = offsetToLineCol(other.src, site.span.start);
+                incoming.push({
+                  caller: site.caller ? { fqn: site.caller.fqn, kind: site.caller.kind } : { fqn: other.info.moduleName, kind: 'module' },
+                  file,
+                  line: pos.line,
+                  column: pos.column,
+                  preview: lineTextAt(other.src, pos.line),
+                });
+              }
+            });
+          } finally {
+            cts.dispose();
+          }
         }
 
         const outgoing: Record<string, unknown>[] = [];
@@ -1080,7 +1185,10 @@ export function registerMcpServer(
         const pathArg = asString(args.path, 'path', true)!;
         const doOrganize = asBool(args.organizeImports, false);
         const dryRun = asBool(args.dryRun, false);
-        const { uri, doc } = await loadDoc(pathArg);
+        const { uri, doc } = await loadDoc(pathArg, { forWrite: !dryRun });
+        if (!/\.(?:py|pyi)$/i.test(uri.path)) {
+          throw new McpToolError(`'${displayPath(uri)}' is not a Python (.py/.pyi) file.`);
+        }
         if (doc.errors.length > 0) {
           throw new McpToolError(`Cannot format '${displayPath(uri)}' because it has syntax errors.`);
         }
@@ -1113,6 +1221,9 @@ export function registerMcpServer(
         const changed = current !== original;
         if (changed && !dryRun) {
           const textDoc = await vscode.workspace.openTextDocument(uri);
+          if (textDoc.getText() !== original) {
+            throw new McpToolError(`'${displayPath(uri)}' changed while formatting; retry.`);
+          }
           const fullRange = new vscode.Range(textDoc.positionAt(0), textDoc.positionAt(textDoc.getText().length));
           const edit = new vscode.WorkspaceEdit();
           edit.replace(uri, fullRange, current);
@@ -1126,6 +1237,272 @@ export function registerMcpServer(
           changed,
           organizedImports: organized,
           dryRun,
+        };
+      },
+    },
+    {
+      name: 'python_rename',
+      title: 'Rename Python Symbol',
+      description: 'Safely rename a Python symbol (local, parameter, function, class, method, or module variable) across all scope-aware workspace references using an atomic VS Code WorkspaceEdit (supports dryRun preview and Undo). Refuses invalid Python identifiers and external/stdlib symbols.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+          line: { type: 'integer', minimum: 1, description: '1-based line number of the symbol.' },
+          column: { type: 'integer', minimum: 1, default: 1, description: '1-based column number.' },
+          fqn: { type: 'string', description: 'Alternative to path/line/column: fully-qualified symbol name.' },
+          newName: { type: 'string', description: 'New valid Python identifier name.' },
+          dryRun: { type: 'boolean', default: false, description: 'Preview all planned edits without modifying any files.' },
+        },
+        required: ['newName'],
+        additionalProperties: false,
+      },
+      annotations: {
+        title: 'Rename Python Symbol',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      handler: async (args) => {
+        const newName = asString(args.newName, 'newName', true)!.trim();
+        if (!isValidPythonIdentifier(newName)) {
+          throw new McpToolError(`'${newName}' is not a valid Python identifier.`);
+        }
+        const dryRun = asBool(args.dryRun, false);
+        const { doc, resolved, sym } = await resolveTarget(args);
+        if (!resolved) {
+          throw new McpToolError('No resolvable Python symbol found at the requested location.');
+        }
+        if (resolved.moduleName && !sym && !resolved.local) {
+          throw new McpToolError(`Renaming module '${resolved.moduleName}' requires renaming its file on disk.`);
+        }
+        const externalSym = resolved.syms.find((s) => workspace.isExternal(s.uri));
+        if (externalSym) {
+          throw new McpToolError(`Refusing to rename external/stdlib symbol '${externalSym.fqn}'.`);
+        }
+        const currentName = sym?.name ?? resolved.local?.name;
+        if (currentName === newName) {
+          return {
+            target: sym?.fqn ?? resolved.local?.name ?? null,
+            newName,
+            dryRun,
+            filesEdited: 0,
+            totalEdits: 0,
+            edits: [],
+            truncated: false,
+          };
+        }
+
+        const editsByUri = new Map<string, { uri: vscode.Uri; originalSrc: string; spans: { start: number; end: number }[] }>();
+        const collectFrom = (targetDoc: Doc): void => {
+          if (workspace.isExternal(targetDoc.uri)) return;
+          const spans = service.references(targetDoc, resolved);
+          if (spans.length === 0) return;
+          const targetUri = vscode.Uri.parse(targetDoc.uri);
+          if (!workspace.isIndexable(targetUri)) return;
+          editsByUri.set(targetDoc.uri, { uri: targetUri, originalSrc: targetDoc.src, spans });
+        };
+
+        if (resolved.local && doc) {
+          collectFrom(doc);
+        } else {
+          const searchNames = new Set<string>();
+          for (const s of resolved.syms) {
+            searchNames.add(s.name);
+            if (s.container) {
+              const cls = s.container.split('.').pop();
+              if (cls) searchNames.add(cls);
+            }
+          }
+          if (searchNames.size > 0) {
+            await workspace.eachMentioning([...searchNames], undefined, collectFrom);
+          }
+        }
+
+        const previewEdits: Record<string, unknown>[] = [];
+        const wsEdit = new vscode.WorkspaceEdit();
+        for (const entry of editsByUri.values()) {
+          if (!dryRun) {
+            await resolveWorkspaceUri(entry.uri.toString(), { forWrite: true });
+          }
+          const file = displayPath(entry.uri);
+          const textDoc = dryRun ? undefined : await vscode.workspace.openTextDocument(entry.uri);
+          if (textDoc && textDoc.getText() !== entry.originalSrc) {
+            throw new McpToolError(`'${file}' changed concurrently during rename; retry.`);
+          }
+          for (const span of entry.spans) {
+            const pos = offsetToLineCol(entry.originalSrc, span.start);
+            previewEdits.push({ file, line: pos.line, column: pos.column, preview: lineTextAt(entry.originalSrc, pos.line) });
+            if (textDoc) {
+              wsEdit.replace(entry.uri, new vscode.Range(textDoc.positionAt(span.start), textDoc.positionAt(span.end)), newName);
+            }
+          }
+        }
+
+        if (!dryRun && previewEdits.length > 0) {
+          const applied = await vscode.workspace.applyEdit(wsEdit);
+          if (!applied) {
+            throw new McpToolError('VS Code declined to apply rename edits.');
+          }
+        }
+        return {
+          target: sym?.fqn ?? resolved.local?.name ?? null,
+          newName,
+          dryRun,
+          filesEdited: editsByUri.size,
+          totalEdits: previewEdits.length,
+          edits: previewEdits.slice(0, 200),
+          truncated: previewEdits.length > 200,
+        };
+      },
+    },
+    {
+      name: 'python_code_actions',
+      title: 'Python Quick Fixes & Code Actions',
+      description: 'List available safe OpenPython quick fixes and refactorings (auto-import unresolved symbols, remove unused imports, organize imports, generate __init__, generate docstring, extract/inline) at a line or range, and optionally apply one by exact title.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+          line: { type: 'integer', minimum: 1, default: 1, description: '1-based start line.' },
+          endLine: { type: 'integer', minimum: 1, description: 'Optional 1-based end line (defaults to line).' },
+          applyTitle: { type: 'string', description: 'Optional exact title of an action to apply via VS Code WorkspaceEdit.' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+      annotations: {
+        title: 'Python Quick Fixes & Code Actions',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      handler: async (args) => {
+        const pathArg = asString(args.path, 'path', true)!;
+        const applyTitle = asString(args.applyTitle, 'applyTitle', false);
+        const { uri, doc } = await loadDoc(pathArg, { forWrite: Boolean(applyTitle) });
+        const line = asInt(args.line, 'line', 1, 1_000_000, 1);
+        const endLine = asInt(args.endLine, 'endLine', line, 1_000_000, line);
+        const start = lineColToOffset(doc.src, line, 1);
+        let end = lineColToOffset(doc.src, endLine, 1);
+        const nl = doc.src.indexOf('\n', end);
+        end = nl < 0 ? doc.src.length : nl;
+
+        const problems = doc.errors.length === 0 && !doc.tooDeep ? runChecks(doc, service) : [];
+        const actions = codeActions(doc, { start, end }, problems, workspace.index);
+
+        if (applyTitle) {
+          const matched = actions.find((a) => a.title === applyTitle);
+          if (!matched) {
+            throw new McpToolError(`No code action titled '${applyTitle}' is available at line ${line}.`);
+          }
+          const textDoc = await vscode.workspace.openTextDocument(uri);
+          if (textDoc.getText() !== doc.src) {
+            throw new McpToolError(`'${displayPath(uri)}' changed concurrently; retry.`);
+          }
+          const wsEdit = new vscode.WorkspaceEdit();
+          for (const e of matched.edits) {
+            wsEdit.replace(uri, new vscode.Range(textDoc.positionAt(e.start), textDoc.positionAt(e.end)), e.text);
+          }
+          const applied = await vscode.workspace.applyEdit(wsEdit);
+          if (!applied) {
+            throw new McpToolError(`VS Code declined to apply code action '${applyTitle}'.`);
+          }
+          return {
+            file: displayPath(uri),
+            applied: applyTitle,
+            editCount: matched.edits.length,
+          };
+        }
+
+        return {
+          file: displayPath(uri),
+          line,
+          endLine,
+          actions: actions.map((a) => ({
+            title: a.title,
+            kind: a.kind,
+            preferred: Boolean(a.preferred),
+            editCount: a.edits.length,
+            edits: a.edits.slice(0, 20).map((e) => ({
+              start: offsetToLineCol(doc.src, e.start),
+              end: offsetToLineCol(doc.src, e.end),
+              text: e.text,
+            })),
+          })),
+        };
+      },
+    },
+  ];
+
+  const mcpPrompts: McpPromptDef[] = [
+    {
+      name: 'python_review_file',
+      title: 'Review Python File',
+      description: 'Assemble live diagnostics, structured symbol outline, and module dependencies/dependants for a Python file to guide a focused code review.',
+      arguments: [
+        { name: 'path', description: 'Workspace-relative or absolute path to the Python file.', required: true },
+      ],
+      get: async (args) => {
+        const { uri, doc } = await loadDoc(args.path);
+        const file = displayPath(uri);
+        const diags = await collectDocDiagnostics(uri, doc);
+        const deps = service.dependencies(doc);
+        const outline = doc.info.symbols.map((s) => formatSymbolSummary(s, doc.src));
+        const text = [
+          `Review the Python file \`${file}\` (module \`${doc.info.moduleName}\`) for bugs, type safety, edge cases, and maintainability.`,
+          '',
+          `Current diagnostics (${diags.length}):`,
+          '```json',
+          JSON.stringify(diags.slice(0, 50), null, 2),
+          '```',
+          '',
+          `Module dependencies: ${deps.length > 0 ? deps.join(', ') : '(none)'}`,
+          '',
+          `Top-level symbol outline (${outline.length}):`,
+          '```json',
+          JSON.stringify(outline.slice(0, 60), null, 2),
+          '```',
+        ].join('\n');
+        return {
+          description: `Live OpenPython review context for ${file}`,
+          messages: [{ role: 'user', content: { type: 'text', text } }],
+        };
+      },
+    },
+    {
+      name: 'python_explain_symbol',
+      title: 'Explain Python Symbol',
+      description: 'Gather signature, docstring, inheritance hierarchy, and workspace usage context for a Python symbol FQN.',
+      arguments: [
+        { name: 'fqn', description: 'Fully-qualified Python symbol name (e.g. app.models.Greeter.greet).', required: true },
+      ],
+      get: async (args) => {
+        const { doc, sym } = await resolveTarget({ fqn: args.fqn });
+        if (!sym || !doc) {
+          throw new McpToolError(`Symbol '${args.fqn}' was not found in the workspace index.`);
+        }
+        const hover = service.hover(doc, sym.nameStart);
+        const summary = formatSymbolSummary(sym, doc.src, displayPath(vscode.Uri.parse(sym.uri)));
+        const hierarchy = sym.kind === 'class' ? workspace.index.hierarchy(sym.fqn).map((s) => s.fqn) : undefined;
+        const subtypes = sym.kind === 'class' ? workspace.index.subtypes(sym.fqn).map((s) => s.fqn) : undefined;
+        const text = [
+          `Explain the Python symbol \`${sym.fqn}\` clearly, including its purpose, inputs/outputs, inheritance, and callers.`,
+          '',
+          '```json',
+          JSON.stringify({
+            symbol: summary,
+            signature: hover?.signature ?? null,
+            notes: hover?.notes ?? null,
+            ...(hierarchy ? { mro: hierarchy, subtypes } : {}),
+          }, null, 2),
+          '```',
+        ].join('\n');
+        return {
+          description: `Live OpenPython symbol context for ${sym.fqn}`,
+          messages: [{ role: 'user', content: { type: 'text', text } }],
         };
       },
     },
@@ -1154,9 +1531,10 @@ export function registerMcpServer(
     name: 'openpython',
     title: 'OpenPython',
     version: extensionVersion,
-    instructions: 'OpenPython provides fast, live, AST- and type-aware Python intelligence directly from VS Code (including unsaved editor buffers). Prefer python_search_symbols, python_file_outline, python_hover, python_definition, python_references, python_type_hierarchy, python_call_hierarchy, python_diagnostics, and python_list_tests over blind text grep when analyzing Python code.',
+    instructions: 'OpenPython provides fast, live, AST- and type-aware Python intelligence directly from VS Code (including unsaved editor buffers). Prefer python_search_symbols, python_file_outline, python_hover, python_definition, python_references, python_type_hierarchy, python_call_hierarchy, python_diagnostics, python_list_tests, python_rename, and python_code_actions over blind text grep or regex search-and-replace when working on Python code.',
     tools: mcpTools,
     resources: mcpResources,
+    prompts: mcpPrompts,
   });
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1199,19 +1577,29 @@ export function registerMcpServer(
       res.end();
       return;
     }
+    if (!isJsonContentType(req.headers['content-type'])) {
+      sendJson(res, 415, { error: 'Unsupported Media Type: expected application/json' });
+      return;
+    }
+
+    const reqProto = typeof req.headers['mcp-protocol-version'] === 'string' ? req.headers['mcp-protocol-version'].trim() : undefined;
+    const responseProto = reqProto && (SUPPORTED_MCP_VERSIONS as readonly string[]).includes(reqProto)
+      ? reqProto
+      : LATEST_MCP_VERSION;
 
     const body = await readRequestBody(req);
     if (body === 'too_large') {
-      sendJson(res, 413, { error: 'Payload too large' });
+      sendJson(res, 413, { error: 'Payload too large' }, { Connection: 'close' });
+      req.destroy();
       return;
     }
     const response = await dispatcher.handleRawJson(body);
     if (response === undefined) {
-      res.writeHead(202);
+      res.writeHead(202, { 'MCP-Protocol-Version': responseProto });
       res.end();
       return;
     }
-    sendJson(res, 200, response);
+    sendJson(res, 200, response, { 'MCP-Protocol-Version': responseProto });
   };
 
   const ensureStarted = (): Promise<{ url: string; token: string }> => {

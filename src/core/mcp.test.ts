@@ -4,6 +4,8 @@ import {
   isAllowedHost,
   isAllowedOrigin,
   isAuthorizedBearer,
+  isJsonContentType,
+  isValidPythonIdentifier,
   LATEST_MCP_VERSION,
   lineColToOffset,
   lineTextAt,
@@ -42,6 +44,18 @@ describe('core MCP protocol dispatcher & security helpers', () => {
         description: 'Workspace summary',
         mimeType: 'application/json',
         read: () => JSON.stringify({ files: 3 }),
+      },
+    ],
+    prompts: [
+      {
+        name: 'review',
+        title: 'Review',
+        description: 'Review a file',
+        arguments: [{ name: 'path', description: 'File path', required: true }],
+        get: (args) => ({
+          description: `Review ${args.path}`,
+          messages: [{ role: 'user', content: { type: 'text', text: `Check ${args.path}` } }],
+        }),
       },
     ],
   });
@@ -156,6 +170,41 @@ describe('core MCP protocol dispatcher & security helpers', () => {
     expect(isAuthorizedBearer('Bearer short', 'secret-token')).toBe(false);
     expect(isAuthorizedBearer('Basic secret-token', 'secret-token')).toBe(false);
     expect(isAuthorizedBearer(undefined, 'secret-token')).toBe(false);
+
+    expect(isJsonContentType('application/json')).toBe(true);
+    expect(isJsonContentType('application/json; charset=utf-8')).toBe(true);
+    expect(isJsonContentType('text/plain')).toBe(false);
+    expect(isJsonContentType(undefined)).toBe(false);
+
+    expect(isValidPythonIdentifier('new_name')).toBe(true);
+    expect(isValidPythonIdentifier('_private2')).toBe(true);
+    expect(isValidPythonIdentifier('class')).toBe(false);
+    expect(isValidPythonIdentifier('None')).toBe(false);
+    expect(isValidPythonIdentifier('1bad')).toBe(false);
+    expect(isValidPythonIdentifier('a.b')).toBe(false);
+  });
+
+  it('lists and resolves MCP prompts and rejects missing required arguments', async () => {
+    const d = makeDispatcher();
+    const list = await d.handleMessage({ jsonrpc: '2.0', id: 1, method: 'prompts/list' });
+    expect((list?.result as { prompts: { name: string }[] }).prompts.map((p) => p.name)).toEqual(['review']);
+
+    const got = await d.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'prompts/get',
+      params: { name: 'review', arguments: { path: 'app.py' } },
+    });
+    const res = got?.result as { messages: { content: { text: string } }[] };
+    expect(res.messages[0].content.text).toBe('Check app.py');
+
+    const missing = await d.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'prompts/get',
+      params: { name: 'review', arguments: {} },
+    });
+    expect(missing?.error?.code).toBe(-32602);
   });
 
   it('converts between 0-based offsets and 1-based line/column accurately and formats symbol summaries', () => {
