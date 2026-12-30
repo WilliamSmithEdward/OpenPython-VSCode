@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { registerDebugger } from './debugger';
 import { registerJinja } from './jinja';
 import { registerLaunchpad } from './launchpad';
+import { registerMcpServer } from './mcp';
 import { registerMove } from './move';
 import { registerPaste } from './paste';
 import { registerProfiler } from './profiler';
@@ -20,6 +21,7 @@ export interface OpenPythonApi {
   profileCosts(uri: vscode.Uri): string[];
   testCount(): number;
   settingsOpen(): boolean;
+  mcpEndpoint(): Promise<{ url: string; token: string }>;
 }
 
 export function activate(context: vscode.ExtensionContext): OpenPythonApi {
@@ -31,6 +33,7 @@ export function activate(context: vscode.ExtensionContext): OpenPythonApi {
   const testing = registerTesting(workspace);
   const paste = registerPaste(workspace);
   const settings = registerSettingsPage();
+  const mcp = registerMcpServer(workspace, tools, log, String(context.extension.packageJSON?.version ?? '0.0.0'));
 
   context.subscriptions.push(
     log,
@@ -44,6 +47,7 @@ export function activate(context: vscode.ExtensionContext): OpenPythonApi {
     ...testing.disposables,
     ...paste.disposables,
     ...settings.disposables,
+    ...mcp.disposables,
     ...registerMove(workspace),
     ...registerPyproject(),
     ...registerJinja(),
@@ -60,5 +64,6 @@ export function activate(context: vscode.ExtensionContext): OpenPythonApi {
     profileCosts: (uri) => profiler.shown.get(uri.toString()) ?? [],
     testCount: () => testing.testCount(),
     settingsOpen: () => settings.isOpen(),
+    mcpEndpoint: () => mcp.ensureStarted(),
   };
 }

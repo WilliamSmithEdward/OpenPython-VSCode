@@ -1,0 +1,1333 @@
+/**
+ * Built-in Model Context Protocol (MCP) Streamable HTTP server for OpenPython.
+ *
+ * Exposes OpenPython's live in-memory Python language engine directly to VS Code
+ * agents (such as Copilot Agent mode) via `vscode.lm.registerMcpServerDefinitionProvider`
+ * and `McpHttpServerDefinition` over a loopback-only (`127.0.0.1`) HTTP endpoint
+ * authenticated with a per-session random Bearer token.
+ *
+ * Zero third-party runtime dependencies; lazy startup on first agent connection.
+ */
+import { randomBytes } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
+import * as vscode from 'vscode';
+import { organizeImports } from './core/actions';
+import { check as runChecks, type Problem } from './core/checks';
+import { compileErrors } from './core/compile';
+import { format as builtinFormat } from './core/format';
+import {
+  formatSymbolSummary,
+  isAllowedHost,
+  isAllowedOrigin,
+  isAuthorizedBearer,
+  lineColToOffset,
+  lineTextAt,
+  McpDispatcher,
+  McpToolError,
+  offsetToLineCol,
+  type McpResourceDef,
+  type McpToolDef,
+} from './core/mcp';
+import { dependencyRefs, pyprojectScripts } from './core/pyproject';
+import { discoverTests, isTestFilePath, testClasses, type DiscoveredTest } from './core/pytest';
+import { Service, type Doc, type Resolved } from './core/service';
+import type { Sym } from './core/symbols';
+import { versionErrors } from './core/versions';
+import { discoverInterpreters, probePythonVersion, pythonExecutable } from './launchpad';
+import type { Tools } from './tools';
+import type { Workspace } from './workspace';
+
+const MAX_MCP_BODY_BYTES = 2 * 1024 * 1024;
+const MCP_PATH = '/mcp';
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
+export interface McpServerHandle {
+  disposables: vscode.Disposable[];
+  /** Starts the loopback MCP server (if not already running) and returns its URL and auth token. */
+  ensureStarted(): Promise<{ url: string; token: string }>;
+}
+
+function asString(value: unknown, field: string, required = true): string | undefined {
+  if (value === undefined || value === null || value === '') {
+    if (required) {
+      throw new McpToolError(`Missing required string parameter '${field}'.`);
+    }
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new McpToolError(`Parameter '${field}' must be a string.`);
+  }
+  return value;
+}
+
+function asInt(value: unknown, field: string, min: number, max: number, fallback?: number): number {
+  if (value === undefined || value === null) {
+    if (fallback !== undefined) return fallback;
+    throw new McpToolError(`Missing required integer parameter '${field}'.`);
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new McpToolError(`Parameter '${field}' must be a number.`);
+  }
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+function asBool(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function isWithinFolder(targetFsPath: string, folderFsPath: string): boolean {
+  const rel = relative(folderFsPath, targetFsPath);
+  if (rel === '') return true;
+  if (isAbsolute(rel)) return false;
+  return rel !== '..' && !rel.startsWith('..\\') && !rel.startsWith('../');
+}
+
+function displayPath(uri: vscode.Uri): string {
+  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  if (folder) {
+    const rel = vscode.workspace.asRelativePath(uri, (vscode.workspace.workspaceFolders?.length ?? 0) > 1);
+    return rel.replace(/\\/g, '/');
+  }
+  return uri.scheme === 'file' ? uri.fsPath : uri.toString();
+}
+
+function applyTextEditsInMemory(src: string, edits: readonly { start: number; end: number; text: string }[]): string {
+  const sorted = [...edits].sort((a, b) => b.start - a.start);
+  let out = src;
+  for (const e of sorted) {
+    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+  }
+  return out;
+}
+
+async function readFolderPythonVersion(folder: vscode.WorkspaceFolder | undefined): Promise<string | undefined> {
+  if (!folder) return undefined;
+  const configured = vscode.workspace.getConfiguration('openpython.python', folder.uri).get<string>('version', '').trim();
+  if (/^\d+\.\d+$/.test(configured)) {
+    return configured;
+  }
+  const decoder = new TextDecoder();
+  try {
+    const pv = decoder.decode(await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, '.python-version'))).trim();
+    const m = /^(\d+\.\d+)/.exec(pv);
+    if (m) return m[1];
+  } catch {
+    // No .python-version
+  }
+  try {
+    const toml = decoder.decode(await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, 'pyproject.toml')));
+    const m = /requires-python\s*=\s*["'][^"']*?(\d+\.\d+)/.exec(toml);
+    if (m) return m[1];
+  } catch {
+    // No pyproject.toml
+  }
+  return undefined;
+}
+
+function readRequestBody(req: IncomingMessage): Promise<string | 'too_large'> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let exceeded = false;
+    req.on('data', (chunk: Buffer) => {
+      if (exceeded) return;
+      total += chunk.length;
+      if (total > MAX_MCP_BODY_BYTES) {
+        exceeded = true;
+        chunks.length = 0;
+        resolve('too_large');
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!exceeded) {
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': String(Buffer.byteLength(payload, 'utf8')),
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+export function registerMcpServer(
+  workspace: Workspace,
+  tools: Tools,
+  log: vscode.LogOutputChannel,
+  extensionVersion: string,
+): McpServerHandle {
+  const service = new Service(workspace.index);
+  let disposed = false;
+  let server: Server | undefined;
+  let port = 0;
+  let authToken = '';
+  let startPromise: Promise<{ url: string; token: string }> | undefined;
+
+  /** Resolves a workspace-relative path, absolute path, or URI while enforcing workspace containment. */
+  const resolveWorkspaceUri = async (rawPath: string): Promise<vscode.Uri> => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      throw new McpToolError('File path must not be empty.');
+    }
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    let candidate: vscode.Uri | undefined;
+
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+      candidate = vscode.Uri.parse(trimmed);
+    } else if (isAbsolute(trimmed)) {
+      candidate = vscode.Uri.file(trimmed);
+    } else {
+      const normalizedRel = trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+      // Multi-root prefix match (`folderName/path/to/file.py`).
+      if (folders.length > 1) {
+        const slash = normalizedRel.indexOf('/');
+        if (slash > 0) {
+          const prefix = normalizedRel.slice(0, slash);
+          const rest = normalizedRel.slice(slash + 1);
+          const matchedFolder = folders.find((f) => f.name === prefix);
+          if (matchedFolder) {
+            candidate = vscode.Uri.file(resolvePath(matchedFolder.uri.fsPath, rest));
+          }
+        }
+      }
+      if (!candidate) {
+        for (const folder of folders) {
+          const probe = vscode.Uri.file(resolvePath(folder.uri.fsPath, normalizedRel));
+          const key = probe.toString();
+          if (workspace.index.files.has(key) || vscode.workspace.textDocuments.some((d) => d.uri.toString() === key)) {
+            candidate = probe;
+            break;
+          }
+          try {
+            await vscode.workspace.fs.stat(probe);
+            candidate = probe;
+            break;
+          } catch {
+            // Try next folder
+          }
+        }
+      }
+      if (!candidate && folders[0]) {
+        candidate = vscode.Uri.file(resolvePath(folders[0].uri.fsPath, normalizedRel));
+      }
+    }
+
+    if (!candidate) {
+      throw new McpToolError(`Could not resolve path '${rawPath}' without an open workspace folder.`);
+    }
+
+    const key = candidate.toString();
+    const inWorkspace = candidate.scheme === 'file'
+      && folders.some((f) => f.uri.scheme === 'file' && isWithinFolder(candidate!.fsPath, f.uri.fsPath));
+    const isKnown = workspace.index.files.has(key)
+      || vscode.workspace.textDocuments.some((d) => d.uri.toString() === key);
+
+    if (!inWorkspace && !isKnown) {
+      throw new McpToolError(`Access denied: '${rawPath}' is outside the open workspace.`);
+    }
+    return candidate;
+  };
+
+  const loadDoc = async (rawPath: string): Promise<{ uri: vscode.Uri; doc: Doc }> => {
+    await workspace.ready;
+    workspace.flush();
+    const uri = await resolveWorkspaceUri(rawPath);
+    const doc = await workspace.docAt(uri.toString());
+    if (!doc) {
+      throw new McpToolError(`Could not read Python file '${displayPath(uri)}'.`);
+    }
+    return { uri, doc };
+  };
+
+  const resolveTarget = async (
+    args: Record<string, unknown>,
+  ): Promise<{ doc?: Doc; resolved?: Resolved; sym?: Sym }> => {
+    await workspace.ready;
+    workspace.flush();
+    const fqn = asString(args.fqn, 'fqn', false);
+    const pathArg = asString(args.path, 'path', false);
+
+    if (pathArg) {
+      const { doc } = await loadDoc(pathArg);
+      const line = asInt(args.line, 'line', 1, 1_000_000);
+      const column = asInt(args.column, 'column', 1, 1_000_000, 1);
+      const offset = lineColToOffset(doc.src, line, column);
+      const resolved = service.resolve(doc, offset);
+      return { doc, resolved, sym: resolved?.syms[0] };
+    }
+    if (fqn) {
+      const syms = workspace.index.lookup(fqn);
+      if (syms.length > 0) {
+        const sym = syms[0];
+        const doc = await workspace.docAt(sym.uri);
+        return { doc, resolved: { syms: [...syms] }, sym };
+      }
+      const shortSyms = workspace.index.lookupShort(fqn).filter((s) => !workspace.isExternal(s.uri));
+      if (shortSyms.length > 0) {
+        const sym = shortSyms[0];
+        const doc = await workspace.docAt(sym.uri);
+        return { doc, resolved: { syms: [...shortSyms] }, sym };
+      }
+      if (workspace.index.moduleFiles(fqn).length > 0) {
+        return { resolved: { syms: [], moduleName: fqn } };
+      }
+      return {};
+    }
+    throw new McpToolError("Provide either 'path' + 'line' (+ optional 'column') or 'fqn'.");
+  };
+
+  const collectDocDiagnostics = async (uri: vscode.Uri, doc: Doc): Promise<Record<string, unknown>[]> => {
+    const file = displayPath(uri);
+    const items: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    const pushDiag = (source: string, severity: string, code: string | undefined, message: string, line: number, column: number, endLine: number, endColumn: number): void => {
+      const dedup = `${source}|${code ?? ''}|${line}|${column}|${message}`;
+      if (seen.has(dedup)) return;
+      seen.add(dedup);
+      const entry: Record<string, unknown> = { file, source, severity, message, line, column, endLine, endColumn };
+      if (code) entry.code = code;
+      items.push(entry);
+    };
+
+    for (const err of doc.errors) {
+      const s = offsetToLineCol(doc.src, err.start);
+      const e = offsetToLineCol(doc.src, err.end);
+      pushDiag('OpenPython', 'error', 'syntax-error', err.message, s.line, s.column, e.line, e.column);
+    }
+    if (doc.errors.length === 0 && !doc.tooDeep) {
+      for (const err of compileErrors(doc.module)) {
+        const s = offsetToLineCol(doc.src, err.start);
+        const e = offsetToLineCol(doc.src, err.end);
+        pushDiag('OpenPython', 'error', 'compile-error', err.message, s.line, s.column, e.line, e.column);
+      }
+      const pyVer = await readFolderPythonVersion(vscode.workspace.getWorkspaceFolder(uri));
+      if (pyVer) {
+        for (const err of versionErrors(doc.module, pyVer)) {
+          const s = offsetToLineCol(doc.src, err.start);
+          const e = offsetToLineCol(doc.src, err.end);
+          pushDiag('OpenPython', 'error', 'python-version', err.message, s.line, s.column, e.line, e.column);
+        }
+      }
+      const cfg = vscode.workspace.getConfiguration('openpython.diagnostics', uri);
+      if (cfg.get<boolean>('problems', true)) {
+        const overrides = cfg.get<Record<string, string>>('severity', {});
+        const problems: Problem[] = runChecks(doc, service);
+        for (const p of problems) {
+          const override = overrides[p.code];
+          if (override === 'off') continue;
+          const sev = override ?? p.severity;
+          const s = offsetToLineCol(doc.src, p.start);
+          const e = offsetToLineCol(doc.src, p.end);
+          pushDiag('OpenPython', sev, p.code, p.message, s.line, s.column, e.line, e.column);
+        }
+      }
+    }
+
+    // Merge any external linter diagnostics (Ruff, Mypy, Flake8) already reported in VS Code.
+    const sevNames = ['error', 'warning', 'information', 'hint'];
+    for (const d of vscode.languages.getDiagnostics(uri)) {
+      if (d.source === 'OpenPython') continue;
+      const code = typeof d.code === 'object' && d.code !== null ? String(d.code.value) : d.code !== undefined ? String(d.code) : undefined;
+      pushDiag(
+        d.source ?? 'external',
+        sevNames[d.severity] ?? 'warning',
+        code,
+        d.message,
+        d.range.start.line + 1,
+        d.range.start.character + 1,
+        d.range.end.line + 1,
+        d.range.end.character + 1,
+      );
+    }
+    return items;
+  };
+
+  const buildWorkspaceOverview = async (): Promise<Record<string, unknown>> => {
+    await workspace.ready;
+    workspace.flush();
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    const primary = folders[0];
+    const activeExe = pythonExecutable(primary?.uri);
+    const activeVersion = vscode.workspace.isTrusted ? await probePythonVersion(activeExe) : undefined;
+    const interpreters = discoverInterpreters(primary).slice(0, 10).map((c) => ({
+      executable: c.executable,
+      label: c.label,
+    }));
+
+    const decoder = new TextDecoder();
+    const projectDependencies: { file: string; packages: string[]; scripts?: { name: string; target: string }[] }[] = [];
+    for (const folder of folders) {
+      try {
+        const tomlUri = vscode.Uri.joinPath(folder.uri, 'pyproject.toml');
+        const toml = decoder.decode(await vscode.workspace.fs.readFile(tomlUri));
+        const packages = [...new Set(dependencyRefs(toml, true).map((d) => d.name))];
+        const scripts = pyprojectScripts(toml).map((s) => ({ name: s.name, target: s.target }));
+        projectDependencies.push({
+          file: displayPath(tomlUri),
+          packages,
+          ...(scripts.length > 0 ? { scripts } : {}),
+        });
+      } catch {
+        // No pyproject.toml in folder
+      }
+      try {
+        const reqUri = vscode.Uri.joinPath(folder.uri, 'requirements.txt');
+        const req = decoder.decode(await vscode.workspace.fs.readFile(reqUri));
+        const packages = [...new Set(dependencyRefs(req, false).map((d) => d.name))];
+        if (packages.length > 0) {
+          projectDependencies.push({ file: displayPath(reqUri), packages });
+        }
+      } catch {
+        // No requirements.txt in folder
+      }
+    }
+
+    const stats = workspace.indexStats();
+    const routes = workspace.index.definedKeys('route').slice(0, 50);
+    const djangoUrls = workspace.index.definedKeys('url').slice(0, 50);
+    const fixtures = workspace.index.allFixtures()
+      .filter((f) => !workspace.isExternal(f.uri))
+      .slice(0, 50)
+      .map((f) => f.name);
+
+    return {
+      trusted: vscode.workspace.isTrusted,
+      workspaceFolders: folders.map((f) => ({ name: f.name, path: f.uri.fsPath })),
+      python: {
+        executable: activeExe,
+        version: activeVersion ?? null,
+        targetVersion: (await readFolderPythonVersion(primary)) ?? null,
+        discovered: interpreters,
+      },
+      index: {
+        workspaceFiles: stats.files,
+        workspaceSymbols: stats.symbols,
+        stdlibStubFiles: stats.stubFiles,
+        stdlibStubSymbols: stats.stubSymbols,
+        sitePackageFiles: stats.siteFiles,
+        sitePackageSymbols: stats.siteSymbols,
+      },
+      dependencies: projectDependencies,
+      frameworks: {
+        routes,
+        djangoUrls,
+        pytestFixtures: fixtures,
+      },
+    };
+  };
+
+  const buildWorkspaceDiagnostics = async (
+    pathArg: string | undefined,
+    severityFilter: string | undefined,
+    limit: number,
+  ): Promise<Record<string, unknown>> => {
+    await workspace.ready;
+    workspace.flush();
+    const all: Record<string, unknown>[] = [];
+    if (pathArg) {
+      const { uri, doc } = await loadDoc(pathArg);
+      all.push(...await collectDocDiagnostics(uri, doc));
+    } else {
+      const workspaceUris = [...workspace.index.files.keys()].filter((u) => !workspace.isExternal(u));
+      const BATCH_SIZE = 32;
+      for (let i = 0; i < workspaceUris.length && all.length < limit * 2; i += BATCH_SIZE) {
+        const chunk = workspaceUris.slice(i, i + BATCH_SIZE);
+        const batchResults = await Promise.all(chunk.map(async (uriStr) => {
+          const uri = vscode.Uri.parse(uriStr);
+          const doc = await workspace.docAt(uriStr);
+          return doc ? collectDocDiagnostics(uri, doc) : [];
+        }));
+        for (const list of batchResults) {
+          all.push(...list);
+        }
+      }
+    }
+
+    const filtered = severityFilter
+      ? all.filter((d) => d.severity === severityFilter)
+      : all;
+    filtered.sort((a, b) =>
+      String(a.file).localeCompare(String(b.file))
+      || Number(a.line) - Number(b.line)
+      || Number(a.column) - Number(b.column));
+
+    return {
+      total: filtered.length,
+      truncated: filtered.length > limit,
+      diagnostics: filtered.slice(0, limit),
+    };
+  };
+
+  const mcpTools: McpToolDef[] = [
+    {
+      name: 'python_workspace_overview',
+      title: 'Python Workspace Overview',
+      description: 'Summarize the open Python workspace: active interpreter, discovered virtual environments, indexed file/symbol counts, pyproject.toml/requirements dependencies & scripts, and discovered web routes or pytest fixtures.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python Workspace Overview' },
+      handler: () => buildWorkspaceOverview(),
+    },
+    {
+      name: 'python_diagnostics',
+      title: 'Python Diagnostics',
+      description: 'Check a Python file (including live unsaved editor buffers) or the entire workspace for syntax, compile-time, Python-version, static analysis (unused imports/locals, unreachable code, arity mismatches, mutable defaults, deprecated calls), and active Ruff/Mypy/Flake8 diagnostics.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Optional workspace-relative or absolute path to a Python file. Omit to check all workspace Python files.' },
+          severity: { type: 'string', enum: ['error', 'warning', 'information', 'hint'], description: 'Optional severity filter.' },
+          limit: { type: 'integer', minimum: 1, maximum: 500, default: 200, description: 'Maximum diagnostics to return.' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python Diagnostics' },
+      handler: (args) => buildWorkspaceDiagnostics(
+        asString(args.path, 'path', false),
+        asString(args.severity, 'severity', false),
+        asInt(args.limit, 'limit', 1, 500, 200),
+      ),
+    },
+    {
+      name: 'python_search_symbols',
+      title: 'Search Python Symbols',
+      description: 'Fuzzy or exact semantic search for Python classes, functions, methods, variables, and type aliases across the indexed workspace (and optionally stdlib stubs or site-packages).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Symbol name or qualified name substring/subsequence to search for.' },
+          kind: { type: 'string', enum: ['class', 'function', 'method', 'variable', 'property', 'type'], description: 'Optional symbol kind filter.' },
+          includeExternal: { type: 'boolean', default: false, description: 'Include stdlib stubs and .venv site-packages.' },
+          limit: { type: 'integer', minimum: 1, maximum: 100, default: 30, description: 'Maximum results to return.' },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Search Python Symbols' },
+      handler: async (args) => {
+        await workspace.ready;
+        workspace.flush();
+        const query = asString(args.query, 'query', true)!;
+        const kind = asString(args.kind, 'kind', false);
+        const includeExternal = asBool(args.includeExternal, false);
+        const limit = asInt(args.limit, 'limit', 1, 100, 30);
+        const raw = workspace.index.searchSymbols(
+          query,
+          kind ? limit * 4 : limit,
+          false,
+          includeExternal ? undefined : (uri) => workspace.isExternal(uri),
+        );
+        const matched = (kind ? raw.filter((s) => s.kind === kind) : raw).slice(0, limit);
+        const uriList = [...new Set(matched.map((s) => s.uri))];
+        const texts = new Map<string, string>();
+        for (let i = 0; i < uriList.length; i += 32) {
+          await Promise.all(uriList.slice(i, i + 32).map(async (u) => {
+            const t = await workspace.textAt(u);
+            if (t) texts.set(u, t.src);
+          }));
+        }
+        return {
+          query,
+          count: matched.length,
+          symbols: matched.map((sym) => formatSymbolSummary(sym, texts.get(sym.uri), displayPath(vscode.Uri.parse(sym.uri)))),
+        };
+      },
+    },
+    {
+      name: 'python_file_outline',
+      title: 'Python File Outline',
+      description: 'Return the structured symbol outline of a Python file (module docstring, imports, exports, classes with bases and members, functions with typed signatures, and constants) without reading the entire file body.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python File Outline' },
+      handler: async (args) => {
+        const pathArg = asString(args.path, 'path', true)!;
+        const { uri, doc } = await loadDoc(pathArg);
+        const file = displayPath(uri);
+        const formatTree = (sym: Sym): Record<string, unknown> => {
+          const item = formatSymbolSummary(sym, doc.src);
+          if (sym.members?.length) {
+            item.members = sym.members.map(formatTree);
+          }
+          return item;
+        };
+        return {
+          file,
+          module: doc.info.moduleName,
+          summary: doc.info.summary ?? null,
+          exports: doc.info.exports ?? null,
+          imports: doc.info.imports.map((imp) => ({
+            local: imp.local,
+            module: imp.module,
+            importedName: imp.importedName ?? null,
+            level: imp.level,
+            star: Boolean(imp.star),
+          })),
+          symbols: doc.info.symbols.map(formatTree),
+        };
+      },
+    },
+    {
+      name: 'python_hover',
+      title: 'Python Type & Docstring Hover',
+      description: 'Get semantic Quick Info (inferred type, signature, parsed Google/NumPy/reST docstring summary & parameter/return/raises notes, deprecation status) at a 1-based line/column or for a symbol FQN.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file (use with line and column).' },
+          line: { type: 'integer', minimum: 1, description: '1-based line number.' },
+          column: { type: 'integer', minimum: 1, default: 1, description: '1-based column number.' },
+          fqn: { type: 'string', description: 'Alternative to path/line/column: fully-qualified symbol name (e.g. app.models.Greeter.greet).' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python Type & Docstring Hover' },
+      handler: async (args) => {
+        await workspace.ready;
+        workspace.flush();
+        const pathArg = asString(args.path, 'path', false);
+        const fqn = asString(args.fqn, 'fqn', false);
+        if (pathArg) {
+          const { uri, doc } = await loadDoc(pathArg);
+          const line = asInt(args.line, 'line', 1, 1_000_000);
+          const column = asInt(args.column, 'column', 1, 1_000_000, 1);
+          const offset = lineColToOffset(doc.src, line, column);
+          const info = service.hover(doc, offset);
+          if (!info) {
+            return { found: false, file: displayPath(uri), line, column };
+          }
+          const defText = info.sym ? await workspace.textAt(info.sym.uri) : undefined;
+          const defPos = info.sym && defText ? offsetToLineCol(defText.src, info.sym.nameStart) : undefined;
+          return {
+            found: true,
+            signature: info.signature,
+            summary: info.summary ?? null,
+            notes: info.notes ?? null,
+            deprecated: Boolean(info.deprecated),
+            definition: info.sym ? {
+              fqn: info.sym.fqn,
+              kind: info.sym.kind,
+              file: displayPath(vscode.Uri.parse(info.sym.uri)),
+              line: defPos?.line ?? null,
+              column: defPos?.column ?? null,
+            } : null,
+          };
+        }
+        if (fqn) {
+          const { doc, sym } = await resolveTarget({ fqn });
+          if (!sym || !doc) {
+            return { found: false, fqn };
+          }
+          const info = service.hover(doc, sym.nameStart);
+          const pos = offsetToLineCol(doc.src, sym.nameStart);
+          return {
+            found: true,
+            signature: info?.signature ?? sym.fqn,
+            summary: info?.summary ?? sym.summary ?? null,
+            notes: info?.notes ?? sym.notes ?? null,
+            deprecated: Boolean(info?.deprecated ?? sym.deprecated),
+            definition: {
+              fqn: sym.fqn,
+              kind: sym.kind,
+              file: displayPath(vscode.Uri.parse(sym.uri)),
+              line: pos.line,
+              column: pos.column,
+            },
+          };
+        }
+        throw new McpToolError("Provide either 'path' + 'line' (+ optional 'column') or 'fqn'.");
+      },
+    },
+    {
+      name: 'python_definition',
+      title: 'Python Go to Definition',
+      description: 'Resolve Go to Definition (and Type Definition when applicable) for a Python symbol at a 1-based line/column or by FQN, returning target file paths, line/column spans, signatures, and source lines.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+          line: { type: 'integer', minimum: 1, description: '1-based line number.' },
+          column: { type: 'integer', minimum: 1, default: 1, description: '1-based column number.' },
+          fqn: { type: 'string', description: 'Alternative to path/line/column: fully-qualified or short symbol name.' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python Go to Definition' },
+      handler: async (args) => {
+        const { doc, resolved } = await resolveTarget(args);
+        const defs: Record<string, unknown>[] = [];
+        if (resolved?.moduleName) {
+          const modFile = workspace.index.moduleFiles(resolved.moduleName)[0];
+          if (modFile) {
+            defs.push({
+              kind: 'module',
+              fqn: resolved.moduleName,
+              file: displayPath(vscode.Uri.parse(modFile.uri)),
+              line: 1,
+              column: 1,
+            });
+          }
+        }
+        if (resolved?.local && doc) {
+          const pos = offsetToLineCol(doc.src, resolved.local.start);
+          defs.push({
+            kind: resolved.local.isParam ? 'parameter' : 'local',
+            name: resolved.local.name,
+            type: resolved.local.type ?? null,
+            file: displayPath(vscode.Uri.parse(doc.uri)),
+            line: pos.line,
+            column: pos.column,
+            preview: lineTextAt(doc.src, pos.line),
+          });
+        }
+        if (resolved?.syms.length) {
+          for (const sym of resolved.syms) {
+            const text = await workspace.textAt(sym.uri);
+            const entry = formatSymbolSummary(sym, text?.src, displayPath(vscode.Uri.parse(sym.uri)));
+            if (text && typeof entry.line === 'number') {
+              entry.preview = lineTextAt(text.src, entry.line);
+            }
+            defs.push(entry);
+          }
+        }
+
+        const typeDefs: Record<string, unknown>[] = [];
+        if (doc && typeof args.line === 'number') {
+          const offset = lineColToOffset(doc.src, asInt(args.line, 'line', 1, 1_000_000), asInt(args.column, 'column', 1, 1_000_000, 1));
+          for (const tsym of service.typeDefinition(doc, offset)) {
+            const text = await workspace.textAt(tsym.uri);
+            typeDefs.push(formatSymbolSummary(tsym, text?.src, displayPath(vscode.Uri.parse(tsym.uri))));
+          }
+        }
+        return {
+          definitions: defs,
+          typeDefinitions: typeDefs,
+        };
+      },
+    },
+    {
+      name: 'python_references',
+      title: 'Find Python References',
+      description: 'Scope-aware, Bloom-filter-accelerated workspace-wide Find All References (and optional class/method Implementations) for a Python symbol at a 1-based line/column or FQN, with line previews.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+          line: { type: 'integer', minimum: 1, description: '1-based line number.' },
+          column: { type: 'integer', minimum: 1, default: 1, description: '1-based column number.' },
+          fqn: { type: 'string', description: 'Alternative to path/line/column: fully-qualified symbol name.' },
+          includeImplementations: { type: 'boolean', default: true, description: 'Include subclasses and overriding methods when the target is a class or method.' },
+          limit: { type: 'integer', minimum: 1, maximum: 500, default: 100, description: 'Maximum references to return.' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Find Python References' },
+      handler: async (args) => {
+        const { doc, resolved, sym } = await resolveTarget(args);
+        if (!resolved) {
+          return { found: false, references: [], implementations: [] };
+        }
+        const limit = asInt(args.limit, 'limit', 1, 500, 100);
+        const includeImplementations = asBool(args.includeImplementations, true);
+        const refs: Record<string, unknown>[] = [];
+        const addRefsFrom = (targetDoc: Doc): void => {
+          const file = displayPath(vscode.Uri.parse(targetDoc.uri));
+          for (const span of service.references(targetDoc, resolved)) {
+            const pos = offsetToLineCol(targetDoc.src, span.start);
+            refs.push({
+              file,
+              line: pos.line,
+              column: pos.column,
+              preview: lineTextAt(targetDoc.src, pos.line),
+            });
+          }
+        };
+
+        if (resolved.local && doc) {
+          addRefsFrom(doc);
+        } else {
+          const searchNames = new Set<string>();
+          for (const s of resolved.syms) {
+            searchNames.add(s.name);
+            if (s.container) {
+              const cls = s.container.split('.').pop();
+              if (cls) searchNames.add(cls);
+            }
+          }
+          if (resolved.moduleName) {
+            const tail = resolved.moduleName.split('.').pop();
+            if (tail) searchNames.add(tail);
+          }
+          if (searchNames.size > 0) {
+            await workspace.eachMentioning([...searchNames], undefined, addRefsFrom);
+          }
+        }
+        refs.sort((a, b) =>
+          String(a.file).localeCompare(String(b.file))
+          || Number(a.line) - Number(b.line)
+          || Number(a.column) - Number(b.column));
+
+        const impls: Record<string, unknown>[] = [];
+        if (includeImplementations && sym) {
+          for (const impl of service.implementations(sym)) {
+            const text = await workspace.textAt(impl.uri);
+            impls.push(formatSymbolSummary(impl, text?.src, displayPath(vscode.Uri.parse(impl.uri))));
+          }
+        }
+
+        return {
+          found: true,
+          target: sym?.fqn ?? resolved.moduleName ?? resolved.local?.name ?? null,
+          totalReferences: refs.length,
+          truncated: refs.length > limit,
+          references: refs.slice(0, limit),
+          implementations: impls,
+        };
+      },
+    },
+    {
+      name: 'python_type_hierarchy',
+      title: 'Python Type Hierarchy',
+      description: 'Inspect the MRO inheritance chain (supertypes), workspace subclasses (subtypes), and own + inherited members for a Python class.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+          line: { type: 'integer', minimum: 1, description: '1-based line number of a class reference or definition.' },
+          column: { type: 'integer', minimum: 1, default: 1, description: '1-based column number.' },
+          fqn: { type: 'string', description: 'Alternative to path/line/column: class FQN or name.' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python Type Hierarchy' },
+      handler: async (args) => {
+        const { resolved } = await resolveTarget(args);
+        const cls = resolved?.syms.find((s) => s.kind === 'class');
+        if (!cls) {
+          return { found: false, supertypes: [], subtypes: [], members: [] };
+        }
+        const mro = workspace.index.hierarchy(cls.fqn);
+        const subs = workspace.index.subtypes(cls.fqn);
+        const members = workspace.index.members(cls.fqn);
+        const summarizeList = async (syms: readonly Sym[]): Promise<Record<string, unknown>[]> => {
+          const out: Record<string, unknown>[] = [];
+          for (const s of syms) {
+            const t = await workspace.textAt(s.uri);
+            out.push(formatSymbolSummary(s, t?.src, displayPath(vscode.Uri.parse(s.uri))));
+          }
+          return out;
+        };
+        const clsText = await workspace.textAt(cls.uri);
+        return {
+          found: true,
+          class: formatSymbolSummary(cls, clsText?.src, displayPath(vscode.Uri.parse(cls.uri))),
+          supertypes: await summarizeList(mro.slice(1)),
+          subtypes: await summarizeList(subs),
+          members: members.map((m) => formatSymbolSummary(m, undefined, displayPath(vscode.Uri.parse(m.uri)))),
+        };
+      },
+    },
+    {
+      name: 'python_call_hierarchy',
+      title: 'Python Call Hierarchy',
+      description: 'Find incoming callers across the workspace and outgoing callees for a Python function, method, or class constructor.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+          line: { type: 'integer', minimum: 1, description: '1-based line number.' },
+          column: { type: 'integer', minimum: 1, default: 1, description: '1-based column number.' },
+          fqn: { type: 'string', description: 'Alternative to path/line/column: function/method/class FQN.' },
+          direction: { type: 'string', enum: ['both', 'incoming', 'outgoing'], default: 'both', description: 'Call graph direction to inspect.' },
+          limit: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Maximum callers/callees per direction.' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python Call Hierarchy' },
+      handler: async (args) => {
+        const { resolved } = await resolveTarget(args);
+        const sym = resolved?.syms.find((s) => s.kind === 'function' || s.kind === 'method' || s.kind === 'class');
+        if (!sym) {
+          return { found: false, incoming: [], outgoing: [] };
+        }
+        const direction = asString(args.direction, 'direction', false) ?? 'both';
+        const limit = asInt(args.limit, 'limit', 1, 200, 50);
+
+        const incoming: Record<string, unknown>[] = [];
+        if (direction === 'both' || direction === 'incoming') {
+          await workspace.eachMentioning([sym.name], undefined, (other) => {
+            if (incoming.length >= limit) return;
+            const file = displayPath(vscode.Uri.parse(other.uri));
+            for (const site of service.incomingCalls(other, sym)) {
+              if (incoming.length >= limit) break;
+              const pos = offsetToLineCol(other.src, site.span.start);
+              incoming.push({
+                caller: site.caller ? { fqn: site.caller.fqn, kind: site.caller.kind } : { fqn: other.info.moduleName, kind: 'module' },
+                file,
+                line: pos.line,
+                column: pos.column,
+                preview: lineTextAt(other.src, pos.line),
+              });
+            }
+          });
+        }
+
+        const outgoing: Record<string, unknown>[] = [];
+        if (direction === 'both' || direction === 'outgoing') {
+          const defDoc = await workspace.docAt(sym.uri);
+          if (defDoc) {
+            const defFile = displayPath(vscode.Uri.parse(defDoc.uri));
+            for (const site of service.outgoingCalls(defDoc, sym)) {
+              if (outgoing.length >= limit) break;
+              const pos = offsetToLineCol(defDoc.src, site.span.start);
+              outgoing.push({
+                callee: {
+                  fqn: site.callee.fqn,
+                  kind: site.callee.kind,
+                  file: displayPath(vscode.Uri.parse(site.callee.uri)),
+                },
+                file: defFile,
+                line: pos.line,
+                column: pos.column,
+                preview: lineTextAt(defDoc.src, pos.line),
+              });
+            }
+          }
+        }
+
+        return {
+          found: true,
+          target: { fqn: sym.fqn, kind: sym.kind, file: displayPath(vscode.Uri.parse(sym.uri)) },
+          incoming,
+          outgoing,
+        };
+      },
+    },
+    {
+      name: 'python_module_dependencies',
+      title: 'Python Module Dependencies',
+      description: 'Inspect a Python module or file to list its imports (resolved workspace dependencies and external modules) and every workspace file that imports it (dependants).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+          module: { type: 'string', description: 'Alternative to path: dotted Python module name (e.g. app.models).' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python Module Dependencies' },
+      handler: async (args) => {
+        await workspace.ready;
+        workspace.flush();
+        const pathArg = asString(args.path, 'path', false);
+        const modArg = asString(args.module, 'module', false);
+        let uri: vscode.Uri;
+        let doc: Doc;
+        if (pathArg) {
+          ({ uri, doc } = await loadDoc(pathArg));
+        } else if (modArg) {
+          const info = workspace.index.moduleFiles(modArg)[0];
+          if (!info) {
+            return { found: false, module: modArg, dependencies: [], dependants: [] };
+          }
+          uri = vscode.Uri.parse(info.uri);
+          const loaded = await workspace.docAt(info.uri);
+          if (!loaded) {
+            return { found: false, module: modArg, dependencies: [], dependants: [] };
+          }
+          doc = loaded;
+        } else {
+          throw new McpToolError("Provide either 'path' or 'module'.");
+        }
+
+        const modName = doc.info.moduleName;
+        const deps = service.dependencies(doc).map((depMod) => {
+          const target = workspace.index.moduleFiles(depMod)[0];
+          return {
+            module: depMod,
+            file: target ? displayPath(vscode.Uri.parse(target.uri)) : null,
+            external: target ? workspace.isExternal(target.uri) : true,
+          };
+        });
+
+        const dependants: { module: string; file: string }[] = [];
+        for (const [otherUri, otherInfo] of workspace.index.files) {
+          if (otherUri === doc.uri || workspace.isExternal(otherUri)) continue;
+          const importsTarget = otherInfo.imports.some((imp) => {
+            const targetMod = workspace.index.resolveImportModule(otherInfo, imp.module, imp.level);
+            return targetMod === modName
+              || targetMod.startsWith(`${modName}.`)
+              || (imp.importedName && (targetMod ? `${targetMod}.${imp.importedName}` : imp.importedName) === modName);
+          });
+          if (importsTarget) {
+            dependants.push({
+              module: otherInfo.moduleName,
+              file: displayPath(vscode.Uri.parse(otherUri)),
+            });
+          }
+        }
+        dependants.sort((a, b) => a.file.localeCompare(b.file));
+
+        return {
+          found: true,
+          file: displayPath(uri),
+          module: modName,
+          dependencies: deps,
+          dependants,
+        };
+      },
+    },
+    {
+      name: 'python_list_tests',
+      title: 'List Python Tests',
+      description: 'Discover pytest and unittest test files, classes, and functions using pure AST analysis (never executes code), returning exact pytest node IDs, file paths, and 1-based line numbers.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Optional path to a specific test file. Omit to list tests across the entire workspace.' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { ...READ_ONLY_ANNOTATIONS, title: 'List Python Tests' },
+      handler: async (args) => {
+        await workspace.ready;
+        workspace.flush();
+        const pathArg = asString(args.path, 'path', false);
+        const flatten = (doc: Doc, file: string, items: readonly DiscoveredTest[], out: Record<string, unknown>[]): void => {
+          for (const t of items) {
+            const pos = offsetToLineCol(doc.src, t.start);
+            if (t.children?.length) {
+              flatten(doc, file, t.children, out);
+            } else {
+              out.push({
+                nodeId: t.nodeId,
+                name: t.label,
+                file,
+                line: pos.line,
+              });
+            }
+          }
+        };
+
+        const tests: Record<string, unknown>[] = [];
+        if (pathArg) {
+          const { uri, doc } = await loadDoc(pathArg);
+          const rel = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
+          flatten(doc, displayPath(uri), discoverTests(doc, rel, workspace.index), tests);
+        } else {
+          for (const [uriStr, info] of workspace.index.files) {
+            if (workspace.isExternal(uriStr)) continue;
+            const uri = vscode.Uri.parse(uriStr);
+            const rel = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
+            if (!isTestFilePath(rel) && testClasses(workspace.index, info).length === 0) continue;
+            const doc = await workspace.docAt(uriStr);
+            if (!doc) continue;
+            flatten(doc, displayPath(uri), discoverTests(doc, rel, workspace.index), tests);
+          }
+        }
+        tests.sort((a, b) => String(a.file).localeCompare(String(b.file)) || Number(a.line) - Number(b.line));
+        return { count: tests.length, tests };
+      },
+    },
+    {
+      name: 'python_format_file',
+      title: 'Format Python File',
+      description: 'Format a Python file using OpenPython\'s token-verified formatter (or configured Ruff/Black formatter) and optionally remove unused imports and sort imports. Applies edits through VS Code so Undo works cleanly.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
+          organizeImports: { type: 'boolean', default: false, description: 'Also remove unused imports and sort imports.' },
+          dryRun: { type: 'boolean', default: false, description: 'Compute changes without modifying the file.' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+      annotations: {
+        title: 'Format Python File',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      handler: async (args) => {
+        const pathArg = asString(args.path, 'path', true)!;
+        const doOrganize = asBool(args.organizeImports, false);
+        const dryRun = asBool(args.dryRun, false);
+        const { uri, doc } = await loadDoc(pathArg);
+        if (doc.errors.length > 0) {
+          throw new McpToolError(`Cannot format '${displayPath(uri)}' because it has syntax errors.`);
+        }
+        const original = doc.src;
+        let current = original;
+        let organized = false;
+        if (doOrganize) {
+          const impEdits = organizeImports(doc);
+          if (impEdits.length > 0) {
+            current = applyTextEditsInMemory(current, impEdits);
+            organized = true;
+          }
+        }
+
+        const external = await tools.formatText(uri, current);
+        if (external) {
+          if (external.failed) {
+            throw new McpToolError(external.failed);
+          }
+          if (external.edits.length > 0) {
+            current = applyTextEditsInMemory(current, external.edits);
+          }
+        } else {
+          const fmtEdits = builtinFormat(current);
+          if (fmtEdits && fmtEdits.length > 0) {
+            current = applyTextEditsInMemory(current, fmtEdits);
+          }
+        }
+
+        const changed = current !== original;
+        if (changed && !dryRun) {
+          const textDoc = await vscode.workspace.openTextDocument(uri);
+          const fullRange = new vscode.Range(textDoc.positionAt(0), textDoc.positionAt(textDoc.getText().length));
+          const edit = new vscode.WorkspaceEdit();
+          edit.replace(uri, fullRange, current);
+          const applied = await vscode.workspace.applyEdit(edit);
+          if (!applied) {
+            throw new McpToolError(`VS Code declined to apply edits to '${displayPath(uri)}'.`);
+          }
+        }
+        return {
+          file: displayPath(uri),
+          changed,
+          organizedImports: organized,
+          dryRun,
+        };
+      },
+    },
+  ];
+
+  const mcpResources: McpResourceDef[] = [
+    {
+      uri: 'openpython://workspace/overview',
+      name: 'workspace-overview',
+      title: 'Python Workspace Overview',
+      description: 'Active Python interpreter, workspace index statistics, project dependencies, and discovered framework keys.',
+      mimeType: 'application/json',
+      read: async () => JSON.stringify(await buildWorkspaceOverview(), null, 2),
+    },
+    {
+      uri: 'openpython://workspace/diagnostics',
+      name: 'workspace-diagnostics',
+      title: 'Python Workspace Diagnostics',
+      description: 'Current static analysis, syntax, compile-time, and external linter diagnostics across the workspace.',
+      mimeType: 'application/json',
+      read: async () => JSON.stringify(await buildWorkspaceDiagnostics(undefined, undefined, 200), null, 2),
+    },
+  ];
+
+  const dispatcher = new McpDispatcher({
+    name: 'openpython',
+    title: 'OpenPython',
+    version: extensionVersion,
+    instructions: 'OpenPython provides fast, live, AST- and type-aware Python intelligence directly from VS Code (including unsaved editor buffers). Prefer python_search_symbols, python_file_outline, python_hover, python_definition, python_references, python_type_hierarchy, python_call_hierarchy, python_diagnostics, and python_list_tests over blind text grep when analyzing Python code.',
+    tools: mcpTools,
+    resources: mcpResources,
+  });
+
+  const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (disposed) {
+      res.writeHead(503);
+      res.end();
+      return;
+    }
+    if (!isAllowedHost(req.headers.host, port)) {
+      sendJson(res, 403, { error: 'Forbidden host' });
+      return;
+    }
+    if (!isAllowedOrigin(req.headers.origin)) {
+      sendJson(res, 403, { error: 'Forbidden origin' });
+      return;
+    }
+    if (!isAuthorizedBearer(req.headers.authorization, authToken)) {
+      sendJson(res, 401, { error: 'Unauthorized' });
+      return;
+    }
+
+    const urlPath = (req.url ?? '').split('?')[0];
+    if (urlPath !== MCP_PATH) {
+      sendJson(res, 404, { error: 'Not found' });
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.method === 'GET') {
+      res.writeHead(405, { Allow: 'POST, DELETE' });
+      res.end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405, { Allow: 'POST, DELETE' });
+      res.end();
+      return;
+    }
+
+    const body = await readRequestBody(req);
+    if (body === 'too_large') {
+      sendJson(res, 413, { error: 'Payload too large' });
+      return;
+    }
+    const response = await dispatcher.handleRawJson(body);
+    if (response === undefined) {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    sendJson(res, 200, response);
+  };
+
+  const ensureStarted = (): Promise<{ url: string; token: string }> => {
+    if (server && port > 0 && authToken) {
+      return Promise.resolve({ url: `http://127.0.0.1:${port}${MCP_PATH}`, token: authToken });
+    }
+    if (startPromise) {
+      return startPromise;
+    }
+    startPromise = new Promise<{ url: string; token: string }>((resolve, reject) => {
+      if (disposed) {
+        reject(new Error('OpenPython MCP server has been disposed.'));
+        return;
+      }
+      const nextToken = randomBytes(32).toString('hex');
+      const srv = createServer((req, res) => {
+        void handleHttpRequest(req, res).catch((err) => {
+          log.warn(`MCP request error: ${err instanceof Error ? err.message : String(err)}`);
+          if (!res.headersSent) {
+            sendJson(res, 500, { jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Internal server error' } });
+          } else {
+            res.end();
+          }
+        });
+      });
+      srv.requestTimeout = 30_000;
+      srv.headersTimeout = 10_000;
+      srv.on('error', (err) => {
+        if (!port) {
+          startPromise = undefined;
+          reject(err);
+        } else {
+          log.warn(`MCP server error: ${err.message}`);
+        }
+      });
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (disposed || !addr || typeof addr === 'string') {
+          srv.close();
+          startPromise = undefined;
+          reject(new Error('Failed to bind OpenPython MCP loopback server.'));
+          return;
+        }
+        server = srv;
+        port = addr.port;
+        authToken = nextToken;
+        const url = `http://127.0.0.1:${port}${MCP_PATH}`;
+        log.info(`MCP server listening on ${url}`);
+        resolve({ url, token: authToken });
+      });
+    });
+    return startPromise;
+  };
+
+  const stopServer = (): void => {
+    startPromise = undefined;
+    port = 0;
+    authToken = '';
+    if (server) {
+      const srv = server;
+      server = undefined;
+      try {
+        srv.close();
+        srv.closeAllConnections?.();
+      } catch {
+        // Ignore already-closed server
+      }
+    }
+  };
+
+  const changed = new vscode.EventEmitter<void>();
+  const disposables: vscode.Disposable[] = [
+    changed,
+    {
+      dispose: () => {
+        disposed = true;
+        stopServer();
+      },
+    },
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('openpython.mcp.enable')) {
+        if (!vscode.workspace.getConfiguration('openpython.mcp').get<boolean>('enable', true)) {
+          stopServer();
+        }
+        changed.fire();
+      }
+    }),
+  ];
+
+  // Runtime feature check keeps activation resilient on older or non-standard VS Code builds.
+  if (typeof vscode.lm?.registerMcpServerDefinitionProvider === 'function') {
+    const provider: vscode.McpServerDefinitionProvider<vscode.McpHttpServerDefinition> = {
+      onDidChangeMcpServerDefinitions: changed.event,
+      provideMcpServerDefinitions() {
+        if (disposed || !vscode.workspace.getConfiguration('openpython.mcp').get<boolean>('enable', true)) {
+          return [];
+        }
+        const uri = port > 0
+          ? vscode.Uri.parse(`http://127.0.0.1:${port}${MCP_PATH}`)
+          : vscode.Uri.parse(`http://127.0.0.1${MCP_PATH}`);
+        const headers = authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
+        return [new vscode.McpHttpServerDefinition('OpenPython', uri, headers, extensionVersion)];
+      },
+      async resolveMcpServerDefinition(def) {
+        if (disposed || !vscode.workspace.getConfiguration('openpython.mcp').get<boolean>('enable', true)) {
+          return undefined;
+        }
+        const { url, token } = await ensureStarted();
+        def.uri = vscode.Uri.parse(url);
+        def.headers = { Authorization: `Bearer ${token}` };
+        def.version = extensionVersion;
+        return def;
+      },
+    };
+    disposables.push(vscode.lm.registerMcpServerDefinitionProvider('openpython.mcp', provider));
+  }
+
+  return { disposables, ensureStarted };
+}

@@ -183,4 +183,88 @@ suite('OpenPython integration', () => {
       reg.dispose();
     }
   });
+
+  test('exposes loopback Streamable HTTP MCP server with auth, tools, and resources', async () => {
+    const { url, token } = await api.mcpEndpoint();
+
+    // Reject missing/invalid Bearer auth and untrusted Origin.
+    const unauth = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.strictEqual(unauth.status, 401, 'unauthenticated MCP request must return 401');
+
+    const badOrigin = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.strictEqual(badOrigin.status, 403, 'untrusted Origin must return 403');
+
+    const rpc = async (id: number | undefined, method: string, params?: Record<string, unknown>) => {
+      const payload = id === undefined
+        ? { jsonrpc: '2.0', method, ...(params ? { params } : {}) }
+        : { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) };
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      return { status: res.status, json: res.status === 200 ? await res.json() as Record<string, unknown> : undefined };
+    };
+
+    const init = await rpc(1, 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1.0' } });
+    assert.strictEqual(init.status, 200);
+    const initResult = init.json?.result as Record<string, unknown>;
+    assert.strictEqual(initResult.protocolVersion, '2025-11-25');
+
+    const notif = await rpc(undefined, 'notifications/initialized');
+    assert.strictEqual(notif.status, 202);
+
+    const list = await rpc(2, 'tools/list');
+    const tools = (list.json?.result as { tools: { name: string }[] }).tools;
+    assert.ok(tools.length >= 12, `expected at least 12 MCP tools, got ${tools.length}`);
+    assert.ok(tools.some((t) => t.name === 'python_references'));
+    assert.ok(tools.some((t) => t.name === 'python_diagnostics'));
+
+    // Search symbols + file outline + references + list tests on fixture workspace.
+    const search = await rpc(3, 'tools/call', { name: 'python_search_symbols', arguments: { query: 'Greeter' } });
+    const searchData = (search.json?.result as { structuredContent: { symbols: { fqn: string }[] }; isError: boolean });
+    assert.strictEqual(searchData.isError, false);
+    assert.ok(searchData.structuredContent.symbols.some((s) => s.fqn.endsWith('Greeter')));
+
+    const outline = await rpc(4, 'tools/call', { name: 'python_file_outline', arguments: { path: 'app/models.py' } });
+    const outlineData = (outline.json?.result as { structuredContent: { symbols: { name: string }[] }; isError: boolean });
+    assert.strictEqual(outlineData.isError, false);
+    assert.ok(outlineData.structuredContent.symbols.some((s) => s.name === 'Greeter'));
+
+    const refs = await rpc(5, 'tools/call', { name: 'python_references', arguments: { fqn: 'app.models.Greeter.greet' } });
+    const refsData = (refs.json?.result as { structuredContent: { totalReferences: number }; isError: boolean });
+    assert.strictEqual(refsData.isError, false);
+    assert.ok(refsData.structuredContent.totalReferences >= 2, `expected >= 2 references to Greeter.greet, got ${refsData.structuredContent.totalReferences}`);
+
+    const tests = await rpc(6, 'tools/call', { name: 'python_list_tests', arguments: {} });
+    const testsData = (tests.json?.result as { structuredContent: { count: number }; isError: boolean });
+    assert.strictEqual(testsData.isError, false);
+    assert.ok(testsData.structuredContent.count >= 1, `expected >= 1 discovered test, got ${testsData.structuredContent.count}`);
+
+    // Workspace containment check rejects path traversal outside workspace.
+    const outside = await rpc(7, 'tools/call', { name: 'python_file_outline', arguments: { path: '../../../../etc/passwd' } });
+    assert.strictEqual((outside.json?.result as { isError: boolean }).isError, true);
+
+    // MCP Resources work.
+    const resRead = await rpc(8, 'resources/read', { uri: 'openpython://workspace/overview' });
+    const contents = (resRead.json?.result as { contents: { text: string }[] }).contents;
+    const overview = JSON.parse(contents[0].text) as { index: { workspaceFiles: number } };
+    assert.ok(overview.index.workspaceFiles >= 1, 'overview resource should report workspace files');
+  });
 });

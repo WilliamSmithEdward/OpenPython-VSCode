@@ -57,6 +57,15 @@ no account, no telemetry, and no paid tier.
   `reverse`/`redirect`), Django ORM model field typing, `pytest` fixture
   resolution (including `conftest.py`), and Jinja2/Django template outline,
   folding, directive completion, and template path links.
+- **Built-In MCP Server (AI Agent Tools)**: Automatically registers a local
+  loopback Streamable HTTP Model Context Protocol server in VS Code
+  (`openpython.mcp.enable`), giving Copilot and other MCP agents live access to
+  12 semantic Python tools (`python_workspace_overview`, `python_diagnostics`,
+  `python_search_symbols`, `python_file_outline`, `python_hover`,
+  `python_definition`, `python_references`, `python_type_hierarchy`,
+  `python_call_hierarchy`, `python_module_dependencies`, `python_list_tests`,
+  and `python_format_file`) plus workspace overview and diagnostics resources
+  with zero extra dependencies or processes.
 
 ## Performance
 

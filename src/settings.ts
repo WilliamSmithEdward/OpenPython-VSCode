@@ -313,6 +313,20 @@ export const SECTIONS: Section[] = [
       },
     ],
   },
+  {
+    id: 'mcp',
+    title: 'MCP Server',
+    subtitle: 'Expose live Python language intelligence to AI agents over Model Context Protocol (Streamable HTTP).',
+    items: [
+      {
+        key: 'mcp.enable',
+        label: 'Enable Built-In MCP Server',
+        description: 'Register OpenPython as a local Streamable HTTP MCP server in VS Code so AI agents can query symbols, types, references, call/type hierarchies, diagnostics, and tests directly from the live index.',
+        type: 'boolean',
+        defaultValue: true,
+      },
+    ],
+  },
 ];
 
 function readState(scope: 'workspace' | 'user', folder?: vscode.WorkspaceFolder): { values: Record<string, unknown>; modified: Record<string, boolean> } {
