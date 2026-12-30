@@ -208,9 +208,10 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     }
     const label = detectedVersion ? `Python ${detectedVersion}` : vscode.l10n.t('Python not found');
     const icon = workspace.indexing ? '$(sync~spin)' : detectedVersion ? '$(symbol-misc)' : '$(warning)';
+    const counts = workspace.indexing ? undefined : workspace.workspaceCounts();
     const indexed = workspace.indexing
       ? vscode.l10n.t('Indexing workspace...')
-      : vscode.l10n.t('{0} files, {1} symbols', workspace.index.files.size, workspace.index.symbolCount);
+      : vscode.l10n.t('{0} files, {1} symbols', counts!.files, counts!.symbols);
     statusBar.text = `${icon} ${label}`;
     statusBar.tooltip = new vscode.MarkdownString(
       `**OpenPython**: ${label}\n\n`
@@ -274,7 +275,10 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
             status: vscode.l10n.t('Index'),
             detail: workspace.indexing
               ? vscode.l10n.t('Indexing...')
-              : vscode.l10n.t('{0} files, {1} symbols', workspace.index.files.size, workspace.index.symbolCount),
+              : (() => {
+                const { files, symbols } = workspace.workspaceCounts();
+                return vscode.l10n.t('{0} files, {1} symbols', files, symbols);
+              })(),
             icon: 'database',
           },
         ];
