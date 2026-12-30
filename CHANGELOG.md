@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.4
+
+- Excluded bundled Python stdlib stubs and `.venv` `site-packages` from the displayed `Index` file and symbol counts in the Launchpad and status bar (showing `0 files, 0 symbols` when no folder is open), while showing the stdlib stub and `site-packages` breakdown on hover.
+- Updated the pinned `minimatch` dev-dependency override to `11.0.31` (resolving `GHSA-p9q2-3w37-w9wr`).
+
 ## 1.1.3
 
 - Kept external analyzer diagnostics (Ruff, Mypy, Flake8) in sync with live edits, pending AI/Copilot edits, rollbacks, and direct disk writes:

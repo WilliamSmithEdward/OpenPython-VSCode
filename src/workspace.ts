@@ -278,6 +278,30 @@ export class Workspace implements vscode.Disposable {
     return this.stubs.has(uri) || this.sitePackages.has(uri);
   }
 
+  /** Counts indexed workspace files separately from bundled stdlib stubs and site-packages. */
+  indexStats(): { files: number; symbols: number; stubFiles: number; stubSymbols: number; siteFiles: number; siteSymbols: number } {
+    let files = 0;
+    let symbols = 0;
+    let stubFiles = 0;
+    let stubSymbols = 0;
+    let siteFiles = 0;
+    let siteSymbols = 0;
+    for (const [uri, info] of this.index.files) {
+      const count = info.byStart.size;
+      if (this.stubs.has(uri)) {
+        stubFiles++;
+        stubSymbols += count;
+      } else if (this.sitePackages.has(uri)) {
+        siteFiles++;
+        siteSymbols += count;
+      } else {
+        files++;
+        symbols += count;
+      }
+    }
+    return { files, symbols, stubFiles, stubSymbols, siteFiles, siteSymbols };
+  }
+
   isIndexable(uri: vscode.Uri): boolean {
     return uri.scheme === 'file' || uri.scheme === 'untitled'
       || vscode.workspace.workspaceFolders?.some((f) => f.uri.scheme === uri.scheme) === true;
@@ -633,7 +657,8 @@ export class Workspace implements vscode.Disposable {
         }
 
         if (!this.disposed) {
-          this.log.info(`Indexed ${this.index.files.size} files, ${this.index.symbolCount} symbols, in ${Date.now() - started} ms.`);
+          const { files, symbols } = this.indexStats();
+          this.log.info(`Indexed ${files} files, ${symbols} symbols, in ${Date.now() - started} ms.`);
         }
       } catch (error) {
         if (!this.disposed) {

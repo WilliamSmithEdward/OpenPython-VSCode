@@ -206,11 +206,22 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       changed.fire();
       return;
     }
+    const formatIndexHover = (stats: ReturnType<Workspace['indexStats']>): string => {
+      const lines = [vscode.l10n.t('Workspace: {0} files, {1} symbols', stats.files, stats.symbols)];
+      if (stats.stubFiles > 0) {
+        lines.push(vscode.l10n.t('Stdlib stubs: {0} files, {1} symbols', stats.stubFiles, stats.stubSymbols));
+      }
+      if (stats.siteFiles > 0) {
+        lines.push(vscode.l10n.t('Site-packages: {0} files, {1} symbols', stats.siteFiles, stats.siteSymbols));
+      }
+      return lines.join('\n\n');
+    };
+
     const label = detectedVersion ? `Python ${detectedVersion}` : vscode.l10n.t('Python not found');
     const icon = workspace.indexing ? '$(sync~spin)' : detectedVersion ? '$(symbol-misc)' : '$(warning)';
     const indexed = workspace.indexing
       ? vscode.l10n.t('Indexing workspace...')
-      : vscode.l10n.t('{0} files, {1} symbols', workspace.index.files.size, workspace.index.symbolCount);
+      : formatIndexHover(workspace.indexStats());
     statusBar.text = `${icon} ${label}`;
     statusBar.tooltip = new vscode.MarkdownString(
       `**OpenPython**: ${label}\n\n`
@@ -270,13 +281,29 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
             tooltip: vscode.l10n.t('Click to select Python interpreter'),
             action: GROUPS[4].actions[0],
           },
-          {
-            status: vscode.l10n.t('Index'),
-            detail: workspace.indexing
-              ? vscode.l10n.t('Indexing...')
-              : vscode.l10n.t('{0} files, {1} symbols', workspace.index.files.size, workspace.index.symbolCount),
-            icon: 'database',
-          },
+          (() => {
+            if (workspace.indexing) {
+              return {
+                status: vscode.l10n.t('Index'),
+                detail: vscode.l10n.t('Indexing...'),
+                icon: 'database',
+              };
+            }
+            const stats = workspace.indexStats();
+            const hoverLines = [vscode.l10n.t('Workspace: {0} files, {1} symbols', stats.files, stats.symbols)];
+            if (stats.stubFiles > 0) {
+              hoverLines.push(vscode.l10n.t('Stdlib stubs: {0} files, {1} symbols', stats.stubFiles, stats.stubSymbols));
+            }
+            if (stats.siteFiles > 0) {
+              hoverLines.push(vscode.l10n.t('Site-packages: {0} files, {1} symbols', stats.siteFiles, stats.siteSymbols));
+            }
+            return {
+              status: vscode.l10n.t('Index'),
+              detail: vscode.l10n.t('{0} files, {1} symbols', stats.files, stats.symbols),
+              tooltip: hoverLines.join('\n'),
+              icon: 'database',
+            };
+          })(),
         ];
         return [...statusRows, ...GROUPS.map((group) => ({ group }))];
       }
