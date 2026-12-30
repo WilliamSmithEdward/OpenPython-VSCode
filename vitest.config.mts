@@ -4,6 +4,6 @@ export default defineConfig({
   test: {
     environment: 'node',
     // src/test/ is the integration suite, which needs a real VS Code.
-    include: ['src/core/**/*.test.ts'],
+    include: ['src/core/**/*.test.{ts,mts}'],
   },
 });
