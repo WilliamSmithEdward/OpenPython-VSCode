@@ -53,7 +53,7 @@ export interface McpResourceTemplateDef {
   title: string;
   description: string;
   mimeType: string;
-  match(uri: string): Record<string, string> | undefined;
+  parseUri(uri: string): Record<string, string> | undefined;
   read(params: Record<string, string>, uri: string): Promise<string> | string;
 }
 
@@ -489,7 +489,7 @@ export class McpDispatcher {
             };
           }
           for (const tpl of this.resourceTemplates) {
-            const matched = tpl.match(uri);
+            const matched = tpl.parseUri(uri);
             if (!matched) continue;
             try {
               const text = await tpl.read(matched, uri);
@@ -535,15 +535,15 @@ export class McpDispatcher {
           if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) {
             return errorResponse(id, -32602, 'Invalid params: "arguments" must be an object');
           }
-          const stringArgs: Record<string, string> = {};
-          if (rawArgs) {
-            for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
+          const rawRecord = (rawArgs as Record<string, unknown> | undefined) ?? {};
+          const stringArgs: Record<string, string> = Object.create(null);
+          for (const argDef of prompt.arguments ?? []) {
+            if (Object.prototype.hasOwnProperty.call(rawRecord, argDef.name)) {
+              const v = rawRecord[argDef.name];
               if (typeof v === 'string') {
-                stringArgs[k] = v;
+                stringArgs[argDef.name] = v;
               }
             }
-          }
-          for (const argDef of prompt.arguments ?? []) {
             if (argDef.required && !stringArgs[argDef.name]?.trim()) {
               return errorResponse(id, -32602, `Missing required prompt argument: ${argDef.name}`);
             }

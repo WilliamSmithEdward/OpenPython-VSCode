@@ -1840,7 +1840,7 @@ export function registerMcpServer(
       title: 'Python File Outline',
       description: 'Live structured symbol outline, imports, and parse health for a workspace Python file.',
       mimeType: 'application/json',
-      match: (uri) => {
+      parseUri: (uri) => {
         const prefix = 'openpython://file/';
         const suffix = '/outline';
         if (!uri.startsWith(prefix) || !uri.endsWith(suffix) || uri.length <= prefix.length + suffix.length) {
@@ -1859,7 +1859,7 @@ export function registerMcpServer(
       title: 'Python File Diagnostics',
       description: 'Live syntax, compile-time, static analysis, and external linter diagnostics for a workspace Python file.',
       mimeType: 'application/json',
-      match: (uri) => {
+      parseUri: (uri) => {
         const prefix = 'openpython://file/';
         const suffix = '/diagnostics';
         if (!uri.startsWith(prefix) || !uri.endsWith(suffix) || uri.length <= prefix.length + suffix.length) {
@@ -1875,7 +1875,7 @@ export function registerMcpServer(
       title: 'Python Symbol Info',
       description: 'Live signature, docstring, definition location, and class hierarchy for a Python symbol FQN.',
       mimeType: 'application/json',
-      match: (uri) => {
+      parseUri: (uri) => {
         const prefix = 'openpython://symbol/';
         if (!uri.startsWith(prefix) || uri.length <= prefix.length) {
           return undefined;

@@ -54,7 +54,7 @@ describe('core MCP protocol dispatcher & security helpers', () => {
         title: 'Symbol',
         description: 'Symbol lookup',
         mimeType: 'application/json',
-        match: (uri) => uri.startsWith('openpython://symbol/') ? { fqn: uri.slice('openpython://symbol/'.length) } : undefined,
+        parseUri: (uri) => uri.startsWith('openpython://symbol/') ? { fqn: uri.slice('openpython://symbol/'.length) } : undefined,
         read: (params) => {
           if (params.fqn === 'missing') {
             throw new McpToolError('Symbol not found');
