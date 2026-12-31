@@ -191,9 +191,21 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBar.command = 'openpython.selectInterpreter';
   let probeSeq = 0;
+  let probedOnce = false;
+
+  const hasPythonContext = (): boolean =>
+    workspace.indexStats().files > 0
+    || vscode.workspace.textDocuments.some((d) => d.languageId === 'python')
+    || vscode.window.activeTextEditor?.document.languageId === 'python';
 
   /** Synchronously updates the status bar and Launchpad tree without spawning Python. */
   const renderStatusBar = (): void => {
+    if (!hasPythonContext()) {
+      statusBar.hide();
+      void vscode.commands.executeCommand('setContext', 'openpython.pythonFound', false);
+      changed.fire();
+      return;
+    }
     if (!vscode.workspace.isTrusted) {
       const label = vscode.l10n.t('Python (untrusted)');
       statusBar.text = `$(shield) ${label}`;
@@ -236,10 +248,15 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
 
   let disposed = false;
 
-  const refreshStatus = async (): Promise<void> => {
+  const refreshStatus = async (force = false): Promise<void> => {
     if (disposed) {
       return;
     }
+    if (!force && !hasPythonContext()) {
+      renderStatusBar();
+      return;
+    }
+    probedOnce = true;
     const seq = ++probeSeq;
     const folder = activeFolder();
     try {
@@ -268,6 +285,9 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     onDidChangeTreeData: changed.event,
     getChildren(row) {
       if (!row) {
+        if (!probedOnce) {
+          void refreshStatus(true);
+        }
         const statusRows: Row[] = [
           {
             status: !vscode.workspace.isTrusted
@@ -512,11 +532,28 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     statusBar,
     vscode.window.registerTreeDataProvider('openpython.launchpad', provider),
     vscode.window.onDidChangeActiveTextEditor(() => {
-      changed.fire();
       const nextFolder = activeFolder()?.uri.fsPath;
       if (nextFolder !== lastFolderPath) {
         lastFolderPath = nextFolder;
         void refreshStatus();
+      } else if (!probedOnce && hasPythonContext()) {
+        void refreshStatus();
+      } else {
+        renderStatusBar();
+      }
+    }),
+    vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (doc.languageId === 'python') {
+        if (!probedOnce) {
+          void refreshStatus();
+        } else {
+          renderStatusBar();
+        }
+      }
+    }),
+    vscode.workspace.onDidCloseTextDocument((doc) => {
+      if (doc.languageId === 'python') {
+        renderStatusBar();
       }
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => void refreshStatus()),
@@ -528,12 +565,16 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     vscode.tasks.onDidEndTaskProcess((e) => {
       if (e.execution.task.definition.type === 'openpython' && e.execution.task.definition.task === vscode.l10n.t('Create .venv') && e.exitCode === 0) {
         resolvedInterpreters.clear();
-        void refreshStatus();
+        void refreshStatus(true);
         void workspace.scan();
       }
     }),
     workspace.onDidChange(() => {
-      renderStatusBar();
+      if (!probedOnce && hasPythonContext()) {
+        void refreshStatus();
+      } else {
+        renderStatusBar();
+      }
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('openpython.python')) {

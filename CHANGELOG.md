@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1
+
+- Fixed OpenPython's built-in MCP server not appearing in VS Code's **Customizations -> MCP Servers** view when no Python file was open yet:
+  - Added `onStartupFinished` and `workspaceContains:**/*.py` activation events so the MCP server definition provider registers immediately after startup instead of remaining an empty lazy collection.
+  - Updated `provideMcpServerDefinitions` to bind the loopback HTTP server immediately and publish the live `http://127.0.0.1:<port>/mcp` endpoint and per-session Bearer token header (also fixing forwarded Agent Host sessions that do not call `resolveMcpServerDefinition`).
+  - Kept the Python interpreter status bar item hidden and deferred interpreter version probing in non-Python windows until a Python file is opened/indexed or the OpenPython Launchpad view is opened.
+
 ## 1.2.0
 
 - **Built-In Model Context Protocol (MCP) Server for VS Code AI Agents**:

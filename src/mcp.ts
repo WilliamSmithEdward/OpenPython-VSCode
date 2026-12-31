@@ -6,7 +6,7 @@
  * and `McpHttpServerDefinition` over a loopback-only (`127.0.0.1`) HTTP endpoint
  * authenticated with a per-session random Bearer token.
  *
- * Zero third-party runtime dependencies; lazy startup on first agent connection.
+ * Zero third-party runtime dependencies; starts on first MCP definition query.
  */
 import { randomBytes } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
@@ -66,6 +66,8 @@ export interface McpServerHandle {
   disposables: vscode.Disposable[];
   /** Starts the loopback MCP server (if not already running) and returns its URL and auth token. */
   ensureStarted(): Promise<{ url: string; token: string }>;
+  /** Number of times VS Code has queried `provideMcpServerDefinitions`. */
+  providerCalls(): number;
 }
 
 function asString(value: unknown, field: string, required = true): string | undefined {
@@ -2073,18 +2075,29 @@ export function registerMcpServer(
   ];
 
   // Runtime feature check keeps activation resilient on older or non-standard VS Code builds.
+  let providedCount = 0;
   if (typeof vscode.lm?.registerMcpServerDefinitionProvider === 'function') {
     const provider: vscode.McpServerDefinitionProvider<vscode.McpHttpServerDefinition> = {
       onDidChangeMcpServerDefinitions: changed.event,
-      provideMcpServerDefinitions() {
+      async provideMcpServerDefinitions() {
+        providedCount++;
         if (disposed || !vscode.workspace.getConfiguration('openpython.mcp').get<boolean>('enable', true)) {
           return [];
         }
-        const uri = port > 0
-          ? vscode.Uri.parse(`http://127.0.0.1:${port}${MCP_PATH}`)
-          : vscode.Uri.parse(`http://127.0.0.1${MCP_PATH}`);
-        const headers = authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
-        return [new vscode.McpHttpServerDefinition('OpenPython', uri, headers, extensionVersion)];
+        try {
+          const { url, token } = await ensureStarted();
+          return [
+            new vscode.McpHttpServerDefinition(
+              'OpenPython',
+              vscode.Uri.parse(url),
+              { Authorization: `Bearer ${token}` },
+              extensionVersion,
+            ),
+          ];
+        } catch (err) {
+          log.warn(`Failed to start OpenPython MCP server: ${err instanceof Error ? err.message : String(err)}`);
+          return [];
+        }
       },
       async resolveMcpServerDefinition(def) {
         if (disposed || !vscode.workspace.getConfiguration('openpython.mcp').get<boolean>('enable', true)) {
@@ -2100,5 +2113,5 @@ export function registerMcpServer(
     disposables.push(vscode.lm.registerMcpServerDefinitionProvider('openpython.mcp', provider));
   }
 
-  return { disposables, ensureStarted };
+  return { disposables, ensureStarted, providerCalls: () => providedCount };
 }

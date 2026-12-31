@@ -2,7 +2,7 @@
   "name": "openpython",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -44,7 +44,9 @@
   "main": "./out/extension.js",
   "l10n": "./l10n",
   "activationEvents": [
+    "onStartupFinished",
     "onLanguage:python",
+    "workspaceContains:**/*.py",
     "workspaceContains:pyproject.toml",
     "workspaceContains:setup.py",
     "workspaceContains:requirements.txt",
