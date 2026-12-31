@@ -17,6 +17,7 @@ import { codeActions, organizeImports } from './core/actions';
 import { check as runChecks, type Problem } from './core/checks';
 import { compileErrors } from './core/compile';
 import { format as builtinFormat } from './core/format';
+import { frameworkKeyAt } from './core/frameworks';
 import { globToRegExp, matchesAny } from './core/glob';
 import {
   formatSymbolSummary,
@@ -25,6 +26,7 @@ import {
   isAuthorizedBearer,
   isJsonContentType,
   isValidPythonIdentifier,
+  isValidPythonModuleName,
   LATEST_MCP_VERSION,
   lineColToOffset,
   lineTextAt,
@@ -34,8 +36,10 @@ import {
   SUPPORTED_MCP_VERSIONS,
   type McpPromptDef,
   type McpResourceDef,
+  type McpResourceTemplateDef,
   type McpToolDef,
 } from './core/mcp';
+import { rewriteModuleImports } from './core/move';
 import { dependencyRefs, pyprojectScripts } from './core/pyproject';
 import { discoverTests, isTestFilePath, testClasses, type DiscoveredTest } from './core/pytest';
 import { Service, type Doc, type Resolved } from './core/service';
@@ -46,7 +50,10 @@ import type { Tools } from './tools';
 import type { Workspace } from './workspace';
 
 const MAX_MCP_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_CONCURRENT_REQUESTS = 16;
 const MCP_PATH = '/mcp';
+const VALID_SEVERITIES = new Set(['error', 'warning', 'information', 'hint']);
+const PROTECTED_DIR_RE = /(?:^|\/)(?:\.venv|venv|env|\.git|node_modules)(?:\/|$)/i;
 
 const READ_ONLY_ANNOTATIONS = {
   readOnlyHint: true,
@@ -96,26 +103,33 @@ function isWithinFolder(targetFsPath: string, folderFsPath: string): boolean {
   return rel !== '..' && !rel.startsWith('..\\') && !rel.startsWith('../');
 }
 
-/** Resolves `realpath` on target (or its nearest existing ancestor) to block symlink escapes. */
-async function isRealPathWithinFolder(targetFsPath: string, folderFsPath: string): Promise<boolean> {
+/**
+ * Resolves `realpath` on target (or its nearest existing ancestor) to block symlink escapes.
+ * Returns the canonical on-disk path when the target exists inside the folder, or the original
+ * `targetFsPath` when only an ancestor exists inside the folder; returns `undefined` if outside.
+ */
+async function resolveCanonicalWithinFolder(targetFsPath: string, folderFsPath: string): Promise<string | undefined> {
   if (!isWithinFolder(targetFsPath, folderFsPath)) {
-    return false;
+    return undefined;
   }
   let realFolder: string;
   try {
     realFolder = await realpath(folderFsPath);
   } catch {
-    return false;
+    return undefined;
   }
   let probe = targetFsPath;
   while (true) {
     try {
       const resolved = await realpath(probe);
-      return isWithinFolder(resolved, realFolder);
+      if (!isWithinFolder(resolved, realFolder)) {
+        return undefined;
+      }
+      return probe === targetFsPath ? resolved : targetFsPath;
     } catch {
       const parent = dirname(probe);
       if (parent === probe) {
-        return false;
+        return undefined;
       }
       probe = parent;
     }
@@ -170,12 +184,12 @@ function readRequestBody(req: IncomingMessage): Promise<string | 'too_large'> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    let exceeded = false;
+    let settled = false;
     req.on('data', (chunk: Buffer) => {
-      if (exceeded) return;
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_MCP_BODY_BYTES) {
-        exceeded = true;
+        settled = true;
         chunks.length = 0;
         resolve('too_large');
         return;
@@ -183,11 +197,25 @@ function readRequestBody(req: IncomingMessage): Promise<string | 'too_large'> {
       chunks.push(chunk);
     });
     req.on('end', () => {
-      if (!exceeded) {
+      if (!settled) {
+        settled = true;
         resolve(Buffer.concat(chunks).toString('utf8'));
       }
     });
-    req.on('error', reject);
+    req.on('close', () => {
+      if (!settled) {
+        settled = true;
+        chunks.length = 0;
+        reject(new Error('Request aborted before completion'));
+      }
+    });
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        chunks.length = 0;
+        reject(err);
+      }
+    });
   });
 }
 
@@ -268,11 +296,14 @@ export function registerMcpServer(
       throw new McpToolError(`Could not resolve path '${rawPath}' without an open workspace folder.`);
     }
 
-    const key = candidate.toString();
+    const rawKey = candidate.toString();
     let inWorkspace = false;
     if (candidate.scheme === 'file') {
       for (const f of folders) {
-        if (f.uri.scheme === 'file' && await isRealPathWithinFolder(candidate.fsPath, f.uri.fsPath)) {
+        if (f.uri.scheme !== 'file') continue;
+        const canonical = await resolveCanonicalWithinFolder(candidate.fsPath, f.uri.fsPath);
+        if (canonical !== undefined) {
+          candidate = vscode.Uri.file(canonical);
           inWorkspace = true;
           break;
         }
@@ -285,11 +316,20 @@ export function registerMcpServer(
       inWorkspace = true;
     }
 
+    const key = candidate.toString();
     const isKnown = workspace.index.files.has(key)
-      || vscode.workspace.textDocuments.some((d) => d.uri.toString() === key);
+      || workspace.index.files.has(rawKey)
+      || vscode.workspace.textDocuments.some((d) => d.uri.toString() === key || d.uri.toString() === rawKey);
 
     if (opts?.forWrite) {
-      if (!inWorkspace || workspace.isExternal(key) || !workspace.isIndexable(candidate)) {
+      if (
+        !inWorkspace
+        || workspace.isExternal(key)
+        || workspace.isExternal(rawKey)
+        || workspace.isExcluded(candidate)
+        || PROTECTED_DIR_RE.test(candidate.path)
+        || !workspace.isIndexable(candidate)
+      ) {
         throw new McpToolError(`Write denied: '${rawPath}' must be an editable workspace Python file.`);
       }
       if (!/\.(?:py|pyi)$/i.test(candidate.path)) {
@@ -352,7 +392,11 @@ export function registerMcpServer(
     throw new McpToolError("Provide either 'path' + 'line' (+ optional 'column') or 'fqn'.");
   };
 
-  const collectDocDiagnostics = async (uri: vscode.Uri, doc: Doc): Promise<Record<string, unknown>[]> => {
+  const collectDocDiagnostics = async (
+    uri: vscode.Uri,
+    doc: Doc,
+    pyVerCache?: Map<string, Promise<string | undefined>>,
+  ): Promise<Record<string, unknown>[]> => {
     const file = displayPath(uri);
     const items: Record<string, unknown>[] = [];
     const seen = new Set<string>();
@@ -376,7 +420,19 @@ export function registerMcpServer(
         const e = offsetToLineCol(doc.src, err.end);
         pushDiag('OpenPython', 'error', 'compile-error', err.message, s.line, s.column, e.line, e.column);
       }
-      const pyVer = await readFolderPythonVersion(vscode.workspace.getWorkspaceFolder(uri));
+      const folder = vscode.workspace.getWorkspaceFolder(uri);
+      let pyVer: string | undefined;
+      if (folder && pyVerCache) {
+        const fk = folder.uri.toString();
+        let pending = pyVerCache.get(fk);
+        if (!pending) {
+          pending = readFolderPythonVersion(folder);
+          pyVerCache.set(fk, pending);
+        }
+        pyVer = await pending;
+      } else {
+        pyVer = await readFolderPythonVersion(folder);
+      }
       if (pyVer) {
         for (const err of versionErrors(doc.module, pyVer)) {
           const s = offsetToLineCol(doc.src, err.start);
@@ -391,7 +447,7 @@ export function registerMcpServer(
         for (const p of problems) {
           const override = overrides[p.code];
           if (override === 'off') continue;
-          const sev = override ?? p.severity;
+          const sev = override && VALID_SEVERITIES.has(override) ? override : p.severity;
           const s = offsetToLineCol(doc.src, p.start);
           const e = offsetToLineCol(doc.src, p.end);
           pushDiag('OpenPython', sev, p.code, p.message, s.line, s.column, e.line, e.column);
@@ -500,10 +556,16 @@ export function registerMcpServer(
     await workspace.ready;
     workspace.flush();
     const all: Record<string, unknown>[] = [];
+    let scannedFiles = 0;
+    let totalFiles = 0;
+    let stoppedEarly = false;
     if (pathArg) {
       const { uri, doc } = await loadDoc(pathArg);
+      scannedFiles = 1;
+      totalFiles = 1;
       all.push(...await collectDocDiagnostics(uri, doc));
     } else {
+      const pyVerCache = new Map<string, Promise<string | undefined>>();
       const folderCfgCache = new Map<string, { enabled: boolean; exclude: RegExp[] }>();
       const diagCfgFor = (uri: vscode.Uri) => {
         const fk = vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() ?? '';
@@ -525,15 +587,21 @@ export function registerMcpServer(
         const cfg = diagCfgFor(uri);
         if (!cfg.enabled) return false;
         return !matchesAny(vscode.workspace.asRelativePath(uri, false), cfg.exclude);
-      });
+      }).sort();
+      totalFiles = workspaceUris.length;
       const BATCH_SIZE = 32;
-      for (let i = 0; i < workspaceUris.length && all.length < limit * 2; i += BATCH_SIZE) {
+      for (let i = 0; i < workspaceUris.length; i += BATCH_SIZE) {
+        if (all.length >= limit * 2) {
+          stoppedEarly = true;
+          break;
+        }
         const chunk = workspaceUris.slice(i, i + BATCH_SIZE);
         const batchResults = await Promise.all(chunk.map(async (uriStr) => {
           const uri = vscode.Uri.parse(uriStr);
           const doc = await workspace.docAt(uriStr);
-          return doc ? collectDocDiagnostics(uri, doc) : [];
+          return doc ? collectDocDiagnostics(uri, doc, pyVerCache) : [];
         }));
+        scannedFiles += chunk.length;
         for (const list of batchResults) {
           for (const d of list) {
             if (!severityFilter || d.severity === severityFilter) {
@@ -552,11 +620,71 @@ export function registerMcpServer(
       || Number(a.line) - Number(b.line)
       || Number(a.column) - Number(b.column));
 
+    const sliced = filtered.slice(0, limit);
     return {
-      total: filtered.length,
-      truncated: filtered.length > limit,
-      diagnostics: filtered.slice(0, limit),
+      returned: sliced.length,
+      total: stoppedEarly ? null : filtered.length,
+      truncated: stoppedEarly || filtered.length > limit,
+      scannedFiles,
+      totalFiles,
+      diagnostics: sliced,
     };
+  };
+
+  const buildFileOutline = (uri: vscode.Uri, doc: Doc): Record<string, unknown> => {
+    const file = displayPath(uri);
+    const formatTree = (sym: Sym): Record<string, unknown> => {
+      const item = formatSymbolSummary(sym, doc.src);
+      if (sym.members?.length) {
+        item.members = sym.members.map(formatTree);
+      }
+      return item;
+    };
+    return {
+      file,
+      module: doc.info.moduleName,
+      lines: doc.src.length === 0 ? 0 : doc.src.split('\n').length,
+      syntaxErrors: doc.errors.length,
+      tooDeep: Boolean(doc.tooDeep),
+      summary: doc.info.summary ?? null,
+      exports: doc.info.exports ?? null,
+      imports: doc.info.imports.map((imp) => ({
+        local: imp.local,
+        module: imp.module,
+        importedName: imp.importedName ?? null,
+        level: imp.level,
+        star: Boolean(imp.star),
+      })),
+      symbols: doc.info.symbols.map(formatTree),
+    };
+  };
+
+  const buildSymbolHoverByFqn = async (fqn: string): Promise<Record<string, unknown>> => {
+    const { doc, sym } = await resolveTarget({ fqn });
+    if (!sym || !doc) {
+      return { found: false, fqn };
+    }
+    const info = service.hover(doc, sym.nameStart);
+    const pos = offsetToLineCol(doc.src, sym.nameStart);
+    const out: Record<string, unknown> = {
+      found: true,
+      signature: info?.signature ?? sym.fqn,
+      summary: info?.summary ?? sym.summary ?? null,
+      notes: info?.notes ?? sym.notes ?? null,
+      deprecated: Boolean(info?.deprecated ?? sym.deprecated),
+      definition: {
+        fqn: sym.fqn,
+        kind: sym.kind,
+        file: displayPath(vscode.Uri.parse(sym.uri)),
+        line: pos.line,
+        column: pos.column,
+      },
+    };
+    if (sym.kind === 'class') {
+      out.mro = workspace.index.hierarchy(sym.fqn).map((s) => s.fqn);
+      out.subtypes = workspace.index.subtypes(sym.fqn).map((s) => s.fqn);
+    }
+    return out;
   };
 
   const mcpTools: McpToolDef[] = [
@@ -653,34 +781,13 @@ export function registerMcpServer(
       handler: async (args) => {
         const pathArg = asString(args.path, 'path', true)!;
         const { uri, doc } = await loadDoc(pathArg);
-        const file = displayPath(uri);
-        const formatTree = (sym: Sym): Record<string, unknown> => {
-          const item = formatSymbolSummary(sym, doc.src);
-          if (sym.members?.length) {
-            item.members = sym.members.map(formatTree);
-          }
-          return item;
-        };
-        return {
-          file,
-          module: doc.info.moduleName,
-          summary: doc.info.summary ?? null,
-          exports: doc.info.exports ?? null,
-          imports: doc.info.imports.map((imp) => ({
-            local: imp.local,
-            module: imp.module,
-            importedName: imp.importedName ?? null,
-            level: imp.level,
-            star: Boolean(imp.star),
-          })),
-          symbols: doc.info.symbols.map(formatTree),
-        };
+        return buildFileOutline(uri, doc);
       },
     },
     {
       name: 'python_hover',
       title: 'Python Type & Docstring Hover',
-      description: 'Get semantic Quick Info (inferred type, signature, parsed Google/NumPy/reST docstring summary & parameter/return/raises notes, deprecation status) at a 1-based line/column or for a symbol FQN.',
+      description: 'Get semantic Quick Info (inferred type, signature, parsed Google/NumPy/reST docstring summary & parameter/return/raises notes, deprecation status, or Flask/FastAPI/Django/Jinja route/template metadata) at a 1-based line/column or for a symbol FQN.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -702,6 +809,27 @@ export function registerMcpServer(
           const line = asInt(args.line, 'line', 1, 1_000_000);
           const column = asInt(args.column, 'column', 1, 1_000_000, 1);
           const offset = lineColToOffset(doc.src, line, column);
+          const fKey = frameworkKeyAt(doc.info.keys, offset);
+          if (fKey) {
+            const uses = workspace.index.keys(fKey.kind, fKey.name);
+            const decls = uses.filter((u) => u.use.declares);
+            const title = fKey.kind === 'route' ? 'Route' : fKey.kind === 'url' ? 'URL' : 'Template';
+            return {
+              found: true,
+              signature: `${title} '${fKey.name}'${decls[0]?.use.detail ? ` (${decls[0].use.detail})` : ''}`,
+              summary: `Declared in ${decls.length} location(s), used in ${uses.length - decls.length} location(s).`,
+              notes: null,
+              deprecated: false,
+              definition: null,
+              framework: {
+                kind: fKey.kind,
+                name: fKey.name,
+                detail: decls[0]?.use.detail ?? fKey.detail ?? null,
+                declarations: decls.length,
+                usages: uses.length - decls.length,
+              },
+            };
+          }
           const info = service.hover(doc, offset);
           if (!info) {
             return { found: false, file: displayPath(uri), line, column };
@@ -724,26 +852,7 @@ export function registerMcpServer(
           };
         }
         if (fqn) {
-          const { doc, sym } = await resolveTarget({ fqn });
-          if (!sym || !doc) {
-            return { found: false, fqn };
-          }
-          const info = service.hover(doc, sym.nameStart);
-          const pos = offsetToLineCol(doc.src, sym.nameStart);
-          return {
-            found: true,
-            signature: info?.signature ?? sym.fqn,
-            summary: info?.summary ?? sym.summary ?? null,
-            notes: info?.notes ?? sym.notes ?? null,
-            deprecated: Boolean(info?.deprecated ?? sym.deprecated),
-            definition: {
-              fqn: sym.fqn,
-              kind: sym.kind,
-              file: displayPath(vscode.Uri.parse(sym.uri)),
-              line: pos.line,
-              column: pos.column,
-            },
-          };
+          return buildSymbolHoverByFqn(fqn);
         }
         throw new McpToolError("Provide either 'path' + 'line' (+ optional 'column') or 'fqn'.");
       },
@@ -751,7 +860,7 @@ export function registerMcpServer(
     {
       name: 'python_definition',
       title: 'Python Go to Definition',
-      description: 'Resolve Go to Definition (and Type Definition when applicable) for a Python symbol at a 1-based line/column or by FQN, returning target file paths, line/column spans, signatures, and source lines.',
+      description: 'Resolve Go to Definition (Type Definition, and Flask/FastAPI/Django route or Jinja template definitions when applicable) for a Python symbol at a 1-based line/column or by FQN, returning target file paths, line/column spans, signatures, and source lines.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -764,6 +873,42 @@ export function registerMcpServer(
       },
       annotations: { ...READ_ONLY_ANNOTATIONS, title: 'Python Go to Definition' },
       handler: async (args) => {
+        const pathArg = asString(args.path, 'path', false);
+        if (pathArg) {
+          const { doc } = await loadDoc(pathArg);
+          const line = asInt(args.line, 'line', 1, 1_000_000);
+          const column = asInt(args.column, 'column', 1, 1_000_000, 1);
+          const offset = lineColToOffset(doc.src, line, column);
+          const fKey = frameworkKeyAt(doc.info.keys, offset);
+          if (fKey) {
+            const defs: Record<string, unknown>[] = [];
+            if (fKey.kind === 'template') {
+              const tpl = fKey.name.replace(/^\/+/, '');
+              if (tpl && !tpl.includes('\\') && !/[*?[\]{}]/.test(tpl) && !tpl.split('/').includes('..')) {
+                const found = await vscode.workspace.findFiles(`**/${tpl}`, '**/{node_modules,.venv,venv,env,.git}/**', 5);
+                for (const u of found) {
+                  defs.push({ kind: 'template', name: fKey.name, file: displayPath(u), line: 1, column: 1 });
+                }
+              }
+            } else {
+              const decls = workspace.index.keys(fKey.kind, fKey.name).filter((u) => u.use.declares);
+              for (const d of decls) {
+                const t = await workspace.textAt(d.uri);
+                const pos = t ? offsetToLineCol(t.src, d.use.start) : { line: 1, column: 1 };
+                defs.push({
+                  kind: fKey.kind,
+                  name: fKey.name,
+                  detail: d.use.detail ?? null,
+                  file: displayPath(vscode.Uri.parse(d.uri)),
+                  line: pos.line,
+                  column: pos.column,
+                  ...(t ? { preview: lineTextAt(t.src, pos.line) } : {}),
+                });
+              }
+            }
+            return { definitions: defs, typeDefinitions: [] };
+          }
+        }
         const { doc, resolved } = await resolveTarget(args);
         const defs: Record<string, unknown>[] = [];
         if (resolved?.moduleName) {
@@ -853,6 +998,7 @@ export function registerMcpServer(
           }
         };
 
+        let stoppedEarly = false;
         if (resolved.local && doc) {
           addRefsFrom(doc);
         } else {
@@ -874,6 +1020,7 @@ export function registerMcpServer(
               await workspace.eachMentioning([...searchNames], cts.token, (other) => {
                 addRefsFrom(other);
                 if (refs.length > limit) {
+                  stoppedEarly = true;
                   cts.cancel();
                 }
               });
@@ -895,12 +1042,14 @@ export function registerMcpServer(
           }
         }
 
+        const sliced = refs.slice(0, limit);
         return {
           found: true,
           target: sym?.fqn ?? resolved.moduleName ?? resolved.local?.name ?? null,
-          totalReferences: refs.length,
-          truncated: refs.length > limit,
-          references: refs.slice(0, limit),
+          returned: sliced.length,
+          totalReferences: stoppedEarly ? null : refs.length,
+          truncated: stoppedEarly || refs.length > limit,
+          references: sliced,
           implementations: impls,
         };
       },
@@ -1281,6 +1430,12 @@ export function registerMcpServer(
         if (externalSym) {
           throw new McpToolError(`Refusing to rename external/stdlib symbol '${externalSym.fqn}'.`);
         }
+        if (resolved.local && doc) {
+          const docUri = vscode.Uri.parse(doc.uri);
+          if (workspace.isExternal(doc.uri) || workspace.isExcluded(docUri) || PROTECTED_DIR_RE.test(docUri.path)) {
+            throw new McpToolError(`Refusing to rename local symbol '${resolved.local.name}' in an external or excluded file.`);
+          }
+        }
         const currentName = sym?.name ?? resolved.local?.name;
         if (currentName === newName) {
           return {
@@ -1297,10 +1452,18 @@ export function registerMcpServer(
         const editsByUri = new Map<string, { uri: vscode.Uri; originalSrc: string; spans: { start: number; end: number }[] }>();
         const collectFrom = (targetDoc: Doc): void => {
           if (workspace.isExternal(targetDoc.uri)) return;
-          const spans = service.references(targetDoc, resolved);
-          if (spans.length === 0) return;
           const targetUri = vscode.Uri.parse(targetDoc.uri);
-          if (!workspace.isIndexable(targetUri)) return;
+          if (!workspace.isIndexable(targetUri) || workspace.isExcluded(targetUri) || PROTECTED_DIR_RE.test(targetUri.path)) return;
+          const rawSpans = service.references(targetDoc, resolved);
+          if (rawSpans.length === 0) return;
+          const seenSpans = new Set<string>();
+          const spans: { start: number; end: number }[] = [];
+          for (const s of rawSpans) {
+            const k = `${s.start}:${s.end}`;
+            if (seenSpans.has(k)) continue;
+            seenSpans.add(k);
+            spans.push({ start: s.start, end: s.end });
+          }
           editsByUri.set(targetDoc.uri, { uri: targetUri, originalSrc: targetDoc.src, spans });
         };
 
@@ -1346,6 +1509,10 @@ export function registerMcpServer(
             throw new McpToolError('VS Code declined to apply rename edits.');
           }
         }
+        previewEdits.sort((a, b) =>
+          String(a.file).localeCompare(String(b.file))
+          || Number(a.line) - Number(b.line)
+          || Number(a.column) - Number(b.column));
         return {
           target: sym?.fqn ?? resolved.local?.name ?? null,
           newName,
@@ -1360,13 +1527,15 @@ export function registerMcpServer(
     {
       name: 'python_code_actions',
       title: 'Python Quick Fixes & Code Actions',
-      description: 'List available safe OpenPython quick fixes and refactorings (auto-import unresolved symbols, remove unused imports, organize imports, generate __init__, generate docstring, extract/inline) at a line or range, and optionally apply one by exact title.',
+      description: 'List available safe OpenPython quick fixes and refactorings (auto-import unresolved symbols, remove unused imports, organize imports, generate __init__, generate docstring, extract/inline) at a line, caret column, or range, and optionally apply one by exact title.',
       inputSchema: {
         type: 'object',
         properties: {
           path: { type: 'string', description: 'Workspace-relative or absolute path to a Python file.' },
           line: { type: 'integer', minimum: 1, default: 1, description: '1-based start line.' },
+          column: { type: 'integer', minimum: 1, description: 'Optional 1-based start column (needed for caret/selection actions like auto-import, extract, or inline; defaults to full line).' },
           endLine: { type: 'integer', minimum: 1, description: 'Optional 1-based end line (defaults to line).' },
+          endColumn: { type: 'integer', minimum: 1, description: 'Optional 1-based end column for exact expression selection.' },
           applyTitle: { type: 'string', description: 'Optional exact title of an action to apply via VS Code WorkspaceEdit.' },
         },
         required: ['path'],
@@ -1385,13 +1554,39 @@ export function registerMcpServer(
         const { uri, doc } = await loadDoc(pathArg, { forWrite: Boolean(applyTitle) });
         const line = asInt(args.line, 'line', 1, 1_000_000, 1);
         const endLine = asInt(args.endLine, 'endLine', line, 1_000_000, line);
-        const start = lineColToOffset(doc.src, line, 1);
-        let end = lineColToOffset(doc.src, endLine, 1);
-        const nl = doc.src.indexOf('\n', end);
-        end = nl < 0 ? doc.src.length : nl;
+        const hasCol = args.column !== undefined && args.column !== null;
+        const hasEndCol = args.endColumn !== undefined && args.endColumn !== null;
+        const lineEndOf = (ln: number): number => {
+          const s = lineColToOffset(doc.src, ln, 1);
+          const nl = doc.src.indexOf('\n', s);
+          return nl < 0 ? doc.src.length : nl;
+        };
+        const start = hasCol ? lineColToOffset(doc.src, line, asInt(args.column, 'column', 1, 1_000_000)) : lineColToOffset(doc.src, line, 1);
+        const end = hasEndCol
+          ? Math.max(start, lineColToOffset(doc.src, endLine, asInt(args.endColumn, 'endColumn', 1, 1_000_000)))
+          : hasCol && endLine === line
+            ? start
+            : Math.max(start, lineEndOf(endLine));
 
-        const problems = doc.errors.length === 0 && !doc.tooDeep ? runChecks(doc, service) : [];
-        const actions = codeActions(doc, { start, end }, problems, workspace.index);
+        const diagCfg = vscode.workspace.getConfiguration('openpython.diagnostics', uri);
+        let problems: Problem[] = [];
+        if (doc.errors.length === 0 && !doc.tooDeep && diagCfg.get<boolean>('problems', true)) {
+          const overrides = diagCfg.get<Record<string, string>>('severity', {});
+          problems = runChecks(doc, service).filter((p) => overrides[p.code] !== 'off');
+        }
+        const rawActions = [...codeActions(doc, { start, end }, problems, workspace.index)];
+        const orgEdits = organizeImports(doc);
+        if (orgEdits.length > 0 && !rawActions.some((a) => a.kind === 'source.organizeImports')) {
+          rawActions.push({ title: 'Organize Imports', kind: 'source.organizeImports', edits: orgEdits });
+        }
+
+        // Disambiguate duplicate titles deterministically so `applyTitle` is unambiguous.
+        const titleCounts = new Map<string, number>();
+        const actions = rawActions.map((a) => {
+          const count = (titleCounts.get(a.title) ?? 0) + 1;
+          titleCounts.set(a.title, count);
+          return count === 1 ? a : { ...a, title: `${a.title} (${count})` };
+        });
 
         if (applyTitle) {
           const matched = actions.find((a) => a.title === applyTitle);
@@ -1432,6 +1627,109 @@ export function registerMcpServer(
               text: e.text,
             })),
           })),
+        };
+      },
+    },
+    {
+      name: 'python_rewrite_imports',
+      title: 'Rewrite Imports for Moved Module',
+      description: 'Safely update workspace-wide `import` and `from ... import ...` statements using AST analysis when moving or renaming a Python module or package (supports dryRun preview and atomic Undo via VS Code WorkspaceEdit).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          oldModule: { type: 'string', description: 'Original dotted Python module path (e.g. app.models).' },
+          newModule: { type: 'string', description: 'New dotted Python module path (e.g. app.domain.models).' },
+          dryRun: { type: 'boolean', default: false, description: 'Preview planned import rewrites without modifying files.' },
+        },
+        required: ['oldModule', 'newModule'],
+        additionalProperties: false,
+      },
+      annotations: {
+        title: 'Rewrite Imports for Moved Module',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      handler: async (args) => {
+        await workspace.ready;
+        workspace.flush();
+        const oldModule = asString(args.oldModule, 'oldModule', true)!.trim();
+        const newModule = asString(args.newModule, 'newModule', true)!.trim();
+        if (!isValidPythonModuleName(oldModule)) {
+          throw new McpToolError(`'${oldModule}' is not a valid dotted Python module name.`);
+        }
+        if (!isValidPythonModuleName(newModule)) {
+          throw new McpToolError(`'${newModule}' is not a valid dotted Python module name.`);
+        }
+        const dryRun = asBool(args.dryRun, false);
+        if (oldModule === newModule) {
+          return { oldModule, newModule, dryRun, filesEdited: 0, totalEdits: 0, edits: [], truncated: false };
+        }
+
+        const editsByUri = new Map<string, { uri: vscode.Uri; originalSrc: string; edits: { start: number; end: number; text: string }[] }>();
+        const leafName = oldModule.split('.').pop()!;
+        await workspace.eachMentioning([leafName], undefined, (targetDoc) => {
+          if (workspace.isExternal(targetDoc.uri)) return;
+          const targetUri = vscode.Uri.parse(targetDoc.uri);
+          if (!workspace.isIndexable(targetUri) || workspace.isExcluded(targetUri) || PROTECTED_DIR_RE.test(targetUri.path)) return;
+          const rawEdits = rewriteModuleImports(targetDoc, oldModule, newModule);
+          if (rawEdits.length === 0) return;
+          const seen = new Set<string>();
+          const edits: { start: number; end: number; text: string }[] = [];
+          for (const e of rawEdits) {
+            const k = `${e.start}:${e.end}`;
+            if (seen.has(k)) continue;
+            seen.add(k);
+            edits.push(e);
+          }
+          editsByUri.set(targetDoc.uri, { uri: targetUri, originalSrc: targetDoc.src, edits });
+        });
+
+        const previewEdits: Record<string, unknown>[] = [];
+        const wsEdit = new vscode.WorkspaceEdit();
+        for (const entry of editsByUri.values()) {
+          if (!dryRun) {
+            await resolveWorkspaceUri(entry.uri.toString(), { forWrite: true });
+          }
+          const file = displayPath(entry.uri);
+          const textDoc = dryRun ? undefined : await vscode.workspace.openTextDocument(entry.uri);
+          if (textDoc && textDoc.getText() !== entry.originalSrc) {
+            throw new McpToolError(`'${file}' changed concurrently during import rewrite; retry.`);
+          }
+          for (const e of entry.edits) {
+            const pos = offsetToLineCol(entry.originalSrc, e.start);
+            previewEdits.push({
+              file,
+              line: pos.line,
+              column: pos.column,
+              replacement: e.text,
+              preview: lineTextAt(entry.originalSrc, pos.line),
+            });
+            if (textDoc) {
+              wsEdit.replace(entry.uri, new vscode.Range(textDoc.positionAt(e.start), textDoc.positionAt(e.end)), e.text);
+            }
+          }
+        }
+
+        if (!dryRun && previewEdits.length > 0) {
+          const applied = await vscode.workspace.applyEdit(wsEdit);
+          if (!applied) {
+            throw new McpToolError('VS Code declined to apply import rewrite edits.');
+          }
+        }
+        previewEdits.sort((a, b) =>
+          String(a.file).localeCompare(String(b.file))
+          || Number(a.line) - Number(b.line)
+          || Number(a.column) - Number(b.column));
+        return {
+          oldModule,
+          newModule,
+          dryRun,
+          filesEdited: editsByUri.size,
+          totalEdits: previewEdits.length,
+          edits: previewEdits.slice(0, 200),
+          truncated: previewEdits.length > 200,
         };
       },
     },
@@ -1527,15 +1825,85 @@ export function registerMcpServer(
     },
   ];
 
+  const decodeParam = (raw: string): string => {
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  };
+
+  const mcpResourceTemplates: McpResourceTemplateDef[] = [
+    {
+      uriTemplate: 'openpython://file/{path}/outline',
+      name: 'file-outline',
+      title: 'Python File Outline',
+      description: 'Live structured symbol outline, imports, and parse health for a workspace Python file.',
+      mimeType: 'application/json',
+      match: (uri) => {
+        const prefix = 'openpython://file/';
+        const suffix = '/outline';
+        if (!uri.startsWith(prefix) || !uri.endsWith(suffix) || uri.length <= prefix.length + suffix.length) {
+          return undefined;
+        }
+        return { path: decodeParam(uri.slice(prefix.length, -suffix.length)) };
+      },
+      read: async (params) => {
+        const { uri, doc } = await loadDoc(params.path);
+        return JSON.stringify(buildFileOutline(uri, doc), null, 2);
+      },
+    },
+    {
+      uriTemplate: 'openpython://file/{path}/diagnostics',
+      name: 'file-diagnostics',
+      title: 'Python File Diagnostics',
+      description: 'Live syntax, compile-time, static analysis, and external linter diagnostics for a workspace Python file.',
+      mimeType: 'application/json',
+      match: (uri) => {
+        const prefix = 'openpython://file/';
+        const suffix = '/diagnostics';
+        if (!uri.startsWith(prefix) || !uri.endsWith(suffix) || uri.length <= prefix.length + suffix.length) {
+          return undefined;
+        }
+        return { path: decodeParam(uri.slice(prefix.length, -suffix.length)) };
+      },
+      read: async (params) => JSON.stringify(await buildWorkspaceDiagnostics(params.path, undefined, 200), null, 2),
+    },
+    {
+      uriTemplate: 'openpython://symbol/{fqn}',
+      name: 'symbol-info',
+      title: 'Python Symbol Info',
+      description: 'Live signature, docstring, definition location, and class hierarchy for a Python symbol FQN.',
+      mimeType: 'application/json',
+      match: (uri) => {
+        const prefix = 'openpython://symbol/';
+        if (!uri.startsWith(prefix) || uri.length <= prefix.length) {
+          return undefined;
+        }
+        return { fqn: decodeParam(uri.slice(prefix.length)) };
+      },
+      read: async (params) => {
+        const result = await buildSymbolHoverByFqn(params.fqn);
+        if (!result.found) {
+          throw new McpToolError(`Symbol '${params.fqn}' not found.`);
+        }
+        return JSON.stringify(result, null, 2);
+      },
+    },
+  ];
+
   const dispatcher = new McpDispatcher({
     name: 'openpython',
     title: 'OpenPython',
     version: extensionVersion,
-    instructions: 'OpenPython provides fast, live, AST- and type-aware Python intelligence directly from VS Code (including unsaved editor buffers). Prefer python_search_symbols, python_file_outline, python_hover, python_definition, python_references, python_type_hierarchy, python_call_hierarchy, python_diagnostics, python_list_tests, python_rename, and python_code_actions over blind text grep or regex search-and-replace when working on Python code.',
+    instructions: 'OpenPython provides fast, live, AST- and type-aware Python intelligence directly from VS Code (including unsaved editor buffers). Prefer python_search_symbols, python_file_outline, python_hover, python_definition, python_references, python_type_hierarchy, python_call_hierarchy, python_diagnostics, python_list_tests, python_rename, python_code_actions, and python_rewrite_imports over blind text grep or regex search-and-replace when working on Python code.',
     tools: mcpTools,
     resources: mcpResources,
+    resourceTemplates: mcpResourceTemplates,
     prompts: mcpPrompts,
   });
+
+  let inFlight = 0;
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (disposed) {
@@ -1581,25 +1949,40 @@ export function registerMcpServer(
       sendJson(res, 415, { error: 'Unsupported Media Type: expected application/json' });
       return;
     }
+    const contentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLength) && contentLength > MAX_MCP_BODY_BYTES) {
+      sendJson(res, 413, { error: 'Payload too large' }, { Connection: 'close' });
+      req.destroy();
+      return;
+    }
+    if (inFlight >= MAX_CONCURRENT_REQUESTS) {
+      sendJson(res, 429, { error: 'Too many concurrent requests' }, { 'Retry-After': '1' });
+      return;
+    }
 
     const reqProto = typeof req.headers['mcp-protocol-version'] === 'string' ? req.headers['mcp-protocol-version'].trim() : undefined;
     const responseProto = reqProto && (SUPPORTED_MCP_VERSIONS as readonly string[]).includes(reqProto)
       ? reqProto
       : LATEST_MCP_VERSION;
 
-    const body = await readRequestBody(req);
-    if (body === 'too_large') {
-      sendJson(res, 413, { error: 'Payload too large' }, { Connection: 'close' });
-      req.destroy();
-      return;
+    inFlight++;
+    try {
+      const body = await readRequestBody(req);
+      if (body === 'too_large') {
+        sendJson(res, 413, { error: 'Payload too large' }, { Connection: 'close' });
+        req.destroy();
+        return;
+      }
+      const response = await dispatcher.handleRawJson(body);
+      if (response === undefined) {
+        res.writeHead(202, { 'MCP-Protocol-Version': responseProto });
+        res.end();
+        return;
+      }
+      sendJson(res, 200, response, { 'MCP-Protocol-Version': responseProto });
+    } finally {
+      inFlight--;
     }
-    const response = await dispatcher.handleRawJson(body);
-    if (response === undefined) {
-      res.writeHead(202, { 'MCP-Protocol-Version': responseProto });
-      res.end();
-      return;
-    }
-    sendJson(res, 200, response, { 'MCP-Protocol-Version': responseProto });
   };
 
   const ensureStarted = (): Promise<{ url: string; token: string }> => {

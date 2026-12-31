@@ -60,13 +60,15 @@ no account, no telemetry, and no paid tier.
 - **Built-In MCP Server (AI Agent Tools)**: Automatically registers a local
   loopback Streamable HTTP Model Context Protocol server in VS Code
   (`openpython.mcp.enable`), giving Copilot and other MCP agents live access to
-  14 semantic Python tools (`python_workspace_overview`, `python_diagnostics`,
+  15 semantic Python tools (`python_workspace_overview`, `python_diagnostics`,
   `python_search_symbols`, `python_file_outline`, `python_hover`,
   `python_definition`, `python_references`, `python_type_hierarchy`,
   `python_call_hierarchy`, `python_module_dependencies`, `python_list_tests`,
-  `python_format_file`, `python_rename`, and `python_code_actions`), 2
-  workspace resources, and 2 built-in prompts (`python_review_file`,
-  `python_explain_symbol`) with zero extra dependencies or processes.
+  `python_format_file`, `python_rename`, `python_code_actions`, and
+  `python_rewrite_imports`), 2 workspace resources, 3 resource templates
+  (`file/{path}/outline`, `file/{path}/diagnostics`, `symbol/{fqn}`), and 2
+  built-in prompts (`python_review_file`, `python_explain_symbol`) with zero
+  extra dependencies or processes.
 
 ## Performance
 

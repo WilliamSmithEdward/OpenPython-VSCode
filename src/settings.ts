@@ -321,7 +321,7 @@ export const SECTIONS: Section[] = [
       {
         key: 'mcp.enable',
         label: 'Enable Built-In MCP Server',
-        description: 'Register OpenPython as a local Streamable HTTP MCP server in VS Code so AI agents can query symbols, types, references, call/type hierarchies, diagnostics, and tests directly from the live index.',
+        description: 'Register OpenPython as a local Streamable HTTP MCP server in VS Code so AI agents can query symbols, types, references, hierarchies, diagnostics, tests, formatting, renames, code actions, import rewrites, and prompts directly from the live index.',
         type: 'boolean',
         defaultValue: true,
       },

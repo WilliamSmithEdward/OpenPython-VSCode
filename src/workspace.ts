@@ -278,6 +278,11 @@ export class Workspace implements vscode.Disposable {
     return this.stubs.has(uri) || this.sitePackages.has(uri);
   }
 
+  /** True when `uri` matches `openpython.index.exclude` or virtual-environment exclude patterns. */
+  isExcluded(uri: vscode.Uri): boolean {
+    return this.excluded(uri);
+  }
+
   /** Counts indexed workspace files separately from bundled stdlib stubs and site-packages. */
   indexStats(): { files: number; symbols: number; stubFiles: number; stubSymbols: number; siteFiles: number; siteSymbols: number } {
     let files = 0;

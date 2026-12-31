@@ -6,6 +6,7 @@ import {
   isAuthorizedBearer,
   isJsonContentType,
   isValidPythonIdentifier,
+  isValidPythonModuleName,
   LATEST_MCP_VERSION,
   lineColToOffset,
   lineTextAt,
@@ -46,6 +47,22 @@ describe('core MCP protocol dispatcher & security helpers', () => {
         read: () => JSON.stringify({ files: 3 }),
       },
     ],
+    resourceTemplates: [
+      {
+        uriTemplate: 'openpython://symbol/{fqn}',
+        name: 'symbol',
+        title: 'Symbol',
+        description: 'Symbol lookup',
+        mimeType: 'application/json',
+        match: (uri) => uri.startsWith('openpython://symbol/') ? { fqn: uri.slice('openpython://symbol/'.length) } : undefined,
+        read: (params) => {
+          if (params.fqn === 'missing') {
+            throw new McpToolError('Symbol not found');
+          }
+          return JSON.stringify({ fqn: params.fqn });
+        },
+      },
+    ],
     prompts: [
       {
         name: 'review',
@@ -81,6 +98,9 @@ describe('core MCP protocol dispatcher & security helpers', () => {
 
     const notif = await d.handleMessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
     expect(notif).toBeUndefined();
+
+    const clientReply = await d.handleMessage({ jsonrpc: '2.0', id: 99, result: {} });
+    expect(clientReply).toBeUndefined();
   });
 
   it('lists tools with annotations and executes tools with structuredContent and error isolation', async () => {
@@ -148,6 +168,25 @@ describe('core MCP protocol dispatcher & security helpers', () => {
 
     const badMethod = await d.handleMessage({ jsonrpc: '2.0', id: 4, method: 'unknown/method' });
     expect(badMethod?.error?.code).toBe(-32601);
+
+    const templates = await d.handleMessage({ jsonrpc: '2.0', id: 5, method: 'resources/templates/list' });
+    expect((templates?.result as { resourceTemplates: { name: string }[] }).resourceTemplates.map((t) => t.name)).toEqual(['symbol']);
+
+    const tplRead = await d.handleMessage({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'resources/read',
+      params: { uri: 'openpython://symbol/app.Foo' },
+    });
+    expect(JSON.parse((tplRead?.result as { contents: { text: string }[] }).contents[0].text)).toEqual({ fqn: 'app.Foo' });
+
+    const tplMissing = await d.handleMessage({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'resources/read',
+      params: { uri: 'openpython://symbol/missing' },
+    });
+    expect(tplMissing?.error?.code).toBe(-32002);
   });
 
   it('validates Host, Origin, and constant-time Bearer authentication strictly', () => {
@@ -182,6 +221,12 @@ describe('core MCP protocol dispatcher & security helpers', () => {
     expect(isValidPythonIdentifier('None')).toBe(false);
     expect(isValidPythonIdentifier('1bad')).toBe(false);
     expect(isValidPythonIdentifier('a.b')).toBe(false);
+
+    expect(isValidPythonModuleName('app')).toBe(true);
+    expect(isValidPythonModuleName('app.domain.models')).toBe(true);
+    expect(isValidPythonModuleName('app.class.models')).toBe(false);
+    expect(isValidPythonModuleName('.app')).toBe(false);
+    expect(isValidPythonModuleName('')).toBe(false);
   });
 
   it('lists and resolves MCP prompts and rejects missing required arguments', async () => {

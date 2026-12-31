@@ -242,11 +242,12 @@ suite('OpenPython integration', () => {
 
     const list = await rpc(2, 'tools/list');
     const tools = (list.json?.result as { tools: { name: string }[] }).tools;
-    assert.ok(tools.length >= 14, `expected at least 14 MCP tools, got ${tools.length}`);
+    assert.ok(tools.length >= 15, `expected at least 15 MCP tools, got ${tools.length}`);
     assert.ok(tools.some((t) => t.name === 'python_references'));
     assert.ok(tools.some((t) => t.name === 'python_diagnostics'));
     assert.ok(tools.some((t) => t.name === 'python_rename'));
     assert.ok(tools.some((t) => t.name === 'python_code_actions'));
+    assert.ok(tools.some((t) => t.name === 'python_rewrite_imports'));
 
     // Search symbols + file outline + references + list tests on fixture workspace.
     const search = await rpc(3, 'tools/call', { name: 'python_search_symbols', arguments: { query: 'Greeter' } });
@@ -255,8 +256,10 @@ suite('OpenPython integration', () => {
     assert.ok(searchData.structuredContent.symbols.some((s) => s.fqn.endsWith('Greeter')));
 
     const outline = await rpc(4, 'tools/call', { name: 'python_file_outline', arguments: { path: 'app/models.py' } });
-    const outlineData = (outline.json?.result as { structuredContent: { symbols: { name: string }[] }; isError: boolean });
+    const outlineData = (outline.json?.result as { structuredContent: { lines: number; syntaxErrors: number; symbols: { name: string }[] }; isError: boolean });
     assert.strictEqual(outlineData.isError, false);
+    assert.ok(outlineData.structuredContent.lines >= 1, 'outline should report line count');
+    assert.strictEqual(outlineData.structuredContent.syntaxErrors, 0);
     assert.ok(outlineData.structuredContent.symbols.some((s) => s.name === 'Greeter'));
 
     const refs = await rpc(5, 'tools/call', { name: 'python_references', arguments: { fqn: 'app.models.Greeter.greet' } });
@@ -325,5 +328,62 @@ suite('OpenPython integration', () => {
     });
     const promptMsgs = (reviewPrompt.json?.result as { messages: { content: { text: string } }[] }).messages;
     assert.ok(promptMsgs[0].content.text.includes('app/service.py'));
+
+    // Same-name rename no-op, dry-run non-Python rejection, and .venv write boundary guard.
+    const noopRename = await rpc(16, 'tools/call', {
+      name: 'python_rename',
+      arguments: { fqn: 'app.models.Greeter.greet', newName: 'greet', dryRun: true },
+    });
+    const noopData = (noopRename.json?.result as { structuredContent: { totalEdits: number }; isError: boolean });
+    assert.strictEqual(noopData.isError, false);
+    assert.strictEqual(noopData.structuredContent.totalEdits, 0);
+
+    const fmtNonPyDry = await rpc(17, 'tools/call', {
+      name: 'python_format_file',
+      arguments: { path: 'pyproject.toml', dryRun: true },
+    });
+    assert.strictEqual((fmtNonPyDry.json?.result as { isError: boolean }).isError, true, 'dry-run formatting non-Python files must be rejected');
+
+    const fmtVenv = await rpc(18, 'tools/call', {
+      name: 'python_format_file',
+      arguments: { path: '.VENV/Lib/site-packages/pkg/mod.py' },
+    });
+    assert.strictEqual((fmtVenv.json?.result as { isError: boolean }).isError, true, 'writes inside .venv must be rejected regardless of casing');
+
+    // Code actions accept column and AST import rewriter supports dryRun + validates module names.
+    const colActions = await rpc(19, 'tools/call', {
+      name: 'python_code_actions',
+      arguments: { path: 'app/models.py', line: 1, column: 1 },
+    });
+    assert.strictEqual((colActions.json?.result as { isError: boolean }).isError, false);
+
+    const rewritePreview = await rpc(20, 'tools/call', {
+      name: 'python_rewrite_imports',
+      arguments: { oldModule: 'app.models', newModule: 'app.domain.models', dryRun: true },
+    });
+    const rewriteData = (rewritePreview.json?.result as { structuredContent: { totalEdits: number }; isError: boolean });
+    assert.strictEqual(rewriteData.isError, false);
+    assert.ok(rewriteData.structuredContent.totalEdits >= 1, `expected >= 1 import rewrite edit, got ${rewriteData.structuredContent.totalEdits}`);
+
+    const badRewrite = await rpc(21, 'tools/call', {
+      name: 'python_rewrite_imports',
+      arguments: { oldModule: 'app.class', newModule: 'app.models', dryRun: true },
+    });
+    assert.strictEqual((badRewrite.json?.result as { isError: boolean }).isError, true, 'invalid dotted module name must be rejected');
+
+    // MCP Resource Templates work.
+    const tplList = await rpc(22, 'resources/templates/list');
+    const tpls = (tplList.json?.result as { resourceTemplates: { name: string }[] }).resourceTemplates;
+    assert.ok(tpls.some((t) => t.name === 'file-outline'));
+    assert.ok(tpls.some((t) => t.name === 'symbol-info'));
+
+    const tplOutline = await rpc(23, 'resources/read', { uri: 'openpython://file/app/models.py/outline' });
+    const tplOutlineJson = JSON.parse((tplOutline.json?.result as { contents: { text: string }[] }).contents[0].text) as { module: string };
+    assert.strictEqual(tplOutlineJson.module, 'app.models');
+
+    const tplSymbol = await rpc(24, 'resources/read', { uri: 'openpython://symbol/app.models.Greeter' });
+    const tplSymbolJson = JSON.parse((tplSymbol.json?.result as { contents: { text: string }[] }).contents[0].text) as { found: boolean; definition: { fqn: string } };
+    assert.strictEqual(tplSymbolJson.found, true);
+    assert.strictEqual(tplSymbolJson.definition.fqn, 'app.models.Greeter');
   });
 });

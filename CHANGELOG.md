@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.2.0
+
+- **Built-In Model Context Protocol (MCP) Server for VS Code AI Agents**:
+  - Automatically registers a zero-dependency, lazy-started loopback Streamable HTTP MCP server (`127.0.0.1`) via `vscode.lm.registerMcpServerDefinitionProvider` and `McpHttpServerDefinition` (VS Code 1.101+, toggleable with `openpython.mcp.enable`, restricted in untrusted workspaces).
+  - Hardened loopback transport: per-session 256-bit constant-time Bearer token auth, strict `Host` / `Origin` validation against DNS rebinding and CSRF, `application/json` `Content-Type` enforcement (`415`), `MCP-Protocol-Version` negotiation/echo (`2025-11-25` down to `2024-11-05`), body size limits (`413`), request abort cleanup, bounded concurrent request limits (`429`), symlink-safe `realpath` workspace containment, `.venv`/excluded write-boundary guards, and concurrent-edit checks before applying VS Code `WorkspaceEdit`s.
+  - **15 Semantic Python MCP Tools** backed directly by the live in-memory index (including unsaved editor buffers):
+    - Workspace & diagnostics: `python_workspace_overview`, `python_diagnostics` (built-in checks + active Ruff/Mypy/Flake8 diagnostics, honoring excludes and severity overrides), `python_list_tests`.
+    - Navigation & types: `python_search_symbols`, `python_file_outline`, `python_hover` and `python_definition` (including FastAPI/Flask/Django route and Jinja template awareness), `python_references`, `python_type_hierarchy`, `python_call_hierarchy`, `python_module_dependencies`.
+    - Safe AST refactoring & formatting: `python_format_file`, `python_rename`, `python_code_actions` (with caret/range column precision and `Organize Imports`), and `python_rewrite_imports` (all supporting undoable `WorkspaceEdit`s and `dryRun` previews where applicable).
+  - **MCP Resources, Resource Templates, and Prompts**:
+    - Resources: `openpython://workspace/overview`, `openpython://workspace/diagnostics`.
+    - Resource templates: `openpython://file/{path}/outline`, `openpython://file/{path}/diagnostics`, `openpython://symbol/{fqn}`.
+    - Built-in prompts: `python_review_file`, `python_explain_symbol`.
+- Updated the `engines.vscode` floor to `^1.101.0` for the finalized MCP provider API and updated the `glob` dev-dependency override to `15.0.20`.
+
 ## 1.1.4
 
 - Excluded bundled Python stdlib stubs and `.venv` `site-packages` from the displayed `Index` file and symbol counts in the Launchpad and status bar (showing `0 files, 0 symbols` when no folder is open), while showing the stdlib stub and `site-packages` breakdown on hover.

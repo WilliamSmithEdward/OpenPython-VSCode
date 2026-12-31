@@ -47,6 +47,16 @@ export interface McpResourceDef {
   read(): Promise<string> | string;
 }
 
+export interface McpResourceTemplateDef {
+  uriTemplate: string;
+  name: string;
+  title: string;
+  description: string;
+  mimeType: string;
+  match(uri: string): Record<string, string> | undefined;
+  read(params: Record<string, string>, uri: string): Promise<string> | string;
+}
+
 export interface McpPromptArgDef {
   name: string;
   description: string;
@@ -91,6 +101,7 @@ export interface McpServerOptions {
   instructions?: string;
   tools: readonly McpToolDef[];
   resources?: readonly McpResourceDef[];
+  resourceTemplates?: readonly McpResourceTemplateDef[];
   prompts?: readonly McpPromptDef[];
 }
 
@@ -167,6 +178,12 @@ const PYTHON_KEYWORDS = new Set([
 /** Validates that `name` is a legal non-keyword Python identifier for safe refactoring. */
 export function isValidPythonIdentifier(name: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !PYTHON_KEYWORDS.has(name);
+}
+
+/** Validates that `name` is a dotted Python module path of valid identifiers (e.g. `app.models`). */
+export function isValidPythonModuleName(name: string): boolean {
+  if (!name) return false;
+  return name.split('.').every((seg) => isValidPythonIdentifier(seg));
 }
 
 /** Converts a 0-based character offset into 1-based `{ line, column }` coordinates. */
@@ -278,11 +295,13 @@ function toStructuredToolResult(payload: unknown): McpToolResult {
 export class McpDispatcher {
   private readonly toolsByName: Map<string, McpToolDef>;
   private readonly resourcesByUri: Map<string, McpResourceDef>;
+  private readonly resourceTemplates: readonly McpResourceTemplateDef[];
   private readonly promptsByName: Map<string, McpPromptDef>;
 
   constructor(private readonly options: McpServerOptions) {
     this.toolsByName = new Map(options.tools.map((t) => [t.name, t]));
     this.resourcesByUri = new Map((options.resources ?? []).map((r) => [r.uri, r]));
+    this.resourceTemplates = options.resourceTemplates ?? [];
     this.promptsByName = new Map((options.prompts ?? []).map((p) => [p.name, p]));
   }
 
@@ -318,11 +337,20 @@ export class McpDispatcher {
       return errorResponse(null, -32600, 'Invalid Request');
     }
     const record = msg as Record<string, unknown>;
+    const hasId = Object.prototype.hasOwnProperty.call(record, 'id') && record.id !== undefined;
+    // Per MCP Streamable HTTP spec, valid JSON-RPC responses sent by clients yield 202 Accepted.
+    if (
+      record.jsonrpc === '2.0'
+      && hasId
+      && !Object.prototype.hasOwnProperty.call(record, 'method')
+      && (Object.prototype.hasOwnProperty.call(record, 'result') || Object.prototype.hasOwnProperty.call(record, 'error'))
+    ) {
+      return undefined;
+    }
     if (record.jsonrpc !== '2.0' || typeof record.method !== 'string') {
       const id = typeof record.id === 'string' || typeof record.id === 'number' ? record.id : null;
       return errorResponse(id, -32600, 'Invalid Request');
     }
-    const hasId = Object.prototype.hasOwnProperty.call(record, 'id') && record.id !== undefined;
     const id = hasId && (typeof record.id === 'string' || typeof record.id === 'number' || record.id === null)
       ? record.id
       : null;
@@ -346,7 +374,7 @@ export class McpDispatcher {
           const capabilities: Record<string, unknown> = {
             tools: { listChanged: false },
           };
-          if (this.resourcesByUri.size > 0) {
+          if (this.resourcesByUri.size > 0 || this.resourceTemplates.length > 0) {
             capabilities.resources = { subscribe: false, listChanged: false };
           }
           if (this.promptsByName.size > 0) {
@@ -429,23 +457,55 @@ export class McpDispatcher {
             },
           };
 
+        case 'resources/templates/list':
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              resourceTemplates: this.resourceTemplates.map((t) => ({
+                uriTemplate: t.uriTemplate,
+                name: t.name,
+                title: t.title,
+                description: t.description,
+                mimeType: t.mimeType,
+              })),
+            },
+          };
+
         case 'resources/read': {
           const uri = params.uri;
           if (typeof uri !== 'string' || !uri) {
             return errorResponse(id, -32602, 'Invalid params: resource "uri" must be a non-empty string');
           }
           const res = this.resourcesByUri.get(uri);
-          if (!res) {
-            return errorResponse(id, -32002, `Resource not found: ${uri}`, { uri });
+          if (res) {
+            const text = await res.read();
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                contents: [{ uri: res.uri, mimeType: res.mimeType, text }],
+              },
+            };
           }
-          const text = await res.read();
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              contents: [{ uri: res.uri, mimeType: res.mimeType, text }],
-            },
-          };
+          for (const tpl of this.resourceTemplates) {
+            const matched = tpl.match(uri);
+            if (!matched) continue;
+            try {
+              const text = await tpl.read(matched, uri);
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  contents: [{ uri, mimeType: tpl.mimeType, text }],
+                },
+              };
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              return errorResponse(id, err instanceof McpToolError ? -32002 : -32603, message, { uri });
+            }
+          }
+          return errorResponse(id, -32002, `Resource not found: ${uri}`, { uri });
         }
 
         case 'prompts/list':
