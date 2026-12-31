@@ -22,6 +22,7 @@ export interface OpenPythonApi {
   testCount(): number;
   settingsOpen(): boolean;
   mcpEndpoint(): Promise<{ url: string; token: string }>;
+  mcpProviderCalls(): number;
 }
 
 export function activate(context: vscode.ExtensionContext): OpenPythonApi {
@@ -65,5 +66,6 @@ export function activate(context: vscode.ExtensionContext): OpenPythonApi {
     testCount: () => testing.testCount(),
     settingsOpen: () => settings.isOpen(),
     mcpEndpoint: () => mcp.ensureStarted(),
+    mcpProviderCalls: () => mcp.providerCalls(),
   };
 }

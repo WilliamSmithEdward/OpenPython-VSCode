@@ -185,6 +185,11 @@ suite('OpenPython integration', () => {
   });
 
   test('exposes loopback Streamable HTTP MCP server with auth, tools, and resources', async () => {
+    // VS Code's extension host should automatically invoke `provideMcpServerDefinitions` on activation.
+    for (let i = 0; i < 20 && api.mcpProviderCalls() === 0; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(api.mcpProviderCalls() >= 1, `expected VS Code to invoke provideMcpServerDefinitions on activation, got ${api.mcpProviderCalls()}`);
     const { url, token } = await api.mcpEndpoint();
 
     // Reject missing/invalid Bearer auth and untrusted Origin.

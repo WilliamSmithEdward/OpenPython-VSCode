@@ -44,7 +44,9 @@
   "main": "./out/extension.js",
   "l10n": "./l10n",
   "activationEvents": [
+    "onStartupFinished",
     "onLanguage:python",
+    "workspaceContains:**/*.py",
     "workspaceContains:pyproject.toml",
     "workspaceContains:setup.py",
     "workspaceContains:requirements.txt",
