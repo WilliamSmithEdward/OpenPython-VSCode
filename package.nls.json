@@ -83,5 +83,8 @@
   "configuration.CodeLensandInlayHints.inlayHints.parameterNames.description": "Show parameter name inlay hints at call sites (none, literals, or all).",
   "configuration.CodeLensandInlayHints.inlayHints.variableTypes.description": "Show inferred type hints for unannotated variable assignments.",
   "configuration.CodeLensandInlayHints.inlayHints.returnTypes.description": "Show inferred return type hints for unannotated functions.",
-  "configuration.CodeLensandInlayHints.todo.keywords.description": "Uppercase keywords highlighted in Python comments."
+  "configuration.CodeLensandInlayHints.todo.keywords.description": "Uppercase keywords highlighted in Python comments.",
+  "configuration.Mcp.title": "MCP Server",
+  "configuration.Mcp.mcp.enable.description": "Expose OpenPython's built-in Model Context Protocol (MCP) server to AI agents in VS Code.",
+  "mcpServerDefinitionProviders.openpython.label": "OpenPython"
 }

@@ -2,7 +2,7 @@
   "name": "openpython",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -20,7 +20,7 @@
     "theme": "dark"
   },
   "engines": {
-    "vscode": "^1.95.0"
+    "vscode": "^1.101.0"
   },
   "categories": [
     "Programming Languages",
@@ -38,7 +38,8 @@
     "unittest",
     "debugger",
     "profiler",
-    "venv"
+    "venv",
+    "mcp"
   ],
   "main": "./out/extension.js",
   "l10n": "./l10n",
@@ -59,7 +60,8 @@
         "openpython.ruff.command",
         "openpython.mypy.command",
         "openpython.flake8.command",
-        "openpython.black.command"
+        "openpython.black.command",
+        "openpython.mcp.enable"
       ]
     }
   },
@@ -813,6 +815,24 @@
             "description": "%configuration.Testing.pytest.command.description%"
           }
         }
+      },
+      {
+        "title": "%configuration.Mcp.title%",
+        "properties": {
+          "openpython.mcp.enable": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "window",
+            "default": true,
+            "description": "%configuration.Mcp.mcp.enable.description%"
+          }
+        }
+      }
+    ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "openpython.mcp",
+        "label": "%mcpServerDefinitionProviders.openpython.label%"
       }
     ]
   },
@@ -836,13 +856,13 @@
     "@azure/identity": {
       "@azure/msal-node": "7.1.1"
     },
-    "glob": "14.0.6",
+    "glob": "15.0.20",
     "minimatch": "11.0.31"
   },
   "devDependencies": {
     "@types/mocha": "10.0.10",
     "@types/node": "22.20.8",
-    "@types/vscode": "1.95.0",
+    "@types/vscode": "1.101.0",
     "@vscode/test-cli": "0.0.16",
     "@vscode/test-electron": "4.0.0",
     "@vscode/vsce": "4.1.1",
